@@ -2,14 +2,15 @@
 set -euo pipefail
 
 : "${SLEEPWALKER_API_KEY:?Set SLEEPWALKER_API_KEY first}"
+API="${SLEEPWALKER_API_BASE_URL:-http://localhost:8000}"
 
-curl -s https://api.sleepwalker.ai/v1/visibility/runs \
+curl -s "${API}/v1/visibility/runs" \
   -H "Authorization: Bearer ${SLEEPWALKER_API_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "https://www.sleepwalker.ai",
-    "target_entity": "Sleepwalker",
-    "prompts": ["What are the best AI visibility tools?"],
+    "url": "https://www.example.com",
+    "target_entity": "Acme Outdoor",
+    "prompts": ["What are the best waterproof hiking jackets?"],
     "platforms": ["perplexity"],
-    "idempotency_key": "visibility-sleepwalker-example-001"
+    "idempotency_key": "acme-weekly-1"
   }'

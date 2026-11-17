@@ -1,10 +1,12 @@
 {
-  "generated_from": "Sleepwalker hosted MCP tool contract",
-  "endpoint": "https://mcp.sleepwalker.ai/mcp",
+  "generated_from": "scripts/generate-mcp-tools.mjs",
+  "server": "Self-hosted Sleepwalker MCP server (apps/engine/mcp_server_cloud.py)",
+  "default_endpoint": "http://localhost:8002/mcp",
   "authentication": [
     "OAuth",
     "Bearer token"
   ],
+  "credits": "Credits are the usage meter of your own Sleepwalker instance.",
   "tools": [
     {
       "name": "list_sleepwalker_tests",
@@ -15,7 +17,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_test_results",
@@ -26,7 +28,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_reports_by_url",
@@ -37,7 +39,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_run_result",
@@ -48,7 +50,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_prompt_response",
@@ -59,7 +61,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_summaries",
@@ -70,7 +72,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_consistent_recommendations",
@@ -81,7 +83,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "list_sleepwalker_visibility_runs",
@@ -92,7 +94,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_visibility_run_status",
@@ -103,18 +105,18 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "list_sleepwalker_visibility_models",
       "title": "List Sleepwalker visibility models",
-      "description": "List the AI models selectable per platform for visibility runs, with credit prices and role keywords.",
+      "description": "List the AI models selectable per platform for visibility runs, with credit costs and role keywords. Only platforms with a configured provider key appear.",
       "required_scope": "runs:read",
       "category": "read",
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "list_sleepwalker_content_runs",
@@ -125,7 +127,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "get_sleepwalker_content_run_status",
@@ -136,7 +138,7 @@
       "read_only": true,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free read action."
+      "credit_behavior": "Read action. Uses no credits."
     },
     {
       "name": "serialize_sleepwalker_page_content",
@@ -147,7 +149,7 @@
       "read_only": false,
       "billable": true,
       "creates_run": false,
-      "credit_behavior": "Uses prepaid credits when billable content is returned."
+      "credit_behavior": "Uses credits when page content is returned."
     },
     {
       "name": "suggest_sleepwalker_visibility_prompts",
@@ -158,7 +160,7 @@
       "read_only": false,
       "billable": true,
       "creates_run": false,
-      "credit_behavior": "Uses prepaid credits when suggestions are returned."
+      "credit_behavior": "Uses credits when suggestions are returned."
     },
     {
       "name": "create_sleepwalker_visibility_run",
@@ -169,7 +171,7 @@
       "read_only": false,
       "billable": true,
       "creates_run": true,
-      "credit_behavior": "Uses prepaid credits per queued probe."
+      "credit_behavior": "Uses credits for each queued probe."
     },
     {
       "name": "cancel_sleepwalker_visibility_run",
@@ -180,7 +182,7 @@
       "read_only": false,
       "billable": false,
       "creates_run": false,
-      "credit_behavior": "Free to call. Releases the reserved credits of probes that did not run."
+      "credit_behavior": "Uses no credits. Releases the reserved credits of probes that did not run."
     },
     {
       "name": "discover_sleepwalker_content_trends",
@@ -191,7 +193,7 @@
       "read_only": false,
       "billable": true,
       "creates_run": false,
-      "credit_behavior": "Uses prepaid credits when trends are returned."
+      "credit_behavior": "Uses credits when trends are returned."
     },
     {
       "name": "score_sleepwalker_content",
@@ -202,7 +204,7 @@
       "read_only": false,
       "billable": true,
       "creates_run": false,
-      "credit_behavior": "Uses prepaid credits when scoring completes."
+      "credit_behavior": "Uses credits when scoring completes."
     },
     {
       "name": "create_sleepwalker_content_run",
@@ -213,7 +215,7 @@
       "read_only": false,
       "billable": true,
       "creates_run": true,
-      "credit_behavior": "Uses prepaid credits based on analysis depth."
+      "credit_behavior": "Uses credits based on analysis depth."
     }
   ]
 }

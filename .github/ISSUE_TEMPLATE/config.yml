@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://github.com/followanton/sleepwalker/discussions
+    about: Ask questions about self-hosting and using Sleepwalker in Discussions.
+  - name: Report a security vulnerability
+    url: https://github.com/followanton/sleepwalker/security/advisories/new
+    about: Report security problems privately. Please do not open a public issue.

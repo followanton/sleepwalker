@@ -1,6 +1,9 @@
 // A tiny, dependency-free Sleepwalker client for Node 18+.
-// Copy it into your project, or run the example at the bottom:
-//   SLEEPWALKER_API_KEY=sw_api_live_... node client.mjs
+// Copy it into your project, or run the example at the bottom against your
+// own instance:
+//   export SLEEPWALKER_API_BASE_URL=http://localhost:8000
+//   export SLEEPWALKER_API_KEY=sw_api_live_...
+//   node client.mjs
 //
 // It handles auth, errors, run polling, and cursor pagination so your
 // own code does not have to.
@@ -17,7 +20,10 @@ export class SleepwalkerError extends Error {
 }
 
 export class SleepwalkerClient {
-  constructor({ apiKey = process.env.SLEEPWALKER_API_KEY, baseUrl = "https://api.sleepwalker.ai" } = {}) {
+  constructor({
+    apiKey = process.env.SLEEPWALKER_API_KEY,
+    baseUrl = process.env.SLEEPWALKER_API_BASE_URL || "http://localhost:8000",
+  } = {}) {
     if (!apiKey) throw new Error("Set SLEEPWALKER_API_KEY or pass { apiKey }.");
     this.apiKey = apiKey;
     this.baseUrl = baseUrl.replace(/\/+$/, "");
@@ -95,9 +101,9 @@ export class SleepwalkerClient {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const sw = new SleepwalkerClient();
   const run = await sw.createVisibilityRun({
-    url: "https://www.sleepwalker.ai",
-    target_entity: "Sleepwalker",
-    prompts: ["best ai visibility platform 2026"],
+    url: "https://www.example.com",
+    target_entity: "Acme Outdoor",
+    prompts: ["What are the best waterproof hiking jackets?"],
     platforms: ["perplexity"],
   });
   console.log("queued:", run.run_id);

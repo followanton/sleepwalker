@@ -1,0 +1,73 @@
+name: Bug report
+description: Something in Sleepwalker does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Leave out API keys, tokens, passwords and other secrets, and remove them from logs.
+        Security problems go through private reporting instead, as described in SECURITY.md.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Engine API
+        - Worker or scheduler
+        - MCP server
+        - Console
+        - CLI
+        - Database or migrations
+        - Docker Compose or deployment
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release tag or commit. For the CLI, the output of `sleepwalker --version`.
+      placeholder: v0.1.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Setup
+      description: How you run Sleepwalker (for example Docker Compose with the local Supabase stack), your operating system, and which AI providers you configured.
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines, with secrets removed.
+      render: text

@@ -1,21 +1,22 @@
 const apiKey = process.env.SLEEPWALKER_API_KEY;
+const apiBaseUrl = (process.env.SLEEPWALKER_API_BASE_URL || "http://localhost:8000").replace(/\/+$/, "");
 
 if (!apiKey) {
   throw new Error("Set SLEEPWALKER_API_KEY first.");
 }
 
-const response = await fetch("https://api.sleepwalker.ai/v1/visibility/runs", {
+const response = await fetch(`${apiBaseUrl}/v1/visibility/runs`, {
   method: "POST",
   headers: {
     Authorization: `Bearer ${apiKey}`,
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
-    url: "https://www.sleepwalker.ai",
-    target_entity: "Sleepwalker",
-    prompts: ["What are the best AI visibility tools?"],
+    url: "https://www.example.com",
+    target_entity: "Acme Outdoor",
+    prompts: ["What are the best waterproof hiking jackets?"],
     platforms: ["perplexity"],
-    idempotency_key: "visibility-sleepwalker-example-001",
+    idempotency_key: "acme-weekly-1",
   }),
 });
 

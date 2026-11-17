@@ -25,7 +25,7 @@
   <rect x="6" y="6" width="1268" height="628" rx="20" fill="none" stroke="#222222"/>
 
   <text x="64" y="88" fill="#8a8a8a" font-size="16" letter-spacing="4">DEVELOPER TOOLS</text>
-  <text x="1216" y="88" text-anchor="end" fill="#8a8a8a" font-size="16" letter-spacing="2">pay as you go</text>
+  <text x="1216" y="88" text-anchor="end" fill="#8a8a8a" font-size="16" letter-spacing="2">self-hosted · MIT</text>
 
   <!-- real brand lockup, centered -->
   <g transform="translate(206,168) scale(0.42) translate(0,-843)">
@@ -53,7 +53,7 @@
 
   <!-- surface chips -->
   <g font-size="20" font-weight="600" text-anchor="middle">
-    <g><rect x="389" y="456" width="150" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="464" y="491" fill="#f5f3ef">App</text></g>
+    <g><rect x="389" y="456" width="150" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="464" y="491" fill="#f5f3ef">Console</text></g>
     <g><rect x="555" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="613" y="491" fill="#f5f3ef">API</text></g>
     <g><rect x="687" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="745" y="491" fill="#f5f3ef">MCP</text></g>
     <g><rect x="819" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="877" y="491" fill="#f5f3ef">CLI</text></g>

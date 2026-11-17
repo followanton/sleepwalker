@@ -1,48 +1,85 @@
-# Sleepwalker MCP
+# Sleepwalker MCP server
 
-Sleepwalker MCP is a hosted remote MCP server for AI Visibility and Content Intelligence.
+The Sleepwalker MCP server gives MCP clients and agents access to your own
+Sleepwalker instance: they can read reports, serialize public pages, suggest
+visibility prompts, create and cancel AI Visibility runs, score content,
+discover trends and create Content Intelligence runs.
 
-```text
-https://mcp.sleepwalker.ai/mcp
-```
+It is part of this repository (`apps/engine/mcp_server_cloud.py`) and runs from
+the same image as the engine. It speaks Streamable HTTP and forwards every tool
+call to your engine, so it uses the AI provider keys you configured there.
 
-Use it when an MCP-capable client or agent needs to read Sleepwalker reports, serialize public pages, suggest visibility prompts, create and cancel AI Visibility runs, score content, discover trends, or create Content Intelligence runs.
+## Run it
 
-## Authentication
-
-Sleepwalker supports hosted OAuth and bearer-token setups.
-
-- OAuth is recommended for clients that support remote MCP authorization.
-- Bearer tokens are available for custom and local clients.
-- Billable action tools use prepaid Sleepwalker credits.
-- Read, list, status, and report lookup tools are normally unmetered.
-
-See:
-
-- [OAuth setup](../examples/mcp/oauth.md)
-- [Bearer-token setup](../examples/mcp/bearer-token.md)
-- [Hosted MCP docs](https://www.sleepwalker.ai/docs/mcp/)
-
-## Registry files
-
-- [`server.json`](server.json) describes the remote Streamable HTTP MCP endpoint.
-- [`tools.json`](tools.json) lists the public tool surface, required scopes, and credit behavior.
-
-`tools.json` is generated from the public catalog script. Push/PR CI checks that
-the committed file matches the script. A separate scheduled and manual workflow
-checks that the public tool names still match the live hosted MCP root.
+Follow the quickstart in the [root README](../README.md) first. Then start the
+stack with the `mcp` profile:
 
 ```bash
-node scripts/generate-mcp-tools.mjs
-node scripts/generate-mcp-tools.mjs --check
-node scripts/generate-mcp-tools.mjs --check-live
+docker compose -f deploy/compose/docker-compose.yml --profile mcp up --build
 ```
 
-The richer fields in `tools.json` such as scopes and credit behavior are public
-catalog metadata maintained in this repository.
+The server listens on `http://localhost:8002/mcp`. It needs these settings in
+`deploy/compose/.env`, which `scripts/setup-local-env.sh` fills in for the local
+Supabase stack:
 
-## Boundary
+| Setting | Purpose |
+|---|---|
+| `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` | Token checks and the sign-in page |
+| `ENGINE_INTERNAL_MCP_SECRET` | Shared with the engine, at least 32 random characters |
+| `ENGINE_INTERNAL_BASE_URL` | How the MCP server reaches the engine (`http://engine:8000` in Compose) |
+| `MCP_PUBLIC_BASE_URL` | The address clients use (`http://localhost:8002` by default) |
+| `MCP_ENABLE_WRITE_TOOLS` | `true` by default. Set it to `false` to offer read-only tools |
 
-This repository contains public setup material, examples, and the CLI. The hosted MCP implementation, engine, billing internals, database schema, and provider integrations are private.
+To show the MCP address in the console, set
+`VITE_MCP_SERVER_URL=http://localhost:8002/mcp` as well. All settings are
+described in the
+[configuration reference](../apps/docs/src/content/docs/self-hosting/configuration.md).
 
-Report security issues through [SECURITY.md](../SECURITY.md).
+## Connect a client
+
+**Bearer token.** Create a bearer token on the MCP page of the console, then
+send it as `Authorization: Bearer <token>`. For example, with Claude Code:
+
+```bash
+claude mcp add --transport http sleepwalker http://localhost:8002/mcp \
+  --header "Authorization: Bearer $SLEEPWALKER_MCP_TOKEN"
+```
+
+Keep tokens out of shared config files and source control. A token only gets
+the scopes you choose when you create it.
+
+**OAuth.** Hosted connectors such as Claude and ChatGPT sign in with OAuth.
+They need a public HTTPS address for the MCP server, so put a reverse proxy
+with TLS in front of it, set `MCP_PUBLIC_BASE_URL` to that address, and set
+`MCP_OAUTH_REDIRECT_URIS` to the redirect URI your client documents. OAuth
+stays off while `MCP_OAUTH_REDIRECT_URIS` is empty. The
+[security guide](../apps/docs/src/content/docs/self-hosting/security.md)
+covers the details.
+
+## Tools and credits
+
+[`tools.json`](tools.json) lists every tool with its required scope and credit
+behavior. Read tools use no credits. Action tools use credits from the
+account's balance, which is a usage meter on your own instance: every new user
+gets a grant you configure. See
+[credits](../apps/docs/src/content/docs/self-hosting/credits.md).
+
+With `MCP_ENABLE_WRITE_TOOLS=false`, the server offers the seven read tools for
+saved tests and runs only.
+
+## Files in this folder
+
+- [`tools.json`](tools.json): the tool catalog. It is generated by
+  `scripts/generate-mcp-tools.mjs`; CI fails when the file is out of date, and
+  the engine tests check that its tool names match the tools the server
+  registers.
+- [`server.json`](server.json): the entry for the MCP registry
+  (`ai.sleepwalker/sleepwalker`). It describes the self-hosted server and lists
+  no hosted endpoint.
+
+```bash
+node scripts/generate-mcp-tools.mjs          # write mcp/tools.json
+node scripts/generate-mcp-tools.mjs --check  # fail when it is out of date
+```
+
+Report security problems as described in [SECURITY.md](../SECURITY.md).

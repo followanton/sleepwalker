@@ -1,0 +1,141 @@
+# Sleepwalker with Docker Compose.
+#
+# Quickstart, from the repository root:
+#   supabase start
+#   supabase db reset
+#   scripts/setup-local-env.sh
+#   docker compose -f deploy/compose/docker-compose.yml up --build
+# Then open http://localhost:3000.
+#
+# Optional MCP server: add --profile mcp after "docker compose".
+# Settings live in deploy/compose/.env (made from .env.example, never committed).
+# Ports are bound to 127.0.0.1. For access from other machines, put a reverse
+# proxy with TLS in front instead of opening the ports.
+
+name: sleepwalker
+
+# One image runs the engine, the worker and the MCP server; only the command
+# differs. The engine service builds it and the others reuse it.
+x-engine-service: &engine-service
+  image: ghcr.io/followanton/sleepwalker-engine:0.1.0
+  # The local Supabase stack runs on the host machine.
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  security_opt:
+    - "no-new-privileges:true"
+  restart: unless-stopped
+
+services:
+  engine:
+    <<: *engine-service
+    build:
+      context: ../../apps/engine
+      dockerfile: Dockerfile
+    env_file: .env
+    command: ["uvicorn", "engine_service:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  worker:
+    <<: *engine-service
+    command: ["python", "visibility_probe_worker.py"]
+    init: true
+    # The worker only calls the engine, so it gets no Supabase or provider keys.
+    # Empty optional values fall back to the worker's defaults.
+    environment:
+      VISIBILITY_WORKER_SECRET: ${VISIBILITY_WORKER_SECRET:?VISIBILITY_WORKER_SECRET is empty. Run scripts/setup-local-env.sh first.}
+      ENGINE_INTERNAL_BASE_URL: ${ENGINE_INTERNAL_BASE_URL:-http://engine:8000}
+      VISIBILITY_WORKER_URL: ${VISIBILITY_WORKER_URL:-}
+      CONTENT_RUN_WORKER_URL: ${CONTENT_RUN_WORKER_URL:-}
+      VISIBILITY_WORKER_ONCE: ${VISIBILITY_WORKER_ONCE:-}
+      VISIBILITY_WORKER_INTERVAL_SECONDS: ${VISIBILITY_WORKER_INTERVAL_SECONDS:-}
+      VISIBILITY_WORKER_LIMIT: ${VISIBILITY_WORKER_LIMIT:-}
+      VISIBILITY_WORKER_LEASE_SECONDS: ${VISIBILITY_WORKER_LEASE_SECONDS:-}
+      VISIBILITY_WORKER_MAX_ATTEMPTS: ${VISIBILITY_WORKER_MAX_ATTEMPTS:-}
+      VISIBILITY_WORKER_TIMEOUT_SECONDS: ${VISIBILITY_WORKER_TIMEOUT_SECONDS:-}
+      VISIBILITY_WORKER_PLATFORM: ${VISIBILITY_WORKER_PLATFORM:-}
+      VISIBILITY_WORKER_ID: ${VISIBILITY_WORKER_ID:-}
+      CONTENT_RUN_WORKER_ENABLED: ${CONTENT_RUN_WORKER_ENABLED:-}
+      CONTENT_RUN_WORKER_LIMIT: ${CONTENT_RUN_WORKER_LIMIT:-}
+      CONTENT_RUN_WORKER_LEASE_SECONDS: ${CONTENT_RUN_WORKER_LEASE_SECONDS:-}
+      CONTENT_RUN_WORKER_TIMEOUT_SECONDS: ${CONTENT_RUN_WORKER_TIMEOUT_SECONDS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-}
+    depends_on:
+      engine:
+        condition: service_healthy
+    # The worker has no port to probe. The restart policy covers crashes.
+    healthcheck:
+      disable: true
+
+  scheduler:
+    image: curlimages/curl:8.23.0
+    init: true
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      engine:
+        condition: service_healthy
+    environment:
+      # Read from deploy/compose/.env when the stack starts.
+      SCHEDULER_SECRET: ${SCHEDULER_SECRET:?SCHEDULER_SECRET is empty. Run scripts/setup-local-env.sh first.}
+    # Calls the scheduler tick every 10 minutes. The secret reaches curl on
+    # stdin, so it never shows up in a command line. "$$" stops Compose from
+    # expanding the variable; the container shell reads it at run time.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          printf 'x-scheduler-secret: %s\n' "$$SCHEDULER_SECRET" \
+            | curl -sS -f -X POST --max-time 900 -H @- \
+                -H 'Content-Type: application/json' \
+                -o /dev/null -w 'scheduler tick: HTTP %{http_code}\n' \
+                http://engine:8000/v1/scheduler/tick \
+            || echo 'scheduler tick failed' >&2
+          sleep 600
+        done
+
+  mcp:
+    <<: *engine-service
+    profiles: ["mcp"]
+    env_file: .env
+    command: ["uvicorn", "mcp_server_cloud:app", "--host", "0.0.0.0", "--port", "8002"]
+    ports:
+      - "127.0.0.1:8002:8002"
+    depends_on:
+      engine:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  console:
+    build:
+      context: ../../apps/console
+      dockerfile: Dockerfile
+    image: ghcr.io/followanton/sleepwalker-console:0.1.0
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    # Only the public values the browser needs. The image writes them to
+    # config.js and the content security policy when the container starts.
+    # Empty optional values are left out.
+    environment:
+      VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:?VITE_SUPABASE_URL is empty. Run scripts/setup-local-env.sh first.}
+      VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:?VITE_SUPABASE_ANON_KEY is empty. Run scripts/setup-local-env.sh first.}
+      VITE_ENGINE_API_URL: ${VITE_ENGINE_API_URL:-http://localhost:8000}
+      VITE_MCP_SERVER_URL: ${VITE_MCP_SERVER_URL:-}
+      VITE_MCP_ENABLE_WRITE_TOOLS: ${VITE_MCP_ENABLE_WRITE_TOOLS:-}
+      VITE_DOCS_URL: ${VITE_DOCS_URL:-}
+    ports:
+      - "127.0.0.1:3000:8080"
+    # The image has its own health check on /healthz.

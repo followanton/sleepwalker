@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+// Writes mcp/tools.json, the public catalog of the Sleepwalker MCP server tools.
+//
+//   node scripts/generate-mcp-tools.mjs          write mcp/tools.json
+//   node scripts/generate-mcp-tools.mjs --check  fail when mcp/tools.json is out of date
+//
+// The engine tests compare the tool names below with the tools that
+// apps/engine/mcp_server_cloud.py registers, so the two cannot drift apart.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -6,7 +13,8 @@ import { dirname, join } from "node:path";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(__dirname, "..");
 const outputPath = join(repoRoot, "mcp", "tools.json");
-const liveRootUrl = process.env.SLEEPWALKER_MCP_ROOT_URL || "https://mcp.sleepwalker.ai/";
+
+const READ_CREDITS = "Read action. Uses no credits.";
 
 const tools = [
   {
@@ -18,7 +26,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_test_results",
@@ -29,7 +37,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_reports_by_url",
@@ -40,7 +48,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_run_result",
@@ -51,7 +59,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_prompt_response",
@@ -62,7 +70,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_summaries",
@@ -73,7 +81,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_consistent_recommendations",
@@ -84,7 +92,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "list_sleepwalker_visibility_runs",
@@ -95,7 +103,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_visibility_run_status",
@@ -106,18 +114,18 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "list_sleepwalker_visibility_models",
     title: "List Sleepwalker visibility models",
-    description: "List the AI models selectable per platform for visibility runs, with credit prices and role keywords.",
+    description: "List the AI models selectable per platform for visibility runs, with credit costs and role keywords. Only platforms with a configured provider key appear.",
     required_scope: "runs:read",
     category: "read",
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "list_sleepwalker_content_runs",
@@ -128,7 +136,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "get_sleepwalker_content_run_status",
@@ -139,7 +147,7 @@ const tools = [
     read_only: true,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free read action.",
+    credit_behavior: READ_CREDITS,
   },
   {
     name: "serialize_sleepwalker_page_content",
@@ -150,7 +158,7 @@ const tools = [
     read_only: false,
     billable: true,
     creates_run: false,
-    credit_behavior: "Uses prepaid credits when billable content is returned.",
+    credit_behavior: "Uses credits when page content is returned.",
   },
   {
     name: "suggest_sleepwalker_visibility_prompts",
@@ -161,7 +169,7 @@ const tools = [
     read_only: false,
     billable: true,
     creates_run: false,
-    credit_behavior: "Uses prepaid credits when suggestions are returned.",
+    credit_behavior: "Uses credits when suggestions are returned.",
   },
   {
     name: "create_sleepwalker_visibility_run",
@@ -172,7 +180,7 @@ const tools = [
     read_only: false,
     billable: true,
     creates_run: true,
-    credit_behavior: "Uses prepaid credits per queued probe.",
+    credit_behavior: "Uses credits for each queued probe.",
   },
   {
     name: "cancel_sleepwalker_visibility_run",
@@ -183,7 +191,7 @@ const tools = [
     read_only: false,
     billable: false,
     creates_run: false,
-    credit_behavior: "Free to call. Releases the reserved credits of probes that did not run.",
+    credit_behavior: "Uses no credits. Releases the reserved credits of probes that did not run.",
   },
   {
     name: "discover_sleepwalker_content_trends",
@@ -194,7 +202,7 @@ const tools = [
     read_only: false,
     billable: true,
     creates_run: false,
-    credit_behavior: "Uses prepaid credits when trends are returned.",
+    credit_behavior: "Uses credits when trends are returned.",
   },
   {
     name: "score_sleepwalker_content",
@@ -205,7 +213,7 @@ const tools = [
     read_only: false,
     billable: true,
     creates_run: false,
-    credit_behavior: "Uses prepaid credits when scoring completes.",
+    credit_behavior: "Uses credits when scoring completes.",
   },
   {
     name: "create_sleepwalker_content_run",
@@ -216,73 +224,29 @@ const tools = [
     read_only: false,
     billable: true,
     creates_run: true,
-    credit_behavior: "Uses prepaid credits based on analysis depth.",
+    credit_behavior: "Uses credits based on analysis depth.",
   },
 ];
 
 const catalog = {
-  generated_from: "Sleepwalker hosted MCP tool contract",
-  endpoint: "https://mcp.sleepwalker.ai/mcp",
+  generated_from: "scripts/generate-mcp-tools.mjs",
+  server: "Self-hosted Sleepwalker MCP server (apps/engine/mcp_server_cloud.py)",
+  default_endpoint: "http://localhost:8002/mcp",
   authentication: ["OAuth", "Bearer token"],
+  credits: "Credits are the usage meter of your own Sleepwalker instance.",
   tools,
 };
 
 const serialized = `${JSON.stringify(catalog, null, 2)}\n`;
 
-function sortedToolNames(source) {
-  return source.map((tool) => tool.name).sort();
-}
-
-function compareSets(label, expected, actual) {
-  const missing = expected.filter((item) => !actual.includes(item));
-  const extra = actual.filter((item) => !expected.includes(item));
-  if (missing.length || extra.length) {
-    console.error(`${label} mismatch`);
-    if (missing.length) {
-      console.error(`Missing: ${missing.join(", ")}`);
-    }
-    if (extra.length) {
-      console.error(`Extra: ${extra.join(", ")}`);
-    }
-    process.exit(1);
-  }
-}
-
-function checkStaticCatalog() {
+if (process.argv.includes("--check")) {
   const existing = readFileSync(outputPath, "utf8");
   if (existing !== serialized) {
     console.error("mcp/tools.json is out of date. Run: node scripts/generate-mcp-tools.mjs");
     process.exit(1);
   }
+  console.log("mcp/tools.json is up to date.");
+} else {
+  writeFileSync(outputPath, serialized);
+  console.log(`Wrote mcp/tools.json with ${tools.length} tools.`);
 }
-
-async function checkLiveToolNames() {
-  const response = await fetch(liveRootUrl, { headers: { Accept: "application/json" } });
-  if (!response.ok) {
-    console.error(`Could not read live MCP root at ${liveRootUrl}: HTTP ${response.status}`);
-    process.exit(1);
-  }
-  const payload = await response.json();
-  if (!Array.isArray(payload.tools)) {
-    console.error(`Live MCP root at ${liveRootUrl} did not include a tools array.`);
-    process.exit(1);
-  }
-  compareSets("Live MCP tool catalog", sortedToolNames(tools), [...payload.tools].sort());
-}
-
-async function main() {
-  if (process.argv.includes("--check")) {
-    checkStaticCatalog();
-  }
-  if (process.argv.includes("--check-live")) {
-    await checkLiveToolNames();
-  }
-  if (!process.argv.includes("--check") && !process.argv.includes("--check-live")) {
-    writeFileSync(outputPath, serialized);
-  }
-}
-
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exit(1);
-});

@@ -1,0 +1,14 @@
+# Keep local state and secrets out of the build context. Without .env files
+# the build has no VITE_* values and the image reads them at start.
+node_modules
+dist
+test-results
+playwright-report
+.env
+.env.*
+*.log
+.DS_Store
+Dockerfile
+.dockerignore
+docs
+tests

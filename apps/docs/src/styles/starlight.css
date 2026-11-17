@@ -1,0 +1,379 @@
+:root,
+:root[data-theme='dark'] {
+  --sl-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --sw-doc-surface-2: rgba(255, 255, 255, 0.02);
+  --sw-doc-surface-3: rgba(255, 255, 255, 0.03);
+  --sw-doc-surface-4: rgba(255, 255, 255, 0.04);
+  --sw-doc-surface-5: rgba(255, 255, 255, 0.05);
+  --sw-doc-surface-8: rgba(255, 255, 255, 0.08);
+  --sw-doc-text-primary: #f5f3ef;
+  --sw-doc-text-secondary: #a0a0a0;
+  --sw-doc-text-muted: #707070;
+  --sw-doc-pill-get-bg: rgba(34, 197, 94, 0.12);
+  --sw-doc-pill-get-text: #86efac;
+  --sw-doc-pill-post-bg: rgba(167, 139, 250, 0.15);
+  --sw-doc-pill-post-text: #c4b5fd;
+  --sl-color-white: #f5f3ef;
+  --sl-color-black: #000000;
+  --sl-color-gray-1: #f5f3ef;
+  --sl-color-gray-2: #d9d6cf;
+  --sl-color-gray-3: #a7a29a;
+  --sl-color-gray-4: #76716a;
+  --sl-color-gray-5: #3b3b3b;
+  --sl-color-gray-6: #222222;
+  --sl-color-gray-7: #0a0a0a;
+  --sl-color-accent-low: rgba(34, 197, 94, 0.16);
+  --sl-color-accent: #22c55e;
+  --sl-color-accent-high: #baf7cb;
+  --sl-color-text: #f5f3ef;
+  --sl-color-text-accent: #baf7cb;
+  --sl-color-bg: #000000;
+  --sl-color-bg-nav: rgba(0, 0, 0, 0.82);
+  --sl-color-bg-sidebar: #000000;
+  --sl-color-bg-inline-code: rgba(255, 255, 255, 0.06);
+  --sl-color-hairline-light: rgba(255, 255, 255, 0.1);
+  --sl-color-hairline: rgba(255, 255, 255, 0.08);
+  --sl-color-hairline-shade: rgba(0, 0, 0, 0.25);
+  --sl-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --sl-shadow-md: 0 18px 80px rgba(0, 0, 0, 0.38);
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --sw-doc-surface-2: rgba(0, 0, 0, 0.02);
+  --sw-doc-surface-3: rgba(0, 0, 0, 0.03);
+  --sw-doc-surface-4: rgba(0, 0, 0, 0.04);
+  --sw-doc-surface-5: rgba(0, 0, 0, 0.05);
+  --sw-doc-surface-8: rgba(0, 0, 0, 0.08);
+  --sw-doc-text-primary: #1a1a1a;
+  --sw-doc-text-secondary: #525252;
+  --sw-doc-text-muted: #737373;
+  --sw-doc-pill-get-bg: rgba(22, 133, 63, 0.12);
+  --sw-doc-pill-get-text: #166534;
+  --sw-doc-pill-post-bg: rgba(124, 58, 237, 0.11);
+  --sw-doc-pill-post-text: #6d28d9;
+  --sl-color-white: #171717;
+  --sl-color-black: #ffffff;
+  --sl-color-gray-1: #171717;
+  --sl-color-gray-2: #333333;
+  --sl-color-gray-3: #5f5f5f;
+  --sl-color-gray-4: #8b8b8b;
+  --sl-color-gray-5: #d8d8d8;
+  --sl-color-gray-6: #eeeeee;
+  --sl-color-gray-7: #f8f8f7;
+  --sl-color-accent-low: rgba(34, 197, 94, 0.14);
+  --sl-color-accent: #16853f;
+  --sl-color-accent-high: #083d1d;
+  --sl-color-text: #171717;
+  --sl-color-text-accent: #166534;
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: rgba(255, 255, 255, 0.84);
+  --sl-color-bg-sidebar: #ffffff;
+  --sl-color-bg-inline-code: rgba(0, 0, 0, 0.06);
+  --sl-color-hairline-light: rgba(0, 0, 0, 0.09);
+  --sl-color-hairline: rgba(0, 0, 0, 0.09);
+  --sl-color-hairline-shade: rgba(0, 0, 0, 0.05);
+  color-scheme: light;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-size: 15px;
+}
+
+::selection {
+  background: rgba(34, 197, 94, 0.24);
+  color: var(--sl-color-text);
+}
+
+.site-title,
+.sidebar-content a,
+.right-sidebar-panel a {
+  letter-spacing: 0;
+}
+
+.header {
+  border-bottom: 1px solid var(--sl-color-hairline);
+  backdrop-filter: blur(18px);
+  transition: background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.hero {
+  display: grid;
+  align-items: end;
+  min-height: min(68vh, 620px);
+  padding-top: clamp(4rem, 12vh, 8rem);
+  padding-bottom: clamp(3rem, 8vh, 5rem);
+}
+
+.hero > img,
+.hero .hero-html {
+  display: none;
+}
+
+.hero h1 {
+  max-width: 860px;
+  font-size: clamp(3.5rem, 10vw, 7rem);
+  line-height: 0.92;
+  letter-spacing: 0;
+}
+
+.hero .tagline {
+  max-width: 760px;
+  color: var(--sl-color-gray-3);
+  font-size: clamp(1.05rem, 2vw, 1.35rem);
+  line-height: 1.55;
+}
+
+.sl-link-button {
+  border-radius: 8px;
+}
+
+.sl-link-button.primary {
+  background: #22c55e;
+  border-color: #22c55e;
+  color: #000000;
+  font-weight: 700;
+}
+
+.sl-link-button.secondary {
+  background: transparent;
+  border-color: var(--sl-color-hairline-light);
+}
+
+.card,
+.sl-card {
+  border-radius: 8px;
+  border-color: var(--sl-color-hairline);
+  background: var(--sw-doc-surface-4);
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+}
+
+.card:hover,
+.sl-card:hover {
+  background: var(--sw-doc-surface-5);
+}
+
+.starlight-aside {
+  border-radius: 8px;
+}
+
+code:not(:where(.astro-code *)) {
+  border-radius: 5px;
+  padding: 0.12rem 0.28rem;
+  font-size: 0.86em;
+}
+
+.sidebar-pane {
+  border-inline-end: 1px solid var(--sl-color-hairline);
+}
+
+.sidebar-content summary,
+.sidebar-content a {
+  border-radius: 7px;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.sidebar-content a {
+  color: var(--sw-doc-text-secondary);
+}
+
+.sidebar-content a:hover {
+  background: var(--sw-doc-surface-5);
+  color: var(--sw-doc-text-primary);
+}
+
+.sidebar-content a[aria-current='page'] {
+  background: var(--sw-doc-surface-8);
+  color: var(--sw-doc-text-primary);
+}
+
+.sidebar-content a[data-method] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  white-space: nowrap;
+}
+
+.sidebar-content a[data-method]::before {
+  content: attr(data-method);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--sw-doc-pill-get-bg);
+  color: var(--sw-doc-pill-get-text);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.sidebar-content a[data-method='POST']::before {
+  min-width: 40px;
+  background: var(--sw-doc-pill-post-bg);
+  color: var(--sw-doc-pill-post-text);
+}
+
+.main-pane {
+  --sl-content-width: 58rem;
+}
+
+.content-panel {
+  padding-top: clamp(1.5rem, 4vw, 3rem);
+}
+
+.content-panel h1 {
+  max-width: 880px;
+  font-size: clamp(1.9rem, 3.6vw, 2.25rem) !important;
+  font-weight: 760;
+  letter-spacing: -0.01em;
+  line-height: 1.02;
+}
+
+.sl-markdown-content h2 {
+  margin-top: 2.4rem;
+  font-size: clamp(1.25rem, 2.6vw, 1.6rem);
+  letter-spacing: 0;
+}
+
+.sl-markdown-content h3 {
+  margin-top: 1.75rem;
+  font-size: 1.125rem;
+  letter-spacing: 0;
+}
+
+.sl-markdown-content p,
+.sl-markdown-content li {
+  color: var(--sw-doc-text-secondary);
+  line-height: 1.68;
+}
+
+.sl-markdown-content strong {
+  color: var(--sw-doc-text-primary);
+}
+
+pre,
+.astro-code {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 8px;
+  background: var(--sw-doc-surface-4) !important;
+}
+
+table {
+  border-collapse: separate;
+  border-spacing: 0 8px;
+  overflow: visible;
+  font-size: inherit;
+}
+
+th {
+  border: 0;
+  color: var(--sw-doc-text-muted);
+  font-size: 0.76rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+td {
+  border: 0;
+  background: var(--sw-doc-surface-3);
+  color: var(--sw-doc-text-secondary);
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+/* Give table cells horizontal breathing room. Starlight zeroes the first
+   cell's inline-start padding to align with prose, but our cells have a pill
+   background, so the text ends up flush against the rounded edge. The
+   `.sl-markdown-content` prefix is needed to outrank Starlight's first-cell
+   rule. */
+.sl-markdown-content th,
+.sl-markdown-content td {
+  padding-inline: 0.9rem;
+}
+
+.sl-markdown-content td {
+  padding-block: 0.55rem;
+}
+
+.sl-markdown-content th {
+  padding-block: 0.4rem;
+}
+
+tbody tr:hover td {
+  background: var(--sw-doc-surface-5);
+  color: var(--sw-doc-text-primary);
+}
+
+tbody td:first-child {
+  border-radius: 8px 0 0 8px;
+}
+
+tbody td:last-child {
+  border-radius: 0 8px 8px 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .content-panel {
+    animation: docs-content-enter 0.18s ease-out both;
+  }
+}
+
+@keyframes docs-content-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Heading anchor links: separate the icon from the heading text and keep it
+   small and consistent across heading levels instead of scaling with the
+   heading size (the default 16px icon looks oversized next to smaller
+   headings and butts right up against the text). */
+.sl-markdown-content .sl-anchor-link {
+  margin-inline-start: 0.4rem;
+}
+
+.sl-markdown-content .sl-anchor-link svg {
+  width: 0.8rem;
+  height: 0.8rem;
+}
+
+/* Links in docs content: drop the default persistent underline (reads as
+   cheap) and only underline on hover as a subtle affordance. */
+.sl-markdown-content a {
+  text-decoration: none;
+}
+
+.sl-markdown-content a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+  text-decoration-thickness: 1px;
+}
+
+/* Endpoint references like `GET /v1/tests` are code chips wrapped in links.
+   They should read as code, not highlighted URLs: use the normal inline-code
+   color instead of the link accent, and reveal clickability only on hover. */
+.sl-markdown-content a code {
+  color: var(--sw-doc-text-secondary);
+}
+
+.sl-markdown-content a:hover code {
+  color: var(--sw-doc-text-primary);
+}

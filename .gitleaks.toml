@@ -1,0 +1,19 @@
+# gitleaks settings for this repository. CI runs: gitleaks git --config .gitleaks.toml --redact
+# The default rules apply in full. Each allowlist below is narrow and says why.
+title = "Sleepwalker gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# Display prefixes and idempotency keys are not secrets by design. key_prefix
+# and token_prefix store the first characters of an API key or MCP token so the
+# console can show which one is which; idempotency_key is a retry key that the
+# client chooses. Only the generic rule is relaxed, and only when the match
+# starts with one of these field names.
+[[allowlists]]
+description = "Non-secret prefix and idempotency fields"
+targetRules = ["generic-api-key"]
+regexTarget = "match"
+regexes = [
+  '''^["']?(?:idempotency_key|key_prefix|token_prefix)["']?\s*[:=]''',
+]

@@ -3,50 +3,300 @@ name: CI
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  secrets:
+  # Pull requests run only the jobs for the areas they change. Pushes to main,
+  # manual runs and changes to workflow files run every job.
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      engine: ${{ steps.areas.outputs.engine }}
+      database: ${{ steps.areas.outputs.database }}
+      console: ${{ steps.areas.outputs.console }}
+      docs: ${{ steps.areas.outputs.docs }}
+      cli: ${{ steps.areas.outputs.cli }}
+      images: ${{ steps.areas.outputs.images }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Find the changed areas
+        id: areas
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          all=false
+          changed=""
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Not a pull request: every job runs."
+            all=true
+          elif ! git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+            echo "The pull request merge commit was not found: every job runs."
+            all=true
+          else
+            # The pull request checkout is a merge commit; its first parent is the base branch.
+            changed=$(git diff --name-only 'HEAD^1' HEAD)
+            printf 'Changed files:\n%s\n' "$changed"
+            if grep -qE '^\.github/workflows/' <<< "$changed"; then
+              echo "Workflow files changed: every job runs."
+              all=true
+            fi
+          fi
+          decide() {
+            local run=false
+            if [ "$all" = true ] || grep -qE "$2" <<< "$changed"; then
+              run=true
+            fi
+            echo "$1=$run" >> "$GITHUB_OUTPUT"
+            echo "$1: $run"
+          }
+          decide engine '^(apps/engine/|supabase/|mcp/tools\.json$)'
+          decide database '^(apps/engine/tests/db/|supabase/)'
+          decide console '^apps/console/'
+          decide docs '^apps/docs/'
+          decide cli '^(packages/cli/|mcp/|scripts/generate-mcp-tools\.mjs$)'
+          decide images '^(apps/engine/|apps/console/|deploy/)'
+
+  secret-scan:
     name: Secret scan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      # SHA-256 of gitleaks_8.30.1_linux_x64.tar.gz, as listed in the release checksums file.
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
     steps:
-      - name: Checkout full history
-        uses: actions/checkout@v5
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install gitleaks
         run: |
-          GITLEAKS_VERSION=8.30.1
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          workdir=$(mktemp -d)
+          curl -sSfL --retry 3 -o "$workdir/$archive" "$base/$archive"
+          curl -sSfL --retry 3 -o "$workdir/checksums.txt" "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          # The archive must match the pinned hash, and the release checksums file must list the same hash.
+          echo "${GITLEAKS_SHA256}  $workdir/$archive" | sha256sum --check --strict -
+          grep -qx "${GITLEAKS_SHA256}  ${archive}" "$workdir/checksums.txt"
           mkdir -p "$HOME/.local/bin"
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-            -o /tmp/gitleaks.tar.gz
-          tar -xzf /tmp/gitleaks.tar.gz -C "$HOME/.local/bin" gitleaks
-          chmod +x "$HOME/.local/bin/gitleaks"
+          tar -xzf "$workdir/$archive" -C "$HOME/.local/bin" gitleaks
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run gitleaks
-        run: gitleaks detect --source . --verbose
+      - name: Scan the git history
+        run: gitleaks git --config .gitleaks.toml --redact --verbose .
+
+  commit-check:
+    name: Commit check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check commit emails, trailers and messages
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/check-commits.sh "$BASE_SHA..$HEAD_SHA"
+
+  repo-checks:
+    name: Scripts and Compose file
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the shell scripts
+        run: |
+          set -euo pipefail
+          for script in scripts/*.sh; do
+            bash -n "$script"
+          done
+          shellcheck scripts/*.sh
+
+      - name: Validate the Compose file
+        run: |
+          set -euo pipefail
+          cp deploy/compose/.env.example deploy/compose/.env
+          SCHEDULER_SECRET=ci-placeholder VISIBILITY_WORKER_SECRET=ci-placeholder VITE_SUPABASE_ANON_KEY=ci-placeholder \
+            docker compose -f deploy/compose/docker-compose.yml --profile mcp config --quiet
+
+  engine:
+    name: Engine
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
+    defaults:
+      run:
+        working-directory: apps/engine
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.11.32"
+          # SHA-256 of the uv 0.11.32 x86_64-unknown-linux-gnu archive.
+          checksum: "aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967"
+
+      - name: Check that uv.lock matches pyproject.toml
+        run: uv lock --check
+
+      - name: Install dependencies from the lockfile
+        run: uv sync --frozen --all-extras
+
+      - name: Run the tests
+        run: uv run --no-sync pytest -q
+
+  database:
+    name: Database
+    needs: changes
+    if: needs.changes.outputs.database == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/engine/tests/db
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/engine/tests/db/package-lock.json
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Run the database tests
+        run: npm test
+
+  console:
+    name: Console
+    needs: changes
+    if: needs.changes.outputs.console == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/console
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/console/package-lock.json
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Unit tests
+        run: npx --no-install vitest run
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+  docs:
+    name: Docs
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/docs
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/docs/package-lock.json
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        run: npm run build
 
   cli:
     name: CLI
+    needs: changes
+    if: needs.changes.outputs.cli == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Setup Node
-        uses: actions/setup-node@v5
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
           cache: npm
           cache-dependency-path: packages/cli/package-lock.json
 
-      - name: Validate MCP catalog
+      - name: Validate the MCP tool catalog
         run: node scripts/generate-mcp-tools.mjs --check
 
       - name: Install
@@ -64,3 +314,54 @@ jobs:
       - name: Package dry run
         working-directory: packages/cli
         run: npm pack --dry-run
+
+  images:
+    name: Image (${{ matrix.app }})
+    needs: changes
+    if: needs.changes.outputs.images == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [engine, console]
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image without pushing
+        env:
+          APP: ${{ matrix.app }}
+        run: docker build --progress=plain --file "apps/$APP/Dockerfile" --tag "sleepwalker-$APP:ci" "apps/$APP"
+
+  # The one check to require in branch rules. Skipped jobs count as passed.
+  ci-result:
+    name: CI result
+    if: always()
+    needs:
+      - changes
+      - secret-scan
+      - commit-check
+      - repo-checks
+      - engine
+      - database
+      - console
+      - docs
+      - cli
+      - images
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the results of all jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          if jq -e 'any(.[]; .result == "failure" or .result == "cancelled")' <<< "$NEEDS" > /dev/null; then
+            echo "At least one job failed or was cancelled."
+            exit 1
+          fi
+          echo "All jobs passed or were skipped."

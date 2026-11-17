@@ -1,10 +1,62 @@
 # Changelog
 
-Notable changes to the public developer tools. The hosted engine ships on its own cadence.
+Notable changes to Sleepwalker. The self-hosted app (engine, worker, MCP
+server, console, docs and database schema) and the CLI have separate versions.
 
-## 2026-07-30
+## Self-hosted app
 
-### Changed
+### 0.1.0 (unreleased)
+
+The first release of Sleepwalker as a self-hosted app.
+
+#### Added
+
+- Engine API, queue worker, scheduler endpoint and MCP server in
+  `apps/engine`, as one Python project managed with uv and one container
+  image.
+- Console in `apps/console`. Its container reads the Supabase, engine and MCP
+  addresses at start, so one image works for any deployment.
+- Docs site in `apps/docs`, with guides for self-hosting, configuration,
+  Supabase, security and credits.
+- A baseline database migration and seed data in `supabase/`, for the Supabase
+  CLI local stack or your own Supabase project.
+- Docker Compose setup in `deploy/compose`, and `scripts/setup-local-env.sh`,
+  which writes the settings file from the local Supabase stack and generates
+  the shared secrets.
+- Bring your own AI provider keys: OpenAI and Perplexity are the minimum
+  useful set, Grok (xAI) and Gemini are optional. The model catalog lists only
+  the platforms whose key is set.
+- Credits as a usage meter, with no payments. Every new account gets a
+  configurable grant (1,000,000 credits by default), and administrators can
+  add credits with SQL.
+- Email alerts for saved tests through any SMTP server.
+- HS256 verification of Supabase access tokens, for the local stack and for
+  projects without asymmetric signing keys.
+
+#### Security
+
+- Shared secrets must be at least 32 random characters. Services refuse to
+  start with a short or placeholder value.
+- Request bodies have a size limit, API and MCP audit events are pruned after
+  a configurable number of days, and each user can keep a limited number of
+  saved tests.
+- Signed-in users can change only their alert setting and onboarding state on
+  their profile.
+- CI pins every action to a commit, verifies the gitleaks download against its
+  release checksums, and checks commit authors and messages.
+
+## CLI
+
+Changes to `@sleepwalkerai/cli` and the earlier developer docs, by date.
+
+### Unreleased
+
+#### Added
+- The npm package now includes the MIT `LICENSE` file.
+
+### 2026-07-30
+
+#### Changed
 - `@sleepwalkerai/cli` 0.4.2: the content concept now drops screen-reader-only
   text (the `visuallyhidden`, `visually-hidden`, `sr-only`, and
   `screen-reader-*` class conventions) and `role="tablist"` carousel chrome,
@@ -14,15 +66,15 @@ Notable changes to the public developer tools. The hosted engine ships on its ow
   unchanged and keeps as-served fidelity. npm keywords gained
   `llm-citations`, `generative-engine-optimization`, and `mcp`.
 
-## 2026-07-19 (later)
+### 2026-07-19 (later)
 
-### Changed
+#### Changed
 - `@sleepwalkerai/cli` 0.4.1: package metadata for the npm page (description,
   keywords, repository, homepage, bugs, author). No code changes.
 
-## 2026-07-19
+### 2026-07-19
 
-### Added
+#### Added
 - `@sleepwalkerai/cli` 0.4.0: every `okf export <url>` now writes a technical
   snapshot concept next to the content concept, with the page's technical
   layer exactly as served: the redirect chain and HTML size, curated HTTP
@@ -35,22 +87,22 @@ Notable changes to the public developer tools. The hosted engine ships on its ow
   side requests. Most AI crawlers do not run JavaScript; this is what they
   actually see. Runs locally, no account, zero credits.
 
-### Changed
+#### Changed
 - `okf export` defaults to the full bundle (content plus technical). Use
   `--content` for the previous content-only bundle, or `--technical` for
   the snapshot alone. Exports also identify themselves with a versioned
   user agent (`SleepwalkerCLI-OKF/<cli version>`).
 
-### Security
+#### Security
 - Bundle link labels derived from page titles are bracket-stripped, so a
   hostile `<title>` cannot inject links into `index.md` or See also lines.
   Code fences now grow past the longest backtick run in embedded content,
   and header values and redirect URLs pass through the same
   control-character sanitizer as page text.
 
-## 2026-07-15 (later)
+### 2026-07-15 (later)
 
-### Fixed
+#### Fixed
 - `@sleepwalkerai/cli` 0.3.1: `visibility run` and `ci run` no longer send an
   empty `idempotency_key` when the flag is omitted (a JavaScript default
   parameter slip turned the omitted flag into an empty string, which the API
@@ -58,18 +110,18 @@ Notable changes to the public developer tools. The hosted engine ships on its ow
   picker and the README now say every model has its own per-probe price
   instead of assuming all defaults cost 1 credit.
 
-## 2026-07-15
+### 2026-07-15
 
-### Added
+#### Added
 - Docs: AI Visibility runs can now be cancelled. The hosted API gained
   `POST /v1/visibility/runs/{run_id}/cancel` and MCP gained
   `cancel_sleepwalker_visibility_run`; probes that did not start release
   their reserved credits. The MCP tool catalog also now lists
   `list_sleepwalker_visibility_models` (selectable models with prices).
 
-## 2026-07-13
+### 2026-07-13
 
-### Added
+#### Added
 - `@sleepwalkerai/cli` 0.3.0: pick the AI model per visibility run.
   `sleepwalker visibility models` lists the selectable models per platform
   with credit prices, and `--model` pins one (a model id, or the keywords
@@ -78,45 +130,45 @@ Notable changes to the public developer tools. The hosted engine ships on its ow
   Each model has its own per-probe credit price; default models stay at
   1 credit.
 
-## 2026-07-07 (later)
+### 2026-07-07 (later)
 
-### Fixed
+#### Fixed
 - `@sleepwalkerai/cli` 0.2.3: `--version` and the `cli_version` field in
   exported bundles now read the real package version instead of a stale
   hardcoded string. Removed em dashes from CLI output (`okf export` summary
   and `--help`).
 
-## 2026-07-07
+### 2026-07-07
 
-### Changed
+#### Changed
 - `@sleepwalkerai/cli` 0.2.2 (docs only, no code changes): the README now
   leads with the free, local `okf export`, uses sentence-case headings, and
   reads in plainer language. Local usage paths corrected.
 
-## 2026-07-05 (later)
+### 2026-07-05 (later)
 
-### Fixed
+#### Fixed
 - `okf export` (`@sleepwalkerai/cli` 0.2.1): pages with control characters
   between block elements no longer produce long runs of blank lines in the
   bundle. Content is now sanitized before whitespace is collapsed.
 
-## 2026-07-05
+### 2026-07-05
 
-### Added
+#### Added
 - `sleepwalker okf export <url>` (`@sleepwalkerai/cli` 0.2.0): build an
   [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf)
   bundle from a web page: free, local, no account or credits. Dependency-free
   local extraction to agent-ready markdown (`index.md`, `log.md`, one concept
   per page). See `docs/cli.md`.
 
-### Security
+#### Security
 - OKF export sanitizes extracted page content (control characters, ANSI
   escapes, bidirectional overrides) and quotes YAML frontmatter values so a
   hostile page cannot inject terminal escapes or corrupt a bundle.
 
-## 2026-06-19
+### 2026-06-19
 
-### Added
+#### Added
 - Published `@sleepwalkerai/cli` to npm.
 - Architecture, AI Visibility, and terminal visuals in the README.
 - `docs/agents.md`: MCP tool catalog and an end-to-end agent walkthrough.
@@ -124,15 +176,15 @@ Notable changes to the public developer tools. The hosted engine ships on its ow
 - `docs/concepts.md`: a standalone primer on runs, probes, scoring, and credits.
 - Zero-dependency client helpers for JavaScript and Python with run polling and pagination.
 
-## 2026-06-18
+### 2026-06-18
 
-### Added
+#### Added
 - First public release of the Sleepwalker developer tools.
 - CLI package (`@sleepwalkerai/cli`): `menu`, `init`, `doctor`, AI Visibility and Content Intelligence runs, serialization, reports, usage, and activity.
 - API examples in curl, JavaScript, and Python.
 - MCP OAuth and bearer-token setup guides.
 
-### Security
+#### Security
 - Terminal output sanitized against escape-sequence injection.
 - `http://` API base URLs restricted to loopback.
 - Local config written with tight file permissions.

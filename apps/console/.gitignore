@@ -1,0 +1,15 @@
+# Dependencies (also matches a symlinked node_modules)
+node_modules
+
+# Build and test output
+dist
+test-results
+playwright-report
+
+# Local environment files, except the committed example
+.env
+.env.*
+!.env.local.example
+
+# TypeScript incremental build info
+*.tsbuildinfo

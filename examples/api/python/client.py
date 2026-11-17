@@ -1,7 +1,9 @@
 """A tiny, dependency-free Sleepwalker client for Python 3.8+.
 
-Copy it into your project, or run the example:
-    SLEEPWALKER_API_KEY=sw_api_live_... python client.py
+Copy it into your project, or run the example against your own instance:
+    export SLEEPWALKER_API_BASE_URL=http://localhost:8000
+    export SLEEPWALKER_API_KEY=sw_api_live_...
+    python client.py
 
 It handles auth, errors, run polling, and cursor pagination with the
 standard library only. No requests, no SDK.
@@ -25,10 +27,11 @@ class SleepwalkerError(Exception):
 
 
 class SleepwalkerClient:
-    def __init__(self, api_key=None, base_url="https://api.sleepwalker.ai"):
+    def __init__(self, api_key=None, base_url=None):
         self.api_key = api_key or os.environ.get("SLEEPWALKER_API_KEY")
         if not self.api_key:
             raise ValueError("Set SLEEPWALKER_API_KEY or pass api_key.")
+        base_url = base_url or os.environ.get("SLEEPWALKER_API_BASE_URL") or "http://localhost:8000"
         self.base_url = base_url.rstrip("/")
 
     def request(self, method, path, query=None, body=None):
@@ -94,9 +97,9 @@ class SleepwalkerClient:
 if __name__ == "__main__":
     sw = SleepwalkerClient()
     run = sw.create_visibility_run(
-        url="https://www.sleepwalker.ai",
-        target_entity="Sleepwalker",
-        prompts=["best ai visibility platform 2026"],
+        url="https://www.example.com",
+        target_entity="Acme Outdoor",
+        prompts=["What are the best waterproof hiking jackets?"],
         platforms=["perplexity"],
     )
     print("queued:", run["run_id"])

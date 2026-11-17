@@ -1,13 +1,67 @@
+# Operating systems and editors
 .DS_Store
-node_modules/
-dist/
-coverage/
-*.log
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+.claude/
 
+# Node. No trailing slash on node_modules, so symlinked folders are ignored too.
+node_modules
+npm-debug.log*
+.npm/
+.npmrc
+*.tgz
+*.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+.venv
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.eggs/
+build/
+
+# Build output
+dist
+.astro/
+
+# Coverage and test reports
+coverage/
+.coverage
+.coverage.*
+htmlcov/
+test-results/
+playwright-report/
+blob-report/
+junit*.xml
+
+# Environment files. Example files stay tracked.
 .env
 .env.*
-.npmrc
-.sleepwalker/
+!*.example
+deploy/compose/.env
 
-package.tgz
-*.tgz
+# Supabase CLI state
+supabase/.temp/
+supabase/.branches/
+
+# Logs
+*.log
+logs/
+
+# Engine output folders
+apps/engine/output/
+apps/engine/temp/
+apps/engine/debug/
+apps/engine/mcp_sessions/
+apps/engine/session_data/
+
+# CLI state and local okf export bundles
+.sleepwalker/
+*-okf/

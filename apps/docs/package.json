@@ -1,0 +1,26 @@
+{
+  "name": "sleepwalker-docs",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "dev": "astro dev",
+    "start": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro",
+    "check:readability": "node scripts/check-readability.mjs"
+  },
+  "dependencies": {
+    "@astrojs/markdown-satteri": "^0.3.8",
+    "@astrojs/starlight": "^0.41.9",
+    "astro": "^7.2.9"
+  },
+  "engines": {
+    "node": ">=22.12.0 <25"
+  },
+  "overrides": {
+    "esbuild": "0.28.1"
+  }
+}
