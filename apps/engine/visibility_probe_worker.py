@@ -241,8 +241,13 @@ def _load_dotenv_file(env_path: Optional[str] = None, *, skip_under_pytest: bool
 
 
 def _configure_logging() -> None:
+    # Compose passes LOG_LEVEL as an empty string when it is not set, so an
+    # empty or unknown value falls back to INFO instead of stopping the worker.
+    level = logging.getLevelName((os.environ.get("LOG_LEVEL") or "INFO").strip().upper())
+    if not isinstance(level, int):
+        level = logging.INFO
     logging.basicConfig(
-        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        level=level,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 

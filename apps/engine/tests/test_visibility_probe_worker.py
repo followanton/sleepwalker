@@ -257,3 +257,25 @@ def test_run_worker_batch_raises_on_http_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="worker endpoint failed with HTTP 401"):
         visibility_probe_worker.run_worker_batch(config)
+
+
+@pytest.mark.parametrize("value", ["", "   ", "verbose", "debug", "WARNING"])
+def test_worker_starts_with_an_empty_or_unknown_log_level(monkeypatch, value):
+    # Docker Compose passes LOG_LEVEL as an empty string when it is not set.
+    import logging
+
+    monkeypatch.setenv("LOG_LEVEL", value)
+    root = logging.getLogger()
+    saved = (root.level, list(root.handlers))
+    try:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        visibility_probe_worker._configure_logging()
+        expected = {"debug": logging.DEBUG, "WARNING": logging.WARNING}.get(value, logging.INFO)
+        assert root.level == expected
+    finally:
+        for handler in list(root.handlers):
+            root.removeHandler(handler)
+        root.setLevel(saved[0])
+        for handler in saved[1]:
+            root.addHandler(handler)
