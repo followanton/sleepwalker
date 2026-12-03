@@ -1264,7 +1264,7 @@ import {
 import TestHeader from './components/TestView/TestHeader.vue'
 import { marked } from 'marked'
 import { openLinksInNewTab, sanitizeRenderedHtml } from './lib/aiMarkdown'
-import { supabaseAuth, supabaseDb, setAccessToken, getAccessToken, dbTestToITest, MIN_PASSWORD_LENGTH, type DbTest, type DbRun, type DbProfile } from '@/lib/supabase'
+import { supabaseAuth, supabaseDb, setAccessToken, getAccessToken, dbTestToITest, MIN_PASSWORD_LENGTH, DB_PROFILE_COLUMNS, type DbTest, type DbRun, type DbProfile } from '@/lib/supabase'
 import { fetchEngineJson, getEngineApiBase } from '@/lib/engineApi'
 import { getMissingRequiredConfig } from '@/lib/runtimeConfig'
 import { creditNumber, formatCreditBalance, formatCredits } from '@/lib/credits'
@@ -2339,10 +2339,10 @@ async function loadProfile(
   if (!sessionSnapshot || sessionSnapshot.userId !== userId || !isUserSessionCurrent(sessionSnapshot)) return
   profileLoadError.value = ''
 
-  // Load profile
+  // Load profile. The suspension fields are not readable, so name the columns.
   const { data: profile, error: profileError } = await supabaseDb
     .from('profiles')
-    .select('*')
+    .select(DB_PROFILE_COLUMNS)
     .eq('id', userId)
     .single()
 

@@ -1,5 +1,11 @@
 # For detailed configuration reference documentation, visit:
 # https://supabase.com/docs/guides/local-development/cli/config
+#
+# This local stack is for your own computer. It uses published credentials (database
+# password, JWT secret and the keys made from it), and the Supabase CLI 2.x publishes its
+# ports on every network interface. See "The local Supabase stack" in
+# apps/docs/src/content/docs/self-hosting/security.md for how to keep other machines out.
+#
 # A string used to distinguish different Supabase projects on the same host. Defaults to the
 # working directory name when running `supabase init`.
 project_id = "sleepwalker"

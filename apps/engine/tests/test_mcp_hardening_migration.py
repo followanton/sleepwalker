@@ -42,7 +42,7 @@ def _function_list(sql: str, prefix: str, suffix: str) -> set[str]:
 
 def test_every_function_pins_its_search_path():
     functions = _functions(_sql())
-    assert len(functions) == 33
+    assert len(functions) == 34
     for name, definition in functions.items():
         header = definition.split("$$", 1)[0]
         assert "SET search_path = public" in header, name

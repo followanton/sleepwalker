@@ -99,13 +99,17 @@ quote a cost. Invalid selections fail before any credits are reserved.
 
 ```json
 {
-  "run_id": "6a75b22b-...",
-  "status": "queued",
-  "estimated_credits": "20.00",
-  "reserved_credits": "20.00",
-  "probe_count": 20,
-  "queued_probe_count": 20,
-  "skipped_probe_count": 0,
+  "visibility_run": {
+    "run_id": "6a75b22b-...",
+    "status": "queued",
+    "estimated_credits": "20.00",
+    "reserved_credits": "20.00",
+    "probe_count": 20,
+    "queued_probe_count": 20,
+    "skipped_probe_count": 0,
+    "prompt_count": 5,
+    "platform_count": 4
+  },
   "next_action": {
     "version": 1,
     "type": "poll_status",
@@ -120,8 +124,9 @@ quote a cost. Invalid selections fail before any credits are reserved.
 }
 ```
 
-`next_action` tells MCP clients what to do next. For queued or running work,
-poll the status tool instead of creating another run.
+The run's ID, status and counts are under `visibility_run`. `next_action`, next
+to it, tells MCP clients what to do next. For queued or running work, poll the
+status tool instead of creating another run.
 
 ## Partial queueing
 
@@ -131,11 +136,13 @@ the probes that ran.
 
 ```json
 {
-  "status": "partially_queued",
-  "probe_count": 100,
-  "queued_probe_count": 37,
-  "skipped_probe_count": 63,
-  "skipped_reason": "insufficient_credits"
+  "visibility_run": {
+    "status": "partially_queued",
+    "probe_count": 100,
+    "queued_probe_count": 37,
+    "skipped_probe_count": 63,
+    "skipped_reason": "insufficient_credits"
+  }
 }
 ```
 

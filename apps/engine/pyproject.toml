@@ -21,6 +21,8 @@ dependencies = [
     "uvicorn>=0.38.0,<1",
     "pydantic>=2.11,<3",
     "mcp==1.28.1",
+    # The local MCP server uses anyio.lowlevel.current_token and from_thread token=.
+    "anyio>=4.11,<5",
     "python-dotenv>=1.2.1,<2",
     # Database and auth
     "supabase>=2.28.3,<3",

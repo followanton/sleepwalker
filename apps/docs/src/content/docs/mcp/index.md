@@ -10,6 +10,15 @@ Use MCP when you want an AI agent to work with Sleepwalker directly from a
 client such as Claude, Cursor, a local MCP host or another automation
 environment.
 
+## Two ways to run it
+
+| Mode | What runs | Use it when |
+|---|---|---|
+| [Local mode](local.md) | Your MCP client starts the server on your computer and talks to it over stdio. Results stay in a local file. | You work alone and want to start quickly. No Docker, database, account or token. |
+| Full app | The server runs next to the engine and Supabase, and clients connect over HTTP. | You also want the console, the API, saved tests, schedules or several users. |
+
+The rest of this page describes the full app.
+
 ## Endpoint
 
 The MCP server is optional. Start it with the compose `mcp` profile (see

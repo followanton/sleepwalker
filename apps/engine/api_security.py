@@ -93,10 +93,16 @@ def is_plausible_api_key(key: str) -> bool:
 
 
 def normalize_api_scopes(scopes: Optional[Iterable[str]]) -> tuple[str, ...]:
+    """Return the sorted, de-duplicated scopes of a key.
+
+    A missing or empty scope list means read-only, never every scope: a key
+    whose stored scopes are empty must not gain action scopes.
+    """
+
     if not scopes:
-        return DEFAULT_API_SCOPES
+        return API_READ_SCOPES
     normalized = tuple(sorted({str(scope).strip() for scope in scopes if str(scope).strip()}))
-    return normalized or DEFAULT_API_SCOPES
+    return normalized or API_READ_SCOPES
 
 
 def api_scope_grants(actual: Iterable[str], required_scope: str) -> bool:

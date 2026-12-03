@@ -5,14 +5,17 @@ description: How a self-hosted Sleepwalker instance meters usage in credits, the
 
 Credits are a usage meter, not money. Your AI providers bill you for the model
 calls. Sleepwalker records what each action costs in credits, so you can see
-usage per account and, if you want, cap it. The open-source app has no
-payments, invoices or refunds. An administrator adds credits with SQL.
+usage per account, and by default no account can use more credits than it
+has. The open-source app has no payments, invoices or refunds. An
+administrator adds credits with SQL.
 
 ## The default grant
 
 Every new account gets a one-time grant of 1,000,000 credits. For one person
-or a small team, that works like an unlimited balance. On a shared or public
-instance, lower it.
+or a small team, that works like an unlimited balance. Credit
+[enforcement](#enforcement) is on by default, so the balance is a hard limit:
+once it runs out, actions that use credits fail with `402` until an
+administrator adds more. On a shared or public instance, lower the grant.
 
 Where to see the balance:
 
@@ -111,6 +114,9 @@ that endpoint.
 
 ## Enforcement
 
+Credit enforcement is on by default, so every action that uses credits checks
+the balance before any provider call.
+
 AI Visibility runs always use the credit ledger:
 
 - Creating a run reserves each probe's price.
@@ -120,23 +126,28 @@ AI Visibility runs always use the credit ledger:
   fund, in order, and skips the rest with the reason `insufficient_credits`.
   If it cannot fund any probe, the request fails with `402`.
 
-Everything else runs without a balance check by default and records its
-estimated cost as a usage event with the status `estimated`. Two settings
-change that:
+Serialization, prompt suggestions, trend discovery, content scoring, direct
+Content Intelligence runs and saved test runs (manual and scheduled) reserve
+their price before they start, settle it when they produce a result and
+release it when they do not. A request the balance cannot cover fails with
+`402` before any work starts. A scheduled run the balance cannot cover is
+skipped and tried again on a later scheduler tick.
 
-| Setting | When `true` |
+Two settings turn enforcement off for those actions, for example on a private
+instance where the balance should only be a meter. With them off, any account
+can spend on your provider keys without limit, so leave them on for any
+instance other people can use.
+
+| Setting | When `false` |
 |---|---|
-| `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT` | Serialization, prompt suggestions, trend discovery, content scoring and saved test runs (manual and scheduled) check the balance, reserve credits before they start, settle them on success and release them on failure. A request the balance cannot fund fails with `402`. |
-| `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` | Direct Content Intelligence runs check the balance and reserve credits when they are created. A request the balance cannot fund fails with `402`. |
-
-Turn both on when you want the balance to be a hard limit for every action,
-for example on a shared instance with a smaller grant.
+| `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT` | Serialization, prompt suggestions, trend discovery, content scoring and manual saved test runs run without a balance check and record no usage event. The `billing` block of a one-off action still shows the estimated cost, with `credits_enforced: false`. Scheduled saved test runs only need a balance above 0 and record no usage event either. |
+| `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` | Direct Content Intelligence runs run without a balance check. Each records its estimated cost as a usage event with the status `estimated`, which does not change the balance. |
 
 ## Credit lifecycle
 
 | State | Meaning |
 |---|---|
-| `estimated` | The expected cost was recorded without reserving credits. |
+| `estimated` | Only with `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT=false`: a direct Content Intelligence run recorded its expected cost without reserving credits. |
 | `reserved` | Credits were held before queued work started. |
 | `settled` | Credits were used for completed work. |
 | `released` | Reserved credits were returned because the work did not run or did not produce a usable result. |
@@ -150,7 +161,9 @@ Rules that hold across the console, API, MCP and CLI:
   reserved credits of every probe that has not started. Probes already running
   finish and settle normally.
 - Saved test runs, manual or scheduled, follow the same reserve, settle and
-  release steps when enforcement is on.
+  release steps. A saved test outside the
+  [run limits](../reference/limits.md#saved-tests) fails before any of them and
+  uses no credits.
 
 The credit ledger and the usage events behind these states are listed in
 [Enums](../reference/enums.md#credit-ledger-statuses). MCP tools return the

@@ -187,4 +187,9 @@ Next steps:
      XAI_API_KEY (Grok) and GEMINI_API_KEY (Gemini) are optional.
   2. docker compose -f deploy/compose/docker-compose.yml up --build
   3. Open http://localhost:3000 and create an account.
+
+This setup is for your own computer. The local Supabase stack uses published
+keys and passwords and may be reachable from your network. Read "The local
+Supabase stack" in apps/docs/src/content/docs/self-hosting/security.md, and
+use your own Supabase project for anything other machines reach.
 EOF

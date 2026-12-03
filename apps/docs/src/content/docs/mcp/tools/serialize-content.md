@@ -61,8 +61,13 @@ The response contains a `serialization` object:
       "billable": true,
       "credit_action": "pages.content.serialize",
       "estimated_credits": "1.00",
-      "credits_enforced": false,
-      "reason": "content_serialization_completed"
+      "credits_enforced": true,
+      "reason": "content_serialization_completed",
+      "status": "settled",
+      "action_decision_id": "9c2d4e6f-0000-4000-8000-000000000015",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "released_credits": "0.00"
     }
   }
 }
@@ -100,6 +105,6 @@ Serialize https://www.example.com and summarize the page structure.
 |---|---|
 | Missing `url` | The tool requires a URL. |
 | Invalid `extraction_mode` | Omit the field or use a supported profile. |
-| Insufficient credits | The account needs more credits. Only possible when credit enforcement is on. |
+| Insufficient credits | The account needs more credits. |
 | Page blocked | The target site blocked or denied the fetch. |
 | Unsafe URL | The URL points to `localhost`, a private network or another address the engine does not fetch. |

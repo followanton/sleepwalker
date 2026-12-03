@@ -32,6 +32,13 @@ See [Limits](../../reference/limits.md) for the limits shared with the API.
 A call over the limit fails with a rate limit error. Rejected calls do not
 count toward the limit.
 
+Each account can also have only 3 page actions in progress at the same time
+(`MAX_ACTIVE_PAGE_ACTIONS_PER_USER` on the engine): serialization, prompt
+suggestions, trend discovery and content scoring, counted together with the
+console and API keys. Another call fails with the reason
+`too_many_active_actions` until one of them finishes, so agents should not run
+more than a few of these tools in parallel.
+
 ## Large visibility runs
 
 Use one run creation call for batch work.

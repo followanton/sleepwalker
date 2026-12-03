@@ -8,7 +8,7 @@ local setup or are empty. Nothing defaults to a hosted service.
 
 | Where you run it | Where the settings live |
 |---|---|
-| Docker Compose | `deploy/compose/.env`, created by `scripts/setup-local-env.sh`. |
+| Docker Compose | `deploy/compose/.env`, created by `scripts/setup-local-env.sh`. The engine reads the whole file except the MCP OAuth client secret. The worker, scheduler, MCP server and console containers get only the variables their service in `deploy/compose/docker-compose.yml` lists, so a setting for one of them that is not listed there needs a line there too. |
 | Engine, worker or MCP server on your machine | `apps/engine/.env`. The engine and MCP server load it on start. Export it for the worker. |
 | Console development server | `apps/console/.env.local`. |
 | Any other host | The host's environment or secret manager. |
@@ -26,8 +26,8 @@ from `apps/engine` (or `/app` in the image).
 | Variable | Default | Meaning |
 |---|---|---|
 | `SUPABASE_URL` | required | Supabase API URL as the engine reaches it. In compose: `http://host.docker.internal:54321`. On your machine: `http://127.0.0.1:54321`. For a hosted project: `https://<project-ref>.supabase.co`. |
-| `SUPABASE_SERVICE_ROLE_KEY` | required | Secret. The service role key. It bypasses row level security, so only the engine, worker and MCP server may hold it. |
-| `SUPABASE_JWT_SECRET` | empty | Secret. Turns on HS256 verification of Supabase access tokens, for the local stack and for projects that still use the legacy JWT secret. At least 32 characters. When empty, the engine only accepts ES256 or RS256 tokens verified through the project's JWKS. See [Supabase](supabase.md#jwt-verification). |
+| `SUPABASE_SERVICE_ROLE_KEY` | required | Secret. The service role key. It bypasses row level security, so only the engine and the MCP server may hold it. |
+| `SUPABASE_JWT_SECRET` | empty | Secret. Turns on HS256 verification of Supabase access tokens, for the local stack and for projects that still use the legacy JWT secret. At least 32 characters. When empty, the engine only accepts ES256 or RS256 tokens verified through the project's JWKS. The engine logs a security warning at startup when this is the local stack's default secret, which is published. See [Supabase](supabase.md#jwt-verification). |
 | `SUPABASE_JWT_ISSUER` | empty | When set, the `iss` claim of every access token must equal it, for example `http://127.0.0.1:54321/auth/v1`. The engine does not derive it from `SUPABASE_URL`, because containers and browsers reach Supabase through different hosts. |
 
 ### AI provider keys
@@ -103,8 +103,8 @@ pair.
 | `ENABLE_VISIBILITY_PROBE_WORKER` | `true` | The internal routes the worker calls to run probes and Content Intelligence runs. |
 | `ENABLE_API_KEY_WRITE_SCOPES` | `true` | API keys can carry action scopes. When `false`, keys are read-only. |
 | `ENABLE_MCP_WRITE_TOKEN_SCOPES` | `true` | MCP tokens can carry action scopes. |
-| `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT` | `false` | One-off actions and saved test runs check the balance, reserve credits and settle them. See [Credits](credits.md#enforcement). |
-| `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` | `false` | Direct Content Intelligence runs check the balance and reserve credits. |
+| `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT` | `true` | One-off actions and saved test runs (manual and scheduled) check the balance, reserve credits and settle them. When `false`, they run without a balance check, except that a scheduled run still needs a balance above 0. See [Credits](credits.md#enforcement). |
+| `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` | `true` | Direct Content Intelligence runs check the balance and reserve credits. When `false`, they run without a balance check. |
 | `ENABLE_API_DOCS` | `false` | Serves the generated OpenAPI docs at `/docs`, `/redoc` and `/openapi.json`. |
 
 ### Email alerts
@@ -134,11 +134,15 @@ from Supabase Auth, which has its own SMTP settings. See
 | `API_KEY_RATE_LIMIT_PER_HOUR` | `300` | Authenticated requests per API key per hour. |
 | `SCHEDULER_BATCH_SIZE` | `5` | Saved tests claimed per scheduler tick. |
 | `MAX_ACTIVE_MANAGED_RUNS_PER_USER` | `3` | Saved test runs one user can have in progress at the same time. |
+| `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` | `3` | One-off actions that fetch a page (serialization, prompt suggestions, trend discovery and content scoring) one user can have in progress at the same time, from the console, API keys and MCP together. More get `429` with the reason `too_many_active_actions`. `0` turns the limit off. |
 | `AUDIT_RETENTION_DAYS` | `90` | Days to keep API and MCP audit events. The scheduler tick prunes older rows at most once a day. |
 | `RUN_DIR_RETENTION_DAYS` | `7` | Days to keep run output folders under `SW_OUTPUT_BASE`. |
 | `SW_OUTPUT_BASE` | a folder in the system temp directory | Where runs write their working files. |
 | `SW_LOG_FILE` | empty | Optional log file. When empty, logs go to standard output only. |
 | `LOG_LEVEL` | `INFO` | Log level. |
+
+The two in-progress limits are counted in each engine process. With several
+engine processes, each one allows that many.
 
 ## Worker
 
@@ -179,7 +183,10 @@ curl -s -X POST http://localhost:8000/v1/scheduler/tick \
 
 Each tick claims due saved tests (`SCHEDULER_BATCH_SIZE` at a time) and prunes
 old audit events once a day. Without a scheduler, saved tests only run when you
-start them.
+start them. A saved test whose balance cannot cover its run is skipped and
+tried again on a later tick. A saved test outside the
+[run limits](../reference/limits.md#saved-tests) gets a failed run that names
+the limit, without using credits or calling a provider.
 
 ## MCP server
 
@@ -202,6 +209,10 @@ from `apps/engine`. It is optional.
 | `MCP_ALLOWED_ORIGINS` | `http://localhost:*,http://127.0.0.1:*` | Accepted browser origins. |
 | `MCP_RATE_LIMIT_PER_HOUR` | `60` | Tool calls per user per hour, not counting run status polls. `0` turns the limit off. |
 | `MCP_STATUS_RATE_LIMIT_PER_HOUR` | `1200` | Run status polls per user per hour. |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1,::1` | A uvicorn setting: the reverse proxies whose `X-Forwarded-For` header uvicorn trusts. The OAuth sign-in limits count per client address. Behind a proxy, list the proxy's address as the MCP server sees it, or every client shares the proxy's count. Never use `*` when clients can reach the MCP server without the proxy. |
+
+For the settings the MCP server reads itself, here and in the next table, an
+empty value counts as unset. An empty `FORWARDED_ALLOW_IPS` trusts no proxy.
 
 ### MCP OAuth
 
@@ -217,15 +228,39 @@ address. See [Security](security.md#mcp-oauth).
 | `MCP_OAUTH_CLIENT_DISPLAY_NAME` | empty | Name shown on the sign-in page. When empty, the page uses neutral wording. |
 | `MCP_OAUTH_ALLOW_PUBLIC_CLIENT` | `false` | Allow the client to exchange codes without a client secret (PKCE only). |
 | `MCP_OAUTH_ALLOW_CIMD_CLIENTS` | `false` | Accept clients that identify themselves with a client ID metadata document URL. |
-| `MCP_OAUTH_CIMD_ALLOWED_HOSTS` | empty | Hosts allowed to serve client ID metadata documents, for example `claude.ai`. |
+| `MCP_OAUTH_CIMD_ALLOWED_HOSTS` | empty | Hosts allowed to serve client ID metadata documents, for example `claude.ai`. The server fetches a document only over HTTPS on port 443 and only from a public address, without a proxy, without following redirects, and gives up after 10 seconds. |
 | `MCP_OAUTH_CIMD_METADATA_MAX_BYTES` | `32768` | Largest client ID metadata document the server reads. |
-| `MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE` | `30` | Authorization attempts per minute for client ID metadata document clients. |
+| `MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE` | `30` | Authorization requests per minute from one client address for client ID metadata document clients. `0` turns the limit off. |
 | `MCP_OAUTH_ALLOW_TOKEN_PASTE` | `false` | Let the sign-in page accept an existing MCP token instead of an account sign-in. |
+| `MCP_OAUTH_ALLOW_SIGNUP` | `false` | Show a sign-up form on the sign-in page, so people without an account can create one there. When `false`, the page only signs in existing accounts. This does not change whether Supabase Auth itself accepts sign-ups. |
+| `MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS` | `30` | Sign-in attempts per client address in each window: passwords, email codes, sign-ups and pasted tokens. `0` turns the limit off. |
+| `MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT` | `10` | Wrong passwords or email codes for one account in each window. After that, the page refuses that account until the window has passed, even with the right password. `0` turns the limit off. |
+| `MCP_OAUTH_LOGIN_WINDOW_SECONDS` | `900` | Length of the window for both sign-in limits (15 minutes). |
 | `MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS` | `2592000` | Lifetime of OAuth access tokens (30 days). |
 | `MCP_OAUTH_CODE_TTL_SECONDS` | `300` | Lifetime of authorization codes. |
 | `MCP_OAUTH_CODE_STORE` | `database` | Where authorization codes live. `memory` only works with a single server process. |
 | `MCP_OAUTH_DEFAULT_SCOPES` | read scopes, plus action scopes when write tools are on | Scopes granted when a client asks for none. |
 | `MCP_OAUTH_SUPPORTED_SCOPES` | same as the defaults | Scopes a client may request. |
+
+The sign-in limits live in the memory of one MCP server process. A restart
+clears them, and several processes each keep their own counts. Supabase Auth
+also limits sign-ins per address, but it sees every sign-in from the MCP
+server's address, so its limit works as one shared count for all of them.
+
+## Local mode
+
+[Local mode](../mcp/local.md) runs the MCP server on its own, started by your
+MCP client with `uv run sleepwalker_mcp.py` from `apps/engine`. It reads the
+[AI provider keys](#ai-provider-keys) and the
+[model and timeout overrides](#model-and-timeout-overrides) above, plus these
+settings. It needs no Supabase, engine or shared secrets.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SLEEPWALKER_DATA_DIR` | `~/.sleepwalker` | Folder for the local SQLite database. Use an absolute path: a relative path is taken from `apps/engine`, the folder the server runs in. |
+| `SLEEPWALKER_MAX_WORKERS` | `4` | How many AI Visibility probes and Content Intelligence runs local mode works on at the same time, 1 to 16. The one-off tools, such as content scoring, call the providers directly and do not count. |
+| `MCP_ENABLE_WRITE_TOOLS` | `true` | When `false`, local mode only offers the eight tools that read stored runs: the model list, the run lists and status tools, `get_sleepwalker_prompt_response`, `get_sleepwalker_summaries` and `get_sleepwalker_reports_by_url`. |
+| `LOG_LEVEL` | `WARNING` | Set it to `INFO` to log the start and each request to stderr. |
 
 ## Console
 

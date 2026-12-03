@@ -4,6 +4,8 @@ from __future__ import annotations
 from dotenv import load_dotenv
 load_dotenv()
 
+import functools
+import hashlib
 import logging
 import math
 import os
@@ -55,6 +57,7 @@ from sleepwalker.actions import (
     expand_visibility_probes,
     probe_credit_units,
     sanitize_models_map,
+    validate_saved_visibility_test,
 )
 from sleepwalker.ac_models import (
     VISIBILITY_MODEL_CATALOG,
@@ -82,7 +85,6 @@ from mcp_security import (
     token_display_prefix,
 )
 from api_security import (
-    DEFAULT_API_SCOPES,
     API_READ_SCOPES,
     API_CONTENT_SCORE_SCOPE,
     API_CONTENT_RUNS_CREATE_SCOPE,
@@ -171,6 +173,17 @@ if SUPABASE_JWT_SECRET and len(SUPABASE_JWT_SECRET) < _MIN_JWT_SECRET_LENGTH:
     raise RuntimeError(
         f"SUPABASE_JWT_SECRET must be at least {_MIN_JWT_SECRET_LENGTH} characters"
     )
+# SHA-256 of the JWT secret that the Supabase CLI gives every local stack. The
+# value is published in the CLI's source, so anyone can sign access tokens with
+# it. Only the hash is kept here, so the value never appears in code or logs.
+_SUPABASE_CLI_DEFAULT_JWT_SECRET_SHA256 = "a064b502e61d27e94b8717290e5e1b32e36720e9fbdf952ec81a84c07128cb37"  # gitleaks:allow
+
+
+def _is_well_known_jwt_secret(secret: str) -> bool:
+    if not secret:
+        return False
+    digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, _SUPABASE_CLI_DEFAULT_JWT_SECRET_SHA256)
 
 # --- Shared secrets for internal callers ---
 # Each one is optional: when unset, its routes stay closed. When set, it must
@@ -199,6 +212,14 @@ _MAX_ACTIVE_MANAGED_RUNS_PER_USER = _env_int("MAX_ACTIVE_MANAGED_RUNS_PER_USER",
 _active_managed_runs_by_user: Dict[str, int] = {}
 _active_managed_runs_lock = threading.Lock()
 
+# The same kind of guard for one-off actions that fetch a page while the
+# request waits (serialization, prompt suggestions, trend discovery, content
+# scoring). It applies to every caller: console sessions, API keys and MCP
+# tokens. Zero or less turns it off. Also counted per process.
+_MAX_ACTIVE_PAGE_ACTIONS_PER_USER = _env_int("MAX_ACTIVE_PAGE_ACTIONS_PER_USER", 3)
+_active_page_actions_by_user: Dict[str, int] = {}
+_active_page_actions_lock = threading.Lock()
+
 # Non-reentrant guard so two overlapping scheduler ticks cannot process the same
 # due test concurrently (which would double-reserve/settle its credits, duplicate
 # the run row, and double-send its alert). See scheduler_tick.
@@ -212,10 +233,12 @@ ENABLE_VISIBILITY_ACTION_ENDPOINTS = _env_flag("ENABLE_VISIBILITY_ACTION_ENDPOIN
 ENABLE_TOOLBOX_ACTION_ENDPOINTS = _env_flag("ENABLE_TOOLBOX_ACTION_ENDPOINTS", True)
 # Both internal worker routes.
 ENABLE_VISIBILITY_PROBE_WORKER = _env_flag("ENABLE_VISIBILITY_PROBE_WORKER", True)
-# Credits always meter usage. These switches also refuse work the user's
-# balance cannot cover.
-ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT = _env_flag("ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT", False)
-ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT = _env_flag("ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT", False)
+# Credit enforcement. On by default: work the user's balance cannot cover is
+# refused, and credits are reserved before work starts and settled after it.
+# Turning a switch off removes the balance check for that kind of work, so any
+# account could spend on your provider keys without limit.
+ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT = _env_flag("ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT", True)
+ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT = _env_flag("ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT", True)
 # Write scopes for new MCP tokens and API keys. Set to false to issue only
 # read-only credentials.
 ENABLE_MCP_WRITE_TOKEN_SCOPES = _env_flag("ENABLE_MCP_WRITE_TOKEN_SCOPES", True)
@@ -1631,6 +1654,21 @@ def _quiet_http_client_loggers() -> None:
 _quiet_http_client_loggers()
 
 
+def _warn_if_jwt_secret_is_well_known() -> None:
+    """Warn loudly at startup when tokens are verified with the CLI's public secret."""
+
+    if not _is_well_known_jwt_secret(SUPABASE_JWT_SECRET):
+        return
+    logger.warning(
+        "Security warning: SUPABASE_JWT_SECRET is the default JWT secret of the "
+        "Supabase CLI's local stack. It is published, so anyone who can reach this "
+        "engine can create access tokens for any user. Use this setup only on your "
+        "own computer. For an instance that other machines can reach, use your own "
+        "Supabase project with its own keys (docs: self-hosting/supabase, "
+        "\"Your own Supabase project\")."
+    )
+
+
 def _init_engine() -> None:
     """Best-effort one-time engine initialisation: logging and boot diagnostics."""
 
@@ -1638,6 +1676,7 @@ def _init_engine() -> None:
         _configure_logging()
     except Exception:  # pragma: no cover - logging failures must not break the API
         logger.exception("Failed to initialise logging")
+    _warn_if_jwt_secret_is_well_known()
     try:
         _log_visibility_model_resolution()
     except Exception:  # pragma: no cover - a logging aid must never block boot
@@ -2887,6 +2926,57 @@ def _release_managed_run_slot(user_id: str) -> None:
             _active_managed_runs_by_user[user_id] = active_count - 1
 
 
+@contextmanager
+def _page_action_slot(user_id: str):
+    """Hold one of the user's slots for a one-off action that fetches a page, or raise 429."""
+
+    limit = _MAX_ACTIVE_PAGE_ACTIONS_PER_USER
+    if limit <= 0:
+        yield
+        return
+    with _active_page_actions_lock:
+        active_count = _active_page_actions_by_user.get(user_id, 0)
+        if active_count >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": "Please wait for one of your page actions to finish.",
+                    "reason": "too_many_active_actions",
+                    "active": active_count,
+                    "limit": limit,
+                },
+            )
+        _active_page_actions_by_user[user_id] = active_count + 1
+    try:
+        yield
+    finally:
+        with _active_page_actions_lock:
+            active_count = _active_page_actions_by_user.get(user_id, 0)
+            if active_count <= 1:
+                _active_page_actions_by_user.pop(user_id, None)
+            else:
+                _active_page_actions_by_user[user_id] = active_count - 1
+
+
+def _limit_active_page_actions(action):
+    """Run a one-off page action inside one of its user's page action slots.
+
+    The wrapped helpers take (supabase_client, user_info, ...) and serve the
+    console, API keys and the MCP server alike, so the limit covers them all.
+    """
+
+    @functools.wraps(action)
+    def run(supabase_client, user_info, *args, **kwargs):
+        user_id = str((user_info or {}).get("user_id") or "")
+        if not user_id:
+            # The helper refuses the request itself.
+            return action(supabase_client, user_info, *args, **kwargs)
+        with _page_action_slot(user_id):
+            return action(supabase_client, user_info, *args, **kwargs)
+
+    return run
+
+
 def _managed_prompt_list(value: Any) -> List[str]:
     if not isinstance(value, list):
         return []
@@ -2896,6 +2986,63 @@ def _managed_prompt_list(value: Any) -> List[str]:
         if prompt:
             prompts.append(prompt)
     return prompts
+
+
+def _managed_competitor_list(value: Any) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    return [name for name in (_mcp_text(item).strip() for item in value if item is not None) if name]
+
+
+def _saved_test_limit_problem(test: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return why a saved AI Visibility test breaks the action limits, or None.
+
+    Saved tests are rows users write through the database API, so they are
+    checked against the same limits as runs created through the API
+    (sleepwalker/actions.py) before any credit or provider work starts.
+    """
+
+    if test.get("test_type") != "ai_citations":
+        return None
+    limits = DEFAULT_ACTION_LIMITS
+    prompts = _managed_prompt_list(test.get("prompts"))
+    platforms = _parse_platforms(_mcp_text(test.get("ai_platforms") or "perplexity"))
+    competitors = _managed_competitor_list(test.get("competitors"))
+    try:
+        validate_saved_visibility_test(prompts, platforms, competitors, limits)
+    except ValueError as exc:
+        reason = str(exc)
+    else:
+        return None
+    messages = {
+        "too_many_prompts": (
+            f"This saved test has {len(prompts)} prompts, more than the limit of "
+            f"{limits.max_prompts} per run."
+        ),
+        "prompt_too_long": (
+            f"A prompt in this saved test is longer than the limit of "
+            f"{limits.max_prompt_chars} characters."
+        ),
+        "too_many_platforms": (
+            f"This saved test uses {len(platforms)} platforms, more than the limit of "
+            f"{limits.max_platforms} per run."
+        ),
+        "too_many_probes": (
+            f"This saved test needs {len(prompts) * len(platforms)} probes "
+            f"({len(prompts)} prompts on {len(platforms)} platforms), more than the "
+            f"limit of {limits.max_probes} per run."
+        ),
+        "too_many_competitors": (
+            f"This saved test tracks {len(competitors)} competitors, more than the "
+            f"limit of {limits.max_competitors}."
+        ),
+    }
+    message = messages.get(reason, "This saved test is outside the run limits.")
+    return {
+        "reason": "saved_test_over_limits",
+        "errors": [reason],
+        "message": f"{message} Create a saved test within the limits instead.",
+    }
 
 
 def _managed_run_credit_plan(test: Dict[str, Any], test_type: str) -> Optional[Dict[str, Any]]:
@@ -3052,9 +3199,14 @@ def _run_managed_test_for_user(
             raise HTTPException(status_code=400, detail="No brand name configured for this AI Citations test.")
         if not platforms:
             raise HTTPException(status_code=400, detail="No supported AI platforms configured for this AI Citations test.")
+        # The same action limits as API runs, before any credit or provider work.
+        limit_problem = _saved_test_limit_problem(test)
+        if limit_problem:
+            raise HTTPException(status_code=400, detail=limit_problem)
         _require_configured_visibility_platforms(platforms)
         test["prompts"] = prompts
         test["brand_name"] = brand_name
+        test["competitors"] = _managed_competitor_list(test.get("competitors"))
 
     _acquire_managed_run_slot(user_id)
     try:
@@ -5654,6 +5806,7 @@ def _slice_content_view(content_view: str, *, offset: int, max_chars: int) -> Di
     }
 
 
+@_limit_active_page_actions
 def _serialize_page_content_for_user(
     supabase_client,
     user_info: Dict[str, Any],
@@ -5843,6 +5996,7 @@ def _serialize_page_content_for_user(
     }, billable=True, reason="content_serialization_completed")
 
 
+@_limit_active_page_actions
 def _suggest_visibility_prompts_for_user(
     supabase_client,
     user_info: Dict[str, Any],
@@ -6133,6 +6287,7 @@ def _compact_content_score_payload(scores_result: Dict[str, Any]) -> Dict[str, A
     }
 
 
+@_limit_active_page_actions
 def _discover_content_trends_for_user(
     supabase_client,
     user_info: Dict[str, Any],
@@ -6369,6 +6524,7 @@ def _discover_content_trends_for_user(
     }, billable=True, reason="trend_discovery_completed")
 
 
+@_limit_active_page_actions
 def _score_content_for_user(
     supabase_client,
     user_info: Dict[str, Any],
@@ -8960,7 +9116,9 @@ def _public_api_key_row(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _normalize_api_key_create_scopes(scopes: Optional[List[str]]) -> List[str]:
-    normalized = list(normalize_api_scopes(scopes or DEFAULT_API_SCOPES))
+    # No scopes, or an empty list, creates a read-only key. Action scopes are
+    # granted only when the caller names them.
+    normalized = list(normalize_api_scopes(scopes))
     unsupported = [scope for scope in normalized if scope not in SUPPORTED_API_SCOPES]
     if unsupported:
         raise HTTPException(
@@ -9548,11 +9706,27 @@ def _get_usage_summary_for_user(
             "credit_metering": "usage_meter",
             "read_endpoint_metered": False,
             "notes": [
-                "Credits meter usage. Runs are refused for a low balance only when credit enforcement is turned on.",
+                _credit_enforcement_note(),
                 "Read-only usage calls are not charged.",
             ],
         },
     }
+
+
+def _credit_enforcement_note() -> str:
+    """Describe this instance's credit enforcement for the usage response."""
+
+    if ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT and ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT:
+        return "Credits meter usage, and work the balance cannot cover is refused."
+    if ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT or ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT:
+        return (
+            "Credits meter usage. AI Visibility runs and some other actions are refused "
+            "for a low balance; this instance runs the rest without a balance check."
+        )
+    return (
+        "Credits meter usage. Only AI Visibility runs are refused for a low balance; "
+        "this instance runs other actions without a balance check."
+    )
 
 
 def _usage_month(now: Optional[datetime] = None) -> str:
@@ -9710,10 +9884,11 @@ def _run_scheduled_ac_test(
 ) -> Dict[str, Any]:
     """Run a scheduled AI Citations test."""
 
-    prompts = test.get("prompts") or []
+    # The same cleaned lists the action limit check counted.
+    prompts = _managed_prompt_list(test.get("prompts"))
     brand_name = test.get("brand_name") or ""
     ai_platforms = test.get("ai_platforms") or "perplexity"  # Default to perplexity
-    competitors = test.get("competitors") or []
+    competitors = _managed_competitor_list(test.get("competitors"))
     # Extract i18n params (default to English/US)
     i18n_language = test.get("language") or "en"
     i18n_country = test.get("country") or "US"
@@ -9799,6 +9974,46 @@ def _run_scheduled_ac_test(
     return {"test_id": test_id, "status": status}
 
 
+def _record_scheduled_limit_failure(
+    supabase_client,
+    test: Dict[str, Any],
+    url: str,
+    problem: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Record a failed scheduled run for a saved test over the action limits.
+
+    Nothing is reserved and no provider is called. The claim starts without
+    billing and completes with a failed run whose explanation says which
+    limit the test breaks, so the scheduler moves on to the next test.
+    """
+
+    test_id = test["id"]
+    logger.warning(
+        "Scheduled test %s for user %s is over the action limits: %s",
+        test_id, test.get("user_id"), ", ".join(problem.get("errors") or []),
+    )
+    started = supabase_client.rpc("start_scheduled_test_claim", {
+        "p_test_id": test_id, "p_claim_token": test.get("_schedule_claim"),
+    }).execute().data
+    if not isinstance(started, dict) or started.get("started") is not True:
+        raise RuntimeError("Scheduled claim did not start")
+    test["_schedule_billing"] = None
+    _persist_scheduled_run(supabase_client, test, {
+        "status": "fail",
+        "explanation": problem["message"],
+        "url": url,
+        "ca_result": {},
+        "overall_score": None,
+        "overall_band": None,
+    })
+    return {
+        "test_id": test_id,
+        "status": "fail",
+        "reason": problem["reason"],
+        "errors": list(problem.get("errors") or []),
+    }
+
+
 def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]:
     """Run a single scheduled test and update the database."""
     test_id = test["id"]
@@ -9855,6 +10070,12 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
         except Exception as update_exc:
             logger.error("Failed to disable unsafe scheduled test %s: %s", test_id, update_exc)
         return {"test_id": test_id, "status": "skipped", "reason": "unsafe_url", "detail": exc.detail}
+
+    # A test over the action limits never reaches credits or providers: the
+    # user sees a failed run that says why, and the next occurrence checks again.
+    limit_problem = _saved_test_limit_problem(test)
+    if limit_problem:
+        return _record_scheduled_limit_failure(supabase_client, test, url, limit_problem)
 
     billing_context: Optional[Dict[str, Any]] = None
     if test_type in {"content_intelligence", "ai_citations"}:

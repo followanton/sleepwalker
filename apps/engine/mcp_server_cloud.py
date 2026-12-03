@@ -5,7 +5,8 @@ Security model:
 - MCP streamable HTTP transport at /mcp
 - Authorization: Bearer sw_mcp_live_... required on every MCP request
 - tokens are per-user, hashed in Supabase, scoped, revocable, and auditable
-- tools expose Content Intelligence and AI Visibility only
+- tools expose Content Intelligence and AI Visibility only; the tool catalog
+  lives in mcp_tools.py, and this module supplies its runtime
 - tool work runs in the engine, reached through its internal routes with the
   shared ENGINE_INTERNAL_MCP_SECRET
 """
@@ -19,17 +20,21 @@ import functools
 import hashlib
 import hmac
 import html
+import http.client
 import json
 import re
 import secrets
-import uuid
+import socket
+import ssl
+import threading
+import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from typing import Annotated, Any, AsyncIterator, Optional
-from urllib.parse import parse_qs, parse_qsl, quote, urlencode, unquote, urlsplit, urlunsplit
+from typing import Any, AsyncIterator, Optional
+from urllib.parse import parse_qs, parse_qsl, urlencode, unquote, urlsplit, urlunsplit
 
 import anyio
 import requests
@@ -38,24 +43,16 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
-from mcp.server import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from secret_policy import optional_strong_secret, require_strong_secret
-from sleepwalker.actions import VISIBILITY_PLATFORM_ALIASES
+from sleepwalker.http_transport import _PublicHTTPSConnection
+from mcp_tools import create_server, write_tools_enabled_from_env
 from mcp_security import (
     DEFAULT_MCP_SCOPES,
     MCP_ACTION_SCOPES,
-    MCP_CONTENT_RUNS_CREATE_SCOPE,
-    MCP_CONTENT_SCORE_SCOPE,
-    MCP_CONTENT_TRENDS_DISCOVER_SCOPE,
-    MCP_PAGES_CONTENT_SERIALIZE_SCOPE,
     MCP_RUNS_WRITE_SCOPE,
-    MCP_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
-    MCP_VISIBILITY_RUNS_CREATE_SCOPE,
     MCP_WRITE_SCOPES,
     McpAuthError,
     McpTokenRecord,
@@ -89,197 +86,25 @@ def _harden_dependency_logging() -> None:
 
 _harden_dependency_logging()
 
-HOSTED_MCP_TEST_TYPES = {"content_intelligence", "ai_citations"}
-MCP_VISIBILITY_POLL_STATUSES = {"queued", "running", "partially_queued"}
-MCP_VISIBILITY_TERMINAL_STATUSES = {"completed", "failed", "cancelled", "partially_completed"}
-MCP_CONTENT_POLL_STATUSES = {"queued", "running"}
-MCP_CONTENT_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
-MCP_POLL_AFTER_SECONDS = 15
-MCP_TEST_TYPE_ALIASES = {
-    "content intelligence": "content_intelligence",
-    "content_intelligence": "content_intelligence",
-    "content-intelligence": "content_intelligence",
-    "ci": "content_intelligence",
-    "content": "content_intelligence",
-    "ai citations": "ai_citations",
-    "ai_citations": "ai_citations",
-    "ai-citations": "ai_citations",
-    "ai visibility": "ai_citations",
-    "visibility": "ai_citations",
-    "citations": "ai_citations",
-    "ac": "ai_citations",
-}
-MCP_STATUS_ALIASES = {
-    "pending": "queued",
-    "queue": "queued",
-    "queued": "queued",
-    "in progress": "running",
-    "processing": "running",
-    "active": "running",
-    "running": "running",
-    "done": "completed",
-    "complete": "completed",
-    "completed": "completed",
-    "finished": "completed",
-    "success": "completed",
-    "successful": "completed",
-    "partial": "partially_completed",
-    "partially complete": "partially_completed",
-    "partially completed": "partially_completed",
-    "partially_completed": "partially_completed",
-    "cancelled": "cancelled",
-    "canceled": "cancelled",
-    "failed": "failed",
-    "failure": "failed",
-    "error": "failed",
-    "errored": "failed",
-}
-MCP_ANALYSIS_DEPTH_ALIASES = {
-    "score": "score",
-    "score only": "score",
-    "quick": "score",
-    "compact": "score",
-    "light": "score",
-    "lite": "score",
-    "summary": "score",
-    "full": "full",
-    "full report": "full",
-    "complete": "full",
-    "complete report": "full",
-    "deep": "full",
-    "detailed": "full",
-}
-MCP_EXTRACTION_MODE_ALIASES = {
-    "ssr": "ssr",
-    "default": "ssr",
-    "fast": "ssr",
-    "standard": "ssr",
-    "csr": "csr",
-    "browser": "csr",
-    "rendered": "csr",
-    "javascript": "csr",
-    "js": "csr",
-    "full": "full",
-    "complete": "full",
-    "deep": "full",
-}
 
-McpLanguage = Annotated[
-    str,
-    Field(description="Language for analysis and generated text. Use ISO language codes such as en, nl, de, or et."),
-]
-McpCountry = Annotated[
-    str,
-    Field(description="Market context for analysis. Use ISO country codes such as US, NL, DE, or EE."),
-]
-McpIdempotencyKey = Annotated[
-    Optional[str],
-    Field(description="Optional stable key for retries. Reusing it helps avoid duplicate queued runs."),
-]
-McpUrl = Annotated[str, Field(description="Public page URL to analyze.")]
-McpSearchUrl = Annotated[str, Field(description="URL to search for in saved tests and reports.")]
-McpOptionalUrl = Annotated[
-    Optional[str],
-    Field(description="Public URL for a new direct Content Intelligence run. Send either url or test_id, not both."),
-]
-McpTestId = Annotated[str, Field(description="Saved test ID.")]
-McpOptionalTestId = Annotated[
-    Optional[str],
-    Field(description="Existing saved Content Intelligence test to rerun. Send either test_id or url, not both."),
-]
-McpTestIdFilter = Annotated[Optional[str], Field(description="Optional saved test ID filter.")]
-McpRunId = Annotated[str, Field(description="Sleepwalker run ID returned by a create or list tool.")]
-McpLimit = Annotated[int, Field(description="Maximum number of items to return.")]
-McpStartingAfter = Annotated[
-    Optional[str],
-    Field(description="Pagination cursor: pass the previous page's next_starting_after to fetch the next page."),
-]
-McpStatus = Annotated[
-    Optional[str],
-    Field(description="Optional status filter. Common values are queued, running, completed, failed, and cancelled."),
-]
-McpTestType = Annotated[
-    Optional[str],
-    Field(description="Optional report type filter. Use content_intelligence or ai_visibility."),
-]
-McpBrandName = Annotated[Optional[str], Field(description="Optional brand or entity filter.")]
-McpRequiredBrandName = Annotated[str, Field(description="Brand or entity the prompts should track.")]
-McpExtractionMode = Annotated[
-    str,
-    Field(description="How Sleepwalker retrieves page content. These actions read the page as a fast static fetch (the same content an AI crawler sees); leave the default. Other values are accepted for compatibility but are treated as the static fetch."),
-]
-McpMaxChars = Annotated[int, Field(description="Maximum number of characters to return.")]
-McpOffset = Annotated[int, Field(description="Character offset for paginating long content.")]
-McpIncludeResult = Annotated[
-    bool,
-    Field(description="Include the full result payload. Prefer false while polling queued or running work."),
-]
-McpIncludeResults = Annotated[
-    bool,
-    Field(description="Include full AI responses and citations. Prefer false while polling queued or running work."),
-]
-McpResultsOffset = Annotated[
-    int,
-    Field(description="With include_results, skip this many results (paging for large runs)."),
-]
-McpResultsLimit = Annotated[
-    Optional[int],
-    Field(description="With include_results, return at most this many results. Omit for all. Use with results_offset to page large runs; results_total in ca_result reports the full count."),
-]
-McpIncludeProbes = Annotated[bool, Field(description="Include probe-level progress for an AI Visibility run.")]
-McpTargetEntity = Annotated[
-    str,
-    Field(description="Brand, product, person, or organization to track in AI answers."),
-]
-McpPrompts = Annotated[Optional[list[str]], Field(description="Questions to ask across selected AI platforms.")]
-McpPlatforms = Annotated[
-    Optional[list[str]],
-    Field(description="AI platforms to query. Use perplexity, openai or ChatGPT, grok or xAI, and gemini."),
-]
-class McpProbeInput(BaseModel):
-    """One explicit AI Visibility probe: a prompt on a platform, optionally pinned to a model."""
+def _env_int(name: str, default: int) -> int:
+    """Integer setting. Unset or empty means the default, like the text settings."""
 
-    prompt: str = Field(description="Prompt to execute on the platform.")
-    platform: str = Field(description="Platform slug or label: perplexity, openai/ChatGPT, grok/xAI, gemini.")
-    model: Optional[str] = Field(
-        None,
-        description="Pin the AI model for this probe: a model id from list_sleepwalker_visibility_models, or a role keyword: latest (current flagship), prior (previous generation), default. Omit for the platform default. Every model, including a default, uses its own number of credits per probe; read credits_per_probe from list_sleepwalker_visibility_models.",
-    )
-    language: Optional[str] = Field(None, description="ISO language code; defaults to the run-level language.")
-    country: Optional[str] = Field(None, description="ISO country code; defaults to the run-level country.")
-    target_entity: Optional[str] = Field(None, description="Overrides the run-level target entity for this probe.")
+    raw = (os.environ.get(name) or "").strip()
+    return int(raw) if raw else default
 
 
-McpProbes = Annotated[
-    Optional[list[McpProbeInput]],
-    Field(description="Explicit probe list. Use when prompts, models, or locales differ per platform; otherwise use prompts x platforms, optionally with the models map."),
-]
-McpModels = Annotated[
-    Optional[dict[str, str]],
-    Field(description="Per-platform model overrides for matrix mode, e.g. {\"openai\": \"latest\", \"gemini\": \"gemini-4-argon\"}. Values are model ids from list_sleepwalker_visibility_models or the keywords latest / prior / default. Platforms not listed run their default model, which uses its own number of credits per probe; read every model's exact credits_per_probe from list_sleepwalker_visibility_models."),
-]
-McpCompetitors = Annotated[Optional[list[str]], Field(description="Optional competing brands or entities to track alongside the target.")]
-McpAnalysisDepth = Annotated[
-    str,
-    Field(description="Use score for a faster scoring run or full for the complete Content Intelligence result."),
-]
-McpIndustry = Annotated[Optional[str], Field(description="Optional industry context for Content Intelligence scoring.")]
-McpTrends = Annotated[Optional[list[dict[str, Any]]], Field(description="Optional trends from discover_sleepwalker_content_trends.")]
-McpResultIndex = Annotated[Optional[int], Field(description="Index in the flattened AI Visibility result list.")]
-McpPlatform = Annotated[Optional[str], Field(description="Platform filter when selecting a response by platform and prompt index.")]
-McpPromptIndex = Annotated[int, Field(description="Prompt position within the selected platform.")]
-McpIncludeCitations = Annotated[bool, Field(description="Include citation details when available.")]
-McpDays = Annotated[int, Field(description="Lookback window in days.")]
-McpRuns = Annotated[int, Field(description="Number of recent runs to compare.")]
-McpMinFrequency = Annotated[
-    int,
-    Field(description="Minimum number of appearances required for a recommendation to count as recurring."),
-]
-MCP_RATE_LIMIT_PER_HOUR = int(os.environ.get("MCP_RATE_LIMIT_PER_HOUR", "60"))
+def _env_flag(name: str) -> bool:
+    """On/off setting that is off unless set to 1, true, yes or on."""
+
+    return (os.environ.get(name) or "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+MCP_RATE_LIMIT_PER_HOUR = _env_int("MCP_RATE_LIMIT_PER_HOUR", 60)
 # Status polls follow the server's own polling guidance (10-30s, up to 360/hour
 # per active run), so they get their own budget instead of consuming the main
 # one. The default absorbs three concurrent runs polled at the fastest cadence.
-MCP_STATUS_RATE_LIMIT_PER_HOUR = int(os.environ.get("MCP_STATUS_RATE_LIMIT_PER_HOUR", "1200"))
+MCP_STATUS_RATE_LIMIT_PER_HOUR = _env_int("MCP_STATUS_RATE_LIMIT_PER_HOUR", 1200)
 MCP_STATUS_POLL_TOOLS = frozenset({
     "get_sleepwalker_content_run_status",
     "get_sleepwalker_visibility_run_status",
@@ -291,7 +116,7 @@ ENGINE_INTERNAL_BASE_URL = (os.environ.get("ENGINE_INTERNAL_BASE_URL") or "http:
 # Required and strong: whoever holds it can act as any user on the engine's
 # internal MCP routes. A missing or weak value stops the server at startup.
 ENGINE_INTERNAL_MCP_SECRET = require_strong_secret("ENGINE_INTERNAL_MCP_SECRET")
-ENGINE_INTERNAL_TIMEOUT_SECONDS = int(os.environ.get("ENGINE_INTERNAL_TIMEOUT_SECONDS", "180"))
+ENGINE_INTERNAL_TIMEOUT_SECONDS = _env_int("ENGINE_INTERNAL_TIMEOUT_SECONDS", 180)
 _current_mcp_token: ContextVar[Optional[McpTokenRecord]] = ContextVar("current_mcp_token", default=None)
 
 MCP_PUBLIC_BASE_URL = (os.environ.get("MCP_PUBLIC_BASE_URL") or "http://localhost:8002").strip().rstrip("/")
@@ -302,28 +127,22 @@ MCP_OAUTH_CLIENT_DISPLAY_NAME = (os.environ.get("MCP_OAUTH_CLIENT_DISPLAY_NAME")
 # Optional; a value that is set must be strong (checked at startup).
 MCP_OAUTH_CLIENT_SECRET = optional_strong_secret("MCP_OAUTH_CLIENT_SECRET") or ""
 MCP_OAUTH_CODE_STORE = (os.environ.get("MCP_OAUTH_CODE_STORE") or "database").strip().lower()
-MCP_OAUTH_CODE_TTL_SECONDS = int(os.environ.get("MCP_OAUTH_CODE_TTL_SECONDS", "300"))
-MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS", str(30 * 24 * 60 * 60)))
-MCP_OAUTH_CIMD_METADATA_MAX_BYTES = int(os.environ.get("MCP_OAUTH_CIMD_METADATA_MAX_BYTES", "32768"))
-MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE = int(os.environ.get("MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE", "30"))
-MCP_OAUTH_ALLOW_PUBLIC_CLIENT = (os.environ.get("MCP_OAUTH_ALLOW_PUBLIC_CLIENT") or "false").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-MCP_OAUTH_ALLOW_TOKEN_PASTE = (os.environ.get("MCP_OAUTH_ALLOW_TOKEN_PASTE") or "false").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-MCP_ENABLE_WRITE_TOOLS = (os.environ.get("MCP_ENABLE_WRITE_TOOLS") or "true").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+MCP_OAUTH_CODE_TTL_SECONDS = _env_int("MCP_OAUTH_CODE_TTL_SECONDS", 300)
+MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS = _env_int("MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS", 30 * 24 * 60 * 60)
+MCP_OAUTH_CIMD_METADATA_MAX_BYTES = _env_int("MCP_OAUTH_CIMD_METADATA_MAX_BYTES", 32768)
+MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE = _env_int("MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE", 30)
+MCP_OAUTH_ALLOW_PUBLIC_CLIENT = _env_flag("MCP_OAUTH_ALLOW_PUBLIC_CLIENT")
+MCP_OAUTH_ALLOW_TOKEN_PASTE = _env_flag("MCP_OAUTH_ALLOW_TOKEN_PASTE")
+# Off by default: the sign-in page only signs in existing accounts. When on, it
+# also offers a sign-up form that creates accounts through Supabase Auth.
+MCP_OAUTH_ALLOW_SIGNUP = _env_flag("MCP_OAUTH_ALLOW_SIGNUP")
+# Attempt limits for the sign-in page, kept in this process's memory. Every
+# sign-in, sign-up and code check counts against the client address; failed
+# password and code checks also count against the account. 0 turns a limit off.
+MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS = _env_int("MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS", 30)
+MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT = _env_int("MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT", 10)
+MCP_OAUTH_LOGIN_WINDOW_SECONDS = max(1, _env_int("MCP_OAUTH_LOGIN_WINDOW_SECONDS", 15 * 60))
+MCP_ENABLE_WRITE_TOOLS = write_tools_enabled_from_env(os.environ)
 
 
 def _csv_env(name: str, defaults: tuple[str, ...]) -> list[str]:
@@ -403,6 +222,19 @@ class OAuthClientInfo:
 _oauth_authorization_codes: dict[str, OAuthAuthorizationCode] = {}
 _oauth_cimd_preauth_hits: dict[str, list[datetime]] = {}
 _OAUTH_CIMD_PREAUTH_MAX_SOURCES = 5000
+# Client ID metadata documents are fetched over HTTPS on port 443 only, from
+# public addresses, without proxies or redirects, within this many seconds.
+_CIMD_FETCH_TIMEOUT_SECONDS = 10.0
+# Sign-in attempt counts, keyed by client address and by a hash of the account
+# email. Values are monotonic timestamps. Requests run in worker threads, so the
+# tables share one lock, and each table keeps at most this many keys.
+_oauth_login_address_attempts: dict[str, list[float]] = {}
+_oauth_login_account_failures: dict[str, list[float]] = {}
+_oauth_login_lock = threading.Lock()
+_OAUTH_LOGIN_MAX_TRACKED_KEYS = 10000
+# Supabase answers that mean a wrong password or a wrong email code.
+_OAUTH_CREDENTIAL_FAILURES = frozenset({"invalid_login", "invalid_verification_code"})
+_OAUTH_SIGNUP_INTENTS = frozenset({"signup_start", "signup_verify"})
 _OAUTH_INTERNAL_FORM_FIELDS = {
     "auth_mode",
     "intent",
@@ -519,12 +351,7 @@ def _redirect_uri_allowed(redirect_uri: str, allowed_redirect_uris: Optional[lis
 
 
 def _cimd_clients_enabled() -> bool:
-    return (os.environ.get("MCP_OAUTH_ALLOW_CIMD_CLIENTS") or "false").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    return _env_flag("MCP_OAUTH_ALLOW_CIMD_CLIENTS")
 
 
 def _cimd_allowed_hosts() -> list[str]:
@@ -553,9 +380,14 @@ def _host_allowed(hostname: str | None, patterns: list[str]) -> bool:
 def _cimd_client_host(client_id: str) -> Optional[str]:
     try:
         parsed = urlsplit(client_id)
+        port = parsed.port
     except ValueError:
         return None
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    if parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc:
+        return None
+    # Only the standard HTTPS port, so a client ID cannot point the server at
+    # another service on an allowed host.
+    if port not in (None, 443):
         return None
     if not _host_allowed(parsed.hostname, _cimd_allowed_hosts()):
         return None
@@ -571,12 +403,14 @@ def _looks_like_cimd_client_id(client_id: str | None) -> bool:
 
 
 def _request_source_key(request: Request) -> str:
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").split(",")[0].strip()
-    if cf_ip:
-        return cf_ip[:128]
-    forwarded_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-    if forwarded_ip:
-        return forwarded_ip[:128]
+    """Client address for per-client limits: the direct peer of this server.
+
+    Forwarded headers are never read here, because any client can send them.
+    Behind a reverse proxy, uvicorn replaces the peer address with the address
+    from X-Forwarded-For only when the peer is listed in FORWARDED_ALLOW_IPS
+    (127.0.0.1 and ::1 by default).
+    """
+
     if request.client and request.client.host:
         return request.client.host[:128]
     return "unknown"
@@ -605,6 +439,105 @@ def _enforce_oauth_cimd_preauth_throttle(request: Request, params: dict[str, str
     _oauth_cimd_preauth_hits[source_key] = hits
 
 
+@dataclass
+class _SignInAttempt:
+    account_key: Optional[str]
+    counted_at: Optional[float]
+
+
+def _oauth_login_account_key(email: str) -> Optional[str]:
+    """Account key for attempt counts: a hash of the normalized email, never the email itself."""
+
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return None
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _store_login_times(table: dict[str, list[float]], key: str, times: list[float], cutoff: float) -> None:
+    """Save the recent times for key as the newest entry and keep the table bounded."""
+
+    table.pop(key, None)
+    if not times:
+        return
+    if len(table) >= _OAUTH_LOGIN_MAX_TRACKED_KEYS:
+        for other_key, other_times in list(table.items()):
+            recent = [seen_at for seen_at in other_times if seen_at > cutoff]
+            if recent:
+                table[other_key] = recent
+            else:
+                del table[other_key]
+        # Still full of live entries: forget the least recently used keys.
+        while len(table) >= _OAUTH_LOGIN_MAX_TRACKED_KEYS * 9 // 10:
+            del table[next(iter(table))]
+    table[key] = times
+
+
+def _start_sign_in_attempt(source_key: str, account_key: Optional[str]) -> _SignInAttempt:
+    """Refuse an attempt over a limit, or count it before Supabase Auth is called.
+
+    Every attempt counts against the client address. An attempt with an
+    account counts as a failure of that account until it succeeds, so
+    concurrent guesses cannot pass the limit together.
+    """
+
+    now = time.monotonic()
+    cutoff = now - MCP_OAUTH_LOGIN_WINDOW_SECONDS
+    address_limit = MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS
+    account_limit = MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT if account_key else 0
+    with _oauth_login_lock:
+        address_times = [seen_at for seen_at in _oauth_login_address_attempts.get(source_key, ()) if seen_at > cutoff]
+        account_times = [
+            seen_at for seen_at in _oauth_login_account_failures.get(account_key or "", ()) if seen_at > cutoff
+        ]
+        if (address_limit > 0 and len(address_times) >= address_limit) or (
+            account_limit > 0 and len(account_times) >= account_limit
+        ):
+            raise McpAuthError("too_many_attempts", status_code=429)
+        if address_limit > 0:
+            _store_login_times(_oauth_login_address_attempts, source_key, [*address_times, now], cutoff)
+        if account_limit > 0:
+            _store_login_times(_oauth_login_account_failures, account_key, [*account_times, now], cutoff)
+            return _SignInAttempt(account_key=account_key, counted_at=now)
+    return _SignInAttempt(account_key=None, counted_at=None)
+
+
+def _finish_sign_in_attempt(attempt: _SignInAttempt, *, succeeded: bool, wrong_credentials: bool = False) -> None:
+    """Clear an account's failures after a success; drop the count when nothing was checked."""
+
+    if not attempt.account_key:
+        return
+    with _oauth_login_lock:
+        if succeeded:
+            _oauth_login_account_failures.pop(attempt.account_key, None)
+            return
+        if wrong_credentials:
+            return
+        times = _oauth_login_account_failures.get(attempt.account_key)
+        if times and attempt.counted_at in times:
+            times.remove(attempt.counted_at)
+            if not times:
+                _oauth_login_account_failures.pop(attempt.account_key, None)
+
+
+def _counted_sign_in(source_key: str, account_key: Optional[str], authenticate):
+    """Run one Supabase Auth step under the sign-in attempt limits."""
+
+    attempt = _start_sign_in_attempt(source_key, account_key)
+    try:
+        result = authenticate()
+    except McpAuthError as exc:
+        _finish_sign_in_attempt(
+            attempt, succeeded=False, wrong_credentials=exc.message in _OAUTH_CREDENTIAL_FAILURES
+        )
+        raise
+    except Exception:
+        _finish_sign_in_attempt(attempt, succeeded=False)
+        raise
+    _finish_sign_in_attempt(attempt, succeeded=True)
+    return result
+
+
 def _redirect_uri_same_site_or_loopback(client_id: str, redirect_uri: str) -> bool:
     try:
         client = urlsplit(client_id)
@@ -616,41 +549,87 @@ def _redirect_uri_same_site_or_loopback(client_id: str, redirect_uri: str) -> bo
     return redirect.scheme == "https" and redirect.hostname == client.hostname
 
 
+def _expire_cimd_fetch(sock: socket.socket, expired: threading.Event) -> None:
+    expired.set()
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _download_cimd_metadata(client_id: str, max_bytes: int) -> bytes:
+    """Fetch a client ID metadata document and return its body.
+
+    The connection comes from the engine's transport for user-supplied URLs:
+    it checks the DNS answers when it connects and never reaches a loopback,
+    private or otherwise non-public address. Nothing here reads proxy settings
+    or .netrc, redirects are not followed, and the body is capped at max_bytes.
+    The whole fetch is limited to _CIMD_FETCH_TIMEOUT_SECONDS: connecting and
+    the TLS handshake get half of it, and a watchdog shuts the connection down
+    when the rest runs out, so a server that sends a byte at a time cannot hold
+    the request open.
+    """
+
+    parsed = urlsplit(client_id)
+    target = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+    deadline = time.monotonic() + _CIMD_FETCH_TIMEOUT_SECONDS
+    connection = _PublicHTTPSConnection(
+        parsed.hostname,
+        443,
+        timeout=_CIMD_FETCH_TIMEOUT_SECONDS / 2,
+        context=ssl.create_default_context(),
+    )
+    expired = threading.Event()
+    watchdog: Optional[threading.Timer] = None
+    response: Optional[http.client.HTTPResponse] = None
+    try:
+        connection.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise McpAuthError("invalid_client", status_code=400)
+        watchdog = threading.Timer(remaining, _expire_cimd_fetch, (connection.sock, expired))
+        watchdog.daemon = True
+        watchdog.start()
+        connection.request("GET", target, headers={"Accept": "application/json"})
+        response = connection.getresponse()
+        if not 200 <= response.status < 300:
+            raise McpAuthError("invalid_client", status_code=400)
+        declared = (response.getheader("Content-Length") or "").strip()
+        if declared.isdigit() and int(declared) > max_bytes:
+            raise McpAuthError("invalid_client", status_code=400)
+        body = bytearray()
+        while True:
+            chunk = response.read(min(8192, max_bytes + 1 - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > max_bytes:
+                raise McpAuthError("invalid_client", status_code=400)
+        if expired.is_set():
+            raise McpAuthError("invalid_client", status_code=400)
+        return bytes(body)
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        if response is not None:
+            response.close()
+        connection.close()
+
+
 def _fetch_cimd_metadata(client_id: str) -> dict[str, Any]:
     if not _cimd_clients_enabled():
         raise McpAuthError("invalid_client", status_code=400)
-    if len(client_id) > 2048 or not _cimd_client_host(client_id):
+    host = _cimd_client_host(client_id) if len(client_id) <= 2048 else None
+    if not host:
         raise McpAuthError("invalid_client", status_code=400)
     try:
-        resp = requests.get(
-            client_id,
-            headers={"Accept": "application/json"},
-            timeout=10,
-            allow_redirects=False,
-            stream=True,
-        )
-    except requests.RequestException as exc:
+        body = _download_cimd_metadata(client_id, max(1, MCP_OAUTH_CIMD_METADATA_MAX_BYTES))
+    except McpAuthError:
+        logger.info("Client metadata document from %s was refused", host)
+        raise
+    except Exception as exc:
+        logger.info("Client metadata document from %s could not be fetched: %s", host, exc.__class__.__name__)
         raise McpAuthError("invalid_client", status_code=400) from exc
-    try:
-        if 300 <= resp.status_code < 400:
-            raise McpAuthError("invalid_client", status_code=400)
-        if resp.status_code >= 400:
-            raise McpAuthError("invalid_client", status_code=400)
-        max_bytes = max(1, MCP_OAUTH_CIMD_METADATA_MAX_BYTES)
-        body = b""
-        try:
-            for chunk in resp.iter_content(chunk_size=8192):
-                if not chunk:
-                    continue
-                body += chunk
-                if len(body) > max_bytes:
-                    raise McpAuthError("invalid_client", status_code=400)
-        except McpAuthError:
-            raise
-        except requests.RequestException as exc:
-            raise McpAuthError("invalid_client", status_code=400) from exc
-    finally:
-        resp.close()
     try:
         metadata = json.loads(body.decode("utf-8"))
     except ValueError as exc:
@@ -1285,8 +1264,23 @@ class McpBearerAuthMiddleware(BaseHTTPMiddleware):
             _current_mcp_token.reset(token)
 
 
-mcp_app = FastMCP(
-    "Sleepwalker MCP",
+class _CloudToolRuntime:
+    """Runs catalog tools for the bearer token of the current HTTP request.
+
+    The hooks look up _call_tool_guarded and _call_engine_internal on this
+    module at call time, so replacing either (as the tests and the protocol
+    smoke do) takes effect without rebuilding the server.
+    """
+
+    async def guard(self, tool_name: str, scope: str, fn, metadata: Optional[dict[str, Any]] = None):
+        return await _call_tool_guarded(tool_name, scope, fn, metadata)
+
+    def engine_call(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return _call_engine_internal(path, payload)
+
+
+mcp_app = create_server(
+    _CloudToolRuntime(),
     instructions=(
         "Use Sleepwalker only for the authenticated user's owned data and requested work. "
         "Choose the narrowest useful action: serialize pages for clean content, discover trends for market context, "
@@ -1299,6 +1293,7 @@ mcp_app = FastMCP(
         if MCP_ENABLE_WRITE_TOOLS
         else "Use Sleepwalker Content Intelligence and AI Citations tools for the authenticated user's owned saved tests only."
     ),
+    write_tools_enabled=MCP_ENABLE_WRITE_TOOLS,
     streamable_http_path="/mcp",
     stateless_http=True,
     transport_security=TransportSecuritySettings(
@@ -1307,1286 +1302,6 @@ mcp_app = FastMCP(
         allowed_origins=MCP_ALLOWED_ORIGINS,
     ),
 )
-
-
-_MAX_ID_INPUT_CHARS = 64
-
-
-def _mcp_uuid(value: Any, field: str, *, required: bool = True) -> Optional[str]:
-    """Return value as a canonical UUID string, or raise ValueError.
-
-    IDs end up in engine URL paths and audit rows, so only well-formed UUIDs
-    pass. The canonical form contains only hex digits and dashes.
-    """
-
-    raw = str(value or "").strip()
-    if not raw:
-        if required:
-            raise ValueError(f"{field} is required")
-        return None
-    if len(raw) > _MAX_ID_INPUT_CHARS:
-        raise ValueError(f"{field} must be a UUID")
-    try:
-        return str(uuid.UUID(raw))
-    except ValueError:
-        raise ValueError(f"{field} must be a UUID") from None
-
-
-def _path_id(value: str) -> str:
-    """Quote one URL path segment (defense in depth after UUID validation)."""
-
-    return quote(value, safe="")
-
-
-def _mcp_clean_string_list(values: Optional[list[Any]]) -> list[str]:
-    if values is None:
-        return []
-    if isinstance(values, str):
-        values = [values]
-    return [str(item).strip() for item in values if str(item or "").strip()]
-
-
-def _mcp_normalized_text(value: Any) -> str:
-    return " ".join(str(value or "").replace("_", " ").replace("-", " ").strip().lower().split())
-
-
-def _mcp_clean_platform_value(value: Any) -> str | None:
-    normalized = _mcp_normalized_text(value)
-    if not normalized:
-        return None
-    return VISIBILITY_PLATFORM_ALIASES.get(normalized, normalized)
-
-
-def _mcp_clean_platform_list(values: Optional[list[Any]]) -> list[str]:
-    cleaned = []
-    for item in _mcp_clean_string_list(values):
-        if "," in item:
-            cleaned.extend(
-                platform
-                for platform in (_mcp_clean_platform_value(part) for part in item.split(","))
-                if platform
-            )
-        else:
-            platform = _mcp_clean_platform_value(item)
-            if platform:
-                cleaned.append(platform)
-    return cleaned
-
-
-def _mcp_clean_test_type(value: Any) -> str | None:
-    normalized = _mcp_normalized_text(value)
-    if not normalized:
-        return None
-    return MCP_TEST_TYPE_ALIASES.get(normalized, normalized.replace(" ", "_"))
-
-
-def _mcp_clean_status(value: Any) -> str | None:
-    normalized = _mcp_normalized_text(value)
-    if not normalized:
-        return None
-    return MCP_STATUS_ALIASES.get(normalized, normalized.replace(" ", "_"))
-
-
-def _mcp_clean_analysis_depth(value: Any) -> str:
-    normalized = _mcp_normalized_text(value or "full")
-    return MCP_ANALYSIS_DEPTH_ALIASES.get(normalized, normalized.replace(" ", "_")) or "full"
-
-
-def _mcp_clean_extraction_mode(value: Any) -> str:
-    normalized = _mcp_normalized_text(value or "ssr")
-    return MCP_EXTRACTION_MODE_ALIASES.get(normalized, normalized.replace(" ", "_")) or "ssr"
-
-
-def _mcp_clean_bool(value: Any, *, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    normalized = _mcp_normalized_text(value)
-    if normalized in {"1", "true", "yes", "y", "on", "include", "included", "with"}:
-        return True
-    if normalized in {"0", "false", "no", "n", "off", "exclude", "excluded", "without", "none"}:
-        return False
-    return default
-
-
-def _mcp_clean_probe_list(values: Optional[list[Any]]) -> list[dict[str, Any]]:
-    if not values:
-        return []
-    cleaned = []
-    for item in values:
-        if isinstance(item, BaseModel):
-            copied = item.model_dump(exclude_none=True)
-        elif isinstance(item, dict):
-            copied = dict(item)
-        else:
-            continue
-        platform = _mcp_clean_platform_value(copied.get("platform"))
-        if platform:
-            copied["platform"] = platform
-        cleaned.append(copied)
-    return cleaned
-
-
-def _mcp_clean_models_map(values: Optional[dict[str, str]]) -> dict[str, str]:
-    """Trim a {platform: model} map without normalizing platform keys.
-
-    Keys pass through as sent: normalizing aliases here would collapse
-    {"openai": ..., "chatgpt": ...} into one entry with an arbitrary winner,
-    silently defeating the engine's duplicate_model_platform rejection. The
-    engine normalizes aliases and validates the map.
-    """
-
-    if not isinstance(values, dict):
-        return {}
-    cleaned: dict[str, str] = {}
-    for raw_platform, raw_model in values.items():
-        platform = str(raw_platform or "").strip()
-        model = str(raw_model or "").strip()
-        if platform and model:
-            cleaned[platform] = model
-    return cleaned
-
-
-def _mcp_clean_trend_list(values: Optional[list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    if not values:
-        return []
-    cleaned = []
-    for item in values[:5]:
-        if not isinstance(item, dict):
-            continue
-        topic = str(item.get("topic") or "").strip()
-        if not topic:
-            continue
-        cleaned.append({
-            "topic": topic,
-            "description": str(item.get("description") or "").strip(),
-            "relevance": str(item.get("relevance") or "").strip(),
-            "opportunity": str(item.get("opportunity") or "").strip(),
-        })
-    return cleaned
-
-
-def _mcp_nested_dict(payload: dict[str, Any], key: str) -> dict[str, Any]:
-    value = payload.get(key)
-    return value if isinstance(value, dict) else {}
-
-
-def _mcp_run_id(payload: dict[str, Any], nested_key: str | None = None) -> str:
-    source = _mcp_nested_dict(payload, nested_key) if nested_key else payload
-    return str(source.get("run_id") or source.get("id") or "").strip()
-
-
-def _mcp_run_status(payload: dict[str, Any], nested_key: str | None = None) -> str:
-    source = _mcp_nested_dict(payload, nested_key) if nested_key else payload
-    return _mcp_clean_status(source.get("status")) or ""
-
-
-def _mcp_status_next_action(
-    *,
-    run_id: str,
-    status: str,
-    status_tool: str,
-    status_arguments: dict[str, Any],
-    result_arguments: dict[str, Any],
-    poll_statuses: set[str],
-    terminal_statuses: set[str],
-    result_included: bool,
-    result_label: str,
-    result_tool: str | None = None,
-) -> dict[str, Any] | None:
-    if not run_id:
-        return None
-    if status in poll_statuses:
-        return {
-            "version": 1,
-            "type": "poll_status",
-            "tool": status_tool,
-            "arguments": status_arguments,
-            "poll_after_seconds": MCP_POLL_AFTER_SECONDS,
-            "stop_when_status_in": sorted(terminal_statuses),
-            "note": "This run is still processing. Poll this status tool instead of creating a duplicate run.",
-        }
-    if status in {"completed", "partially_completed"} and not result_included:
-        return {
-            "version": 1,
-            "type": "fetch_result",
-            "tool": result_tool or status_tool,
-            "arguments": result_arguments,
-            "note": f"The run is complete. Fetch the {result_label} only when the user needs detailed evidence.",
-        }
-    if status in {"failed", "cancelled"}:
-        return {
-            "version": 1,
-            "type": "explain_terminal_status",
-            "note": "The run is terminal and did not complete successfully. Explain the status before retrying.",
-        }
-    return None
-
-
-def _mcp_visibility_next_action(
-    *,
-    run_id: str,
-    status: str,
-    include_probes: bool = True,
-    include_results: bool = False,
-) -> dict[str, Any] | None:
-    return _mcp_status_next_action(
-        run_id=run_id,
-        status=status,
-        status_tool="get_sleepwalker_visibility_run_status",
-        status_arguments={
-            "run_id": run_id,
-            "include_probes": include_probes,
-            "include_results": False,
-        },
-        result_arguments={
-            "run_id": run_id,
-            "include_probes": True,
-            "include_results": True,
-        },
-        poll_statuses=MCP_VISIBILITY_POLL_STATUSES,
-        terminal_statuses=MCP_VISIBILITY_TERMINAL_STATUSES,
-        result_included=include_results,
-        result_label="full AI Visibility results",
-    )
-
-
-def _mcp_content_next_action(
-    *,
-    run_id: str,
-    status: str,
-    include_result: bool = False,
-) -> dict[str, Any] | None:
-    return _mcp_status_next_action(
-        run_id=run_id,
-        status=status,
-        status_tool="get_sleepwalker_content_run_status",
-        status_arguments={"run_id": run_id, "include_result": False},
-        result_arguments={"run_id": run_id, "include_result": True},
-        poll_statuses=MCP_CONTENT_POLL_STATUSES,
-        terminal_statuses=MCP_CONTENT_TERMINAL_STATUSES,
-        result_included=include_result,
-        result_label="full Content Intelligence result",
-    )
-
-
-def _mcp_saved_content_next_action(
-    *,
-    run_id: str,
-    status: str,
-    result_included: bool = False,
-) -> dict[str, Any] | None:
-    return _mcp_status_next_action(
-        run_id=run_id,
-        status=status,
-        # Poll via the status tool (it resolves saved runs engine-side and has
-        # its own rate-limit budget); fetch the final payload via run_result.
-        status_tool="get_sleepwalker_content_run_status",
-        status_arguments={"run_id": run_id, "include_result": False},
-        result_tool="get_sleepwalker_run_result",
-        result_arguments={"run_id": run_id},
-        poll_statuses=MCP_CONTENT_POLL_STATUSES,
-        terminal_statuses=MCP_CONTENT_TERMINAL_STATUSES,
-        result_included=result_included,
-        result_label="saved Content Intelligence result",
-    )
-
-
-def _mcp_content_create_next_action(response: dict[str, Any]) -> dict[str, Any] | None:
-    content_run = _mcp_nested_dict(response, "content_run")
-    followup_tool = str(content_run.get("followup_tool") or "").strip()
-    run_id = _mcp_run_id(response, "content_run")
-    status = _mcp_run_status(response, "content_run")
-    if followup_tool == "get_sleepwalker_run_result":
-        return _mcp_saved_content_next_action(
-            run_id=run_id,
-            status=status,
-            result_included=False,
-        )
-    return _mcp_content_next_action(
-        run_id=run_id,
-        status=status,
-        include_result=False,
-    )
-
-
-def _mcp_content_status_next_action(response: dict[str, Any], *, include_result: bool) -> dict[str, Any] | None:
-    followup_tool = str(response.get("followup_tool") or "").strip()
-    if followup_tool == "get_sleepwalker_run_result":
-        return _mcp_saved_content_next_action(
-            run_id=_mcp_run_id(response),
-            status=_mcp_run_status(response),
-            result_included=include_result,
-        )
-    return _mcp_content_next_action(
-        run_id=_mcp_run_id(response),
-        status=_mcp_run_status(response),
-        include_result=include_result,
-    )
-
-
-def _mcp_with_next_action(payload: Any, next_action: dict[str, Any] | None) -> Any:
-    if not isinstance(payload, dict) or not next_action:
-        return payload
-    response = dict(payload)
-    response.setdefault("next_action", next_action)
-    return response
-
-
-@mcp_app.tool(
-    title="List Sleepwalker tests",
-    annotations=ToolAnnotations(
-        title="List Sleepwalker tests",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def list_sleepwalker_tests(limit: McpLimit = 50, test_type: McpTestType = None, brand_name: McpBrandName = None) -> dict[str, Any]:
-    """List the authenticated user's Content Intelligence and AI Citations tests only."""
-
-    safe_limit = max(1, min(int(limit or 50), 50))
-    safe_test_type = _mcp_clean_test_type(test_type)
-    if safe_test_type and safe_test_type not in HOSTED_MCP_TEST_TYPES:
-        raise ValueError("test_type must be content_intelligence or ai_citations")
-    safe_brand_name = str(brand_name or "").strip() or None
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {"user_id": ctx.user_id, "token_id": ctx.token_id, "limit": safe_limit}
-        if safe_test_type:
-            payload["test_type"] = safe_test_type
-        if safe_brand_name:
-            payload["brand_name"] = safe_brand_name
-        return _call_engine_internal("/v1/internal/mcp/tests/list", payload)
-
-    metadata = {"limit": safe_limit}
-    if safe_test_type:
-        metadata["test_type"] = safe_test_type
-    if safe_brand_name:
-        metadata["brand_name"] = safe_brand_name
-    return await _call_tool_guarded("list_sleepwalker_tests", "tests:read", _run, metadata)
-
-
-async def create_sleepwalker_visibility_run(
-    url: McpUrl,
-    target_entity: McpTargetEntity,
-    prompts: McpPrompts = None,
-    platforms: McpPlatforms = None,
-    probes: McpProbes = None,
-    models: McpModels = None,
-    competitors: McpCompetitors = None,
-    language: McpLanguage = "en",
-    country: McpCountry = "US",
-    idempotency_key: McpIdempotencyKey = None,
-) -> dict[str, Any]:
-    """Queue a saved AI Visibility run from prompts x platforms or explicit probes.
-
-    Use this when the user wants reportable probe results, not just prompt ideas. This
-    starts queued work and returns quickly with a run_id; poll
-    get_sleepwalker_visibility_run_status until the run is terminal instead of creating
-    duplicate runs. Platforms accept canonical slugs or common labels: perplexity,
-    openai/ChatGPT, grok, gemini. To pin AI models, pass the models map with matrix
-    mode (per platform) or set model on explicit probes (per probe); values are
-    model ids from list_sleepwalker_visibility_models or the keywords latest / prior /
-    default. Every model uses its own number of credits per probe, defaults
-    included; call list_sleepwalker_visibility_models for the exact
-    credits_per_probe before estimating usage. Results record the exact model
-    that answered each probe. The response includes credit fields when credits
-    are reserved.
-    """
-
-    safe_url = str(url or "").strip()
-    safe_target_entity = str(target_entity or "").strip()
-    if not safe_url:
-        raise ValueError("url is required")
-    if not safe_target_entity:
-        raise ValueError("target_entity is required")
-    safe_prompts = _mcp_clean_string_list(prompts)
-    safe_platforms = _mcp_clean_platform_list(platforms)
-    safe_probes = _mcp_clean_probe_list(probes)
-    safe_models = _mcp_clean_models_map(models)
-    safe_competitors = _mcp_clean_string_list(competitors)
-    safe_language = str(language or "en").strip() or "en"
-    safe_country = str(country or "US").strip() or "US"
-    safe_idempotency_key = str(idempotency_key or "").strip() or None
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {
-            "user_id": ctx.user_id,
-            "token_id": ctx.token_id,
-            "url": safe_url,
-            "target_entity": safe_target_entity,
-            "prompts": safe_prompts,
-            "platforms": safe_platforms,
-            "probes": safe_probes,
-            "competitors": safe_competitors,
-            "language": safe_language,
-            "country": safe_country,
-        }
-        if safe_models:
-            payload["models"] = safe_models
-        if safe_idempotency_key:
-            payload["idempotency_key"] = safe_idempotency_key
-        return _call_engine_internal("/v1/internal/mcp/visibility/runs", payload)
-
-    metadata = {
-        "url": safe_url,
-        "target_entity": safe_target_entity,
-        "prompt_count": len(safe_prompts),
-        "platform_count": len(safe_platforms),
-        "probe_count": len(safe_probes),
-        "competitor_count": len(safe_competitors),
-        "language": safe_language,
-        "country": safe_country,
-        "has_idempotency_key": bool(safe_idempotency_key),
-    }
-    if safe_models:
-        metadata["models"] = safe_models
-    response = await _call_tool_guarded(
-        "create_sleepwalker_visibility_run",
-        MCP_VISIBILITY_RUNS_CREATE_SCOPE,
-        _run,
-        metadata,
-    )
-    return _mcp_with_next_action(
-        response,
-        _mcp_visibility_next_action(
-            run_id=_mcp_run_id(response),
-            status=_mcp_run_status(response),
-            include_probes=True,
-            include_results=False,
-        ),
-    )
-
-
-async def cancel_sleepwalker_visibility_run(run_id: McpRunId) -> dict[str, Any]:
-    """Cancel the queued remainder of an AI Visibility run (the killswitch).
-
-    Use when the user wants to stop a direct-URL run (created by
-    create_sleepwalker_visibility_run) that is queued or running. Probes no
-    worker has picked up yet never run and their reserved credits return to
-    the account; probes a worker already claimed (they are dispatched in
-    batches) finish and settle normally, and completed results stay
-    available. While work is in flight the response reports billing_pending
-    true and the remaining release normally happens when the last probe
-    finishes; if a run later looks stuck (still running with nothing
-    progressing, for example after a worker crash), call this tool again to
-    force the remainder out and release the credits. Idempotent: cancelling
-    a finished run, or cancelling twice, changes nothing and reports the
-    current state. Poll get_sleepwalker_visibility_run_status for final
-    counts; released credits equal reserved minus settled once terminal.
-    """
-
-    safe_run_id = _mcp_uuid(run_id, "run_id")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            f"/v1/internal/mcp/visibility/runs/{_path_id(safe_run_id)}/cancel",
-            {"user_id": ctx.user_id, "token_id": ctx.token_id},
-        )
-
-    response = await _call_tool_guarded(
-        "cancel_sleepwalker_visibility_run",
-        MCP_VISIBILITY_RUNS_CREATE_SCOPE,
-        _run,
-        {"run_id": safe_run_id},
-    )
-    # Only steer the agent onward while probes are still draining. The
-    # generic terminal next_action would frame a deliberate, user-requested
-    # cancel as a failed run that needs explaining.
-    if bool(response.get("billing_pending")) or _mcp_run_status(response) == "running":
-        return _mcp_with_next_action(
-            response,
-            _mcp_visibility_next_action(
-                run_id=_mcp_run_id(response),
-                status="running",
-                include_probes=False,
-                include_results=False,
-            ),
-        )
-    return response
-
-
-async def list_sleepwalker_visibility_models() -> dict[str, Any]:
-    """List the AI models selectable for visibility runs, per platform, with credits per probe.
-
-    Returns every platform's options (id, label, default flag, tier, credits per
-    probe) plus a roles table mapping default / latest / prior to a concrete model
-    id for every platform. Use the ids or role keywords in the models map or in
-    probes[].model when creating a run. Read-only; uses no credits.
-    """
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            "/v1/internal/mcp/visibility/models",
-            {"user_id": ctx.user_id, "token_id": ctx.token_id},
-        )
-
-    return await _call_tool_guarded(
-        "list_sleepwalker_visibility_models",
-        "runs:read",
-        _run,
-        {},
-    )
-
-
-async def serialize_sleepwalker_page_content(
-    url: McpUrl,
-    extraction_mode: McpExtractionMode = "ssr",
-    max_chars: McpMaxChars = 12000,
-    offset: McpOffset = 0,
-) -> dict[str, Any]:
-    """Use this only when you need Sleepwalker's normalized page content view. It does not score content, discover trends, suggest prompts, or save a run."""
-
-    safe_url = str(url or "").strip()
-    safe_extraction_mode = _mcp_clean_extraction_mode(extraction_mode)
-    if safe_extraction_mode not in {"ssr", "csr", "full"}:
-        raise ValueError("extraction_mode must be ssr, csr, or full")
-    safe_max_chars = max(1, min(int(max_chars or 12000), 25000))
-    safe_offset = max(0, int(offset or 0))
-    if not safe_url:
-        raise ValueError("url is required")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            "/v1/internal/mcp/pages/content/serialize",
-            {
-                "user_id": ctx.user_id,
-                "token_id": ctx.token_id,
-                "url": safe_url,
-                "extraction_mode": safe_extraction_mode,
-                "max_chars": safe_max_chars,
-                "offset": safe_offset,
-            },
-        )
-
-    return await _call_tool_guarded(
-        "serialize_sleepwalker_page_content",
-        MCP_PAGES_CONTENT_SERIALIZE_SCOPE,
-        _run,
-        {
-            "url": safe_url,
-            "extraction_mode": safe_extraction_mode,
-            "max_chars": safe_max_chars,
-            "offset": safe_offset,
-            "credit_action": "pages.content.serialize",
-        },
-    )
-
-
-async def suggest_sleepwalker_visibility_prompts(
-    url: McpUrl,
-    brand_name: McpRequiredBrandName,
-    language: McpLanguage = "en",
-    country: McpCountry = "US",
-) -> dict[str, Any]:
-    """Suggest AI Visibility prompts for a URL. Use this for prompt ideas only; it does not query AI platforms or save a visibility run."""
-
-    safe_url = str(url or "").strip()
-    safe_brand_name = str(brand_name or "").strip()
-    safe_language = str(language or "en").strip() or "en"
-    safe_country = str(country or "US").strip() or "US"
-    if not safe_url:
-        raise ValueError("url is required")
-    if not safe_brand_name:
-        raise ValueError("brand_name is required")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            "/v1/internal/mcp/visibility/prompts/suggest",
-            {
-                "user_id": ctx.user_id,
-                "token_id": ctx.token_id,
-                "url": safe_url,
-                "brand_name": safe_brand_name,
-                "language": safe_language,
-                "country": safe_country,
-            },
-        )
-
-    return await _call_tool_guarded(
-        "suggest_sleepwalker_visibility_prompts",
-        MCP_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
-        _run,
-        {
-            "url": safe_url,
-            "brand_name": safe_brand_name,
-            "language": safe_language,
-            "country": safe_country,
-            "credit_action": "visibility.prompts.suggest",
-        },
-    )
-
-
-async def discover_sleepwalker_content_trends(
-    url: McpUrl,
-    extraction_mode: McpExtractionMode = "ssr",
-    language: McpLanguage = "en",
-    country: McpCountry = "US",
-) -> dict[str, Any]:
-    """Find relevant content trends for a URL. This runs extraction and serialization internally and returns compact industry, trend, and citation data only."""
-
-    safe_url = str(url or "").strip()
-    safe_extraction_mode = _mcp_clean_extraction_mode(extraction_mode)
-    safe_language = str(language or "en").strip() or "en"
-    safe_country = str(country or "US").strip() or "US"
-    if safe_extraction_mode not in {"ssr", "csr", "full"}:
-        raise ValueError("extraction_mode must be ssr, csr, or full")
-    if not safe_url:
-        raise ValueError("url is required")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            "/v1/internal/mcp/content-intelligence/trends/discover",
-            {
-                "user_id": ctx.user_id,
-                "token_id": ctx.token_id,
-                "url": safe_url,
-                "extraction_mode": safe_extraction_mode,
-                "language": safe_language,
-                "country": safe_country,
-            },
-        )
-
-    return await _call_tool_guarded(
-        "discover_sleepwalker_content_trends",
-        MCP_CONTENT_TRENDS_DISCOVER_SCOPE,
-        _run,
-        {
-            "url": safe_url,
-            "extraction_mode": safe_extraction_mode,
-            "language": safe_language,
-            "country": safe_country,
-            "credit_action": "content_intelligence.trends.discover",
-        },
-    )
-
-
-async def score_sleepwalker_content(
-    url: McpUrl,
-    extraction_mode: McpExtractionMode = "ssr",
-    industry: McpIndustry = None,
-    trends: McpTrends = None,
-    language: McpLanguage = "en",
-    country: McpCountry = "US",
-) -> dict[str, Any]:
-    """Score a URL with Content Intelligence without saving a run. Prefer passing compact trends from discover_sleepwalker_content_trends; omitting trends makes Sleepwalker discover them first and can be slower."""
-
-    safe_url = str(url or "").strip()
-    safe_extraction_mode = _mcp_clean_extraction_mode(extraction_mode)
-    safe_industry = str(industry or "").strip() or None
-    safe_trends = _mcp_clean_trend_list(trends)
-    safe_language = str(language or "en").strip() or "en"
-    safe_country = str(country or "US").strip() or "US"
-    if safe_extraction_mode not in {"ssr", "csr", "full"}:
-        raise ValueError("extraction_mode must be ssr, csr, or full")
-    if not safe_url:
-        raise ValueError("url is required")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {
-            "user_id": ctx.user_id,
-            "token_id": ctx.token_id,
-            "url": safe_url,
-            "extraction_mode": safe_extraction_mode,
-            "trends": safe_trends,
-            "language": safe_language,
-            "country": safe_country,
-        }
-        if safe_industry:
-            payload["industry"] = safe_industry
-        return _call_engine_internal(
-            "/v1/internal/mcp/content-intelligence/content/score",
-            payload,
-        )
-
-    return await _call_tool_guarded(
-        "score_sleepwalker_content",
-        MCP_CONTENT_SCORE_SCOPE,
-        _run,
-        {
-            "url": safe_url,
-            "extraction_mode": safe_extraction_mode,
-            "trend_count": len(safe_trends),
-            "trend_source": "provided" if safe_trends else "discovered",
-            "language": safe_language,
-            "country": safe_country,
-            "credit_action": "content_intelligence.content.score",
-        },
-    )
-
-
-async def create_sleepwalker_content_run(
-    url: McpOptionalUrl = None,
-    test_id: McpOptionalTestId = None,
-    analysis_depth: McpAnalysisDepth = "full",
-    language: McpLanguage = "en",
-    country: McpCountry = "US",
-    idempotency_key: McpIdempotencyKey = None,
-) -> dict[str, Any]:
-    """Queue a persisted Content Intelligence run.
-
-    Send url for a new direct-URL run, or test_id to rerun an existing saved CI
-    test. Use only after explicit user confirmation. This starts queued work and
-    returns quickly with a run_id; poll get_sleepwalker_content_run_status until
-    the run is terminal instead of creating duplicate runs. The response includes
-    billing fields when credits are reserved.
-    """
-
-    safe_url = str(url or "").strip()
-    safe_test_id = _mcp_uuid(test_id, "test_id", required=False) or ""
-    safe_analysis_depth = _mcp_clean_analysis_depth(analysis_depth)
-    safe_language = str(language or "en").strip() or "en"
-    safe_country = str(country or "US").strip() or "US"
-    safe_idempotency_key = str(idempotency_key or "").strip() or None
-    if bool(safe_url) == bool(safe_test_id):
-        raise ValueError("send exactly one of url or test_id")
-    if safe_analysis_depth not in {"score", "full"}:
-        raise ValueError("analysis_depth must be score or full")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {
-            "user_id": ctx.user_id,
-            "token_id": ctx.token_id,
-            "analysis_depth": safe_analysis_depth,
-            "language": safe_language,
-            "country": safe_country,
-        }
-        if safe_url:
-            payload["url"] = safe_url
-        else:
-            payload["test_id"] = safe_test_id
-        if safe_idempotency_key:
-            payload["idempotency_key"] = safe_idempotency_key
-        return _call_engine_internal(
-            "/v1/internal/mcp/content-intelligence/runs",
-            payload,
-        )
-
-    response = await _call_tool_guarded(
-        "create_sleepwalker_content_run",
-        MCP_CONTENT_RUNS_CREATE_SCOPE,
-        _run,
-        {
-            "url": safe_url or None,
-            "test_id": safe_test_id or None,
-            "analysis_depth": safe_analysis_depth,
-            "language": safe_language,
-            "country": safe_country,
-            "has_idempotency_key": bool(safe_idempotency_key),
-            "credit_action": "content_intelligence.runs.create",
-        },
-    )
-    return _mcp_with_next_action(
-        response,
-        _mcp_content_create_next_action(response),
-    )
-
-
-async def list_sleepwalker_content_runs(
-    status: McpStatus = None,
-    limit: McpLimit = 20,
-    starting_after: McpStartingAfter = None,
-) -> dict[str, Any]:
-    """List persisted direct-URL Content Intelligence runs created through Sleepwalker infrastructure actions. When has_more is true, pass next_starting_after as starting_after to fetch the next page."""
-
-    safe_status = _mcp_clean_status(status)
-    safe_limit = max(1, min(int(limit or 20), 100))
-    safe_starting_after = _mcp_uuid(starting_after, "starting_after", required=False) or ""
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {"user_id": ctx.user_id, "token_id": ctx.token_id, "limit": safe_limit}
-        if safe_status:
-            payload["status"] = safe_status
-        if safe_starting_after:
-            payload["starting_after"] = safe_starting_after
-        return _call_engine_internal("/v1/internal/mcp/content-intelligence/runs/list", payload)
-
-    metadata = {"limit": safe_limit}
-    if safe_status:
-        metadata["status"] = safe_status
-    if safe_starting_after:
-        metadata["starting_after"] = safe_starting_after
-    return await _call_tool_guarded(
-        "list_sleepwalker_content_runs",
-        "runs:read",
-        _run,
-        metadata,
-    )
-
-
-async def get_sleepwalker_content_run_status(
-    run_id: McpRunId,
-    include_result: McpIncludeResult = False,
-) -> dict[str, Any]:
-    """Read status and optional full result for a persisted direct-URL Content Intelligence run.
-
-    Poll compact status while queued or running. Set include_result only after
-    completion or when the user explicitly needs the full result payload.
-    """
-
-    safe_run_id = _mcp_uuid(run_id, "run_id")
-    safe_include_result = _mcp_clean_bool(include_result, default=False)
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            f"/v1/internal/mcp/content-intelligence/runs/{_path_id(safe_run_id)}/status",
-            {
-                "user_id": ctx.user_id,
-                "token_id": ctx.token_id,
-                "include_results": safe_include_result,
-            },
-        )
-
-    response = await _call_tool_guarded(
-        "get_sleepwalker_content_run_status",
-        "runs:read",
-        _run,
-        {
-            "run_id": safe_run_id,
-            "include_result": safe_include_result,
-        },
-    )
-    return _mcp_with_next_action(
-        response,
-        _mcp_content_status_next_action(response, include_result=safe_include_result),
-    )
-
-
-async def list_sleepwalker_visibility_runs(
-    status: McpStatus = None,
-    limit: McpLimit = 20,
-    starting_after: McpStartingAfter = None,
-) -> dict[str, Any]:
-    """List queued infrastructure AI Visibility runs for the authenticated user. When has_more is true, pass next_starting_after as starting_after to fetch the next page."""
-
-    safe_status = _mcp_clean_status(status)
-    safe_limit = max(1, min(int(limit or 20), 100))
-    safe_starting_after = _mcp_uuid(starting_after, "starting_after", required=False) or ""
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {"user_id": ctx.user_id, "token_id": ctx.token_id, "limit": safe_limit}
-        if safe_status:
-            payload["status"] = safe_status
-        if safe_starting_after:
-            payload["starting_after"] = safe_starting_after
-        return _call_engine_internal("/v1/internal/mcp/visibility/runs/list", payload)
-
-    metadata = {"limit": safe_limit}
-    if safe_status:
-        metadata["status"] = safe_status
-    if safe_starting_after:
-        metadata["starting_after"] = safe_starting_after
-    return await _call_tool_guarded(
-        "list_sleepwalker_visibility_runs",
-        "runs:read",
-        _run,
-        metadata,
-    )
-
-
-async def get_sleepwalker_visibility_run_status(
-    run_id: McpRunId,
-    include_probes: McpIncludeProbes = True,
-    include_results: McpIncludeResults = False,
-    results_offset: McpResultsOffset = 0,
-    results_limit: McpResultsLimit = None,
-) -> dict[str, Any]:
-    """Read status, probe progress, and optional results for a queued infrastructure AI Visibility run.
-
-    Poll compact status while queued or running. Set include_results only after
-    completion or when the user explicitly needs full response and citation data.
-    For large runs, page with results_offset/results_limit (ca_result reports
-    results_total), or fetch one answer at a time with
-    get_sleepwalker_prompt_response; the summary always covers the full run.
-    """
-
-    safe_run_id = _mcp_uuid(run_id, "run_id")
-    safe_include_probes = _mcp_clean_bool(include_probes, default=True)
-    safe_include_results = _mcp_clean_bool(include_results, default=False)
-    safe_results_offset = max(0, int(results_offset or 0))
-    safe_results_limit = None
-    if results_limit is not None:
-        safe_results_limit = max(1, min(int(results_limit), 400))
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {
-            "user_id": ctx.user_id,
-            "token_id": ctx.token_id,
-            "include_probes": safe_include_probes,
-            "include_results": safe_include_results,
-        }
-        if safe_results_offset:
-            payload["results_offset"] = safe_results_offset
-        if safe_results_limit is not None:
-            payload["results_limit"] = safe_results_limit
-        return _call_engine_internal(
-            f"/v1/internal/mcp/visibility/runs/{_path_id(safe_run_id)}/status",
-            payload,
-        )
-
-    response = await _call_tool_guarded(
-        "get_sleepwalker_visibility_run_status",
-        "runs:read",
-        _run,
-        {
-            "run_id": safe_run_id,
-            "include_probes": safe_include_probes,
-            "include_results": safe_include_results,
-        },
-    )
-    return _mcp_with_next_action(
-        response,
-        _mcp_visibility_next_action(
-            run_id=_mcp_run_id(response),
-            status=_mcp_run_status(response),
-            include_probes=safe_include_probes,
-            include_results=safe_include_results,
-        ),
-    )
-
-
-def _register_write_tools() -> None:
-    mcp_app.tool(
-        title="Serialize Sleepwalker page content",
-        annotations=ToolAnnotations(
-            title="Serialize Sleepwalker page content",
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=True,
-        ),
-    )(serialize_sleepwalker_page_content)
-    mcp_app.tool(
-        title="Suggest Sleepwalker visibility prompts",
-        annotations=ToolAnnotations(
-            title="Suggest Sleepwalker visibility prompts",
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=True,
-        ),
-    )(suggest_sleepwalker_visibility_prompts)
-    mcp_app.tool(
-        title="Discover Sleepwalker content trends",
-        annotations=ToolAnnotations(
-            title="Discover Sleepwalker content trends",
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=True,
-        ),
-    )(discover_sleepwalker_content_trends)
-    mcp_app.tool(
-        title="Score Sleepwalker content",
-        annotations=ToolAnnotations(
-            title="Score Sleepwalker content",
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=True,
-        ),
-    )(score_sleepwalker_content)
-    mcp_app.tool(
-        title="Create Sleepwalker Content Intelligence run",
-        annotations=ToolAnnotations(
-            title="Create Sleepwalker Content Intelligence run",
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=True,
-        ),
-    )(create_sleepwalker_content_run)
-    mcp_app.tool(
-        title="List Sleepwalker Content Intelligence runs",
-        annotations=ToolAnnotations(
-            title="List Sleepwalker Content Intelligence runs",
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        ),
-    )(list_sleepwalker_content_runs)
-    mcp_app.tool(
-        title="Get Sleepwalker Content Intelligence run status",
-        annotations=ToolAnnotations(
-            title="Get Sleepwalker Content Intelligence run status",
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        ),
-    )(get_sleepwalker_content_run_status)
-    mcp_app.tool(
-        title="Create Sleepwalker visibility run",
-        annotations=ToolAnnotations(
-            title="Create Sleepwalker visibility run",
-            readOnlyHint=False,
-            destructiveHint=False,
-            idempotentHint=False,
-            openWorldHint=True,
-        ),
-    )(create_sleepwalker_visibility_run)
-    mcp_app.tool(
-        title="Cancel Sleepwalker visibility run",
-        annotations=ToolAnnotations(
-            title="Cancel Sleepwalker visibility run",
-            readOnlyHint=False,
-            destructiveHint=True,
-            idempotentHint=True,
-            openWorldHint=False,
-        ),
-    )(cancel_sleepwalker_visibility_run)
-    mcp_app.tool(
-        title="List Sleepwalker visibility models",
-        annotations=ToolAnnotations(
-            title="List Sleepwalker visibility models",
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        ),
-    )(list_sleepwalker_visibility_models)
-    mcp_app.tool(
-        title="List Sleepwalker visibility runs",
-        annotations=ToolAnnotations(
-            title="List Sleepwalker visibility runs",
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        ),
-    )(list_sleepwalker_visibility_runs)
-    mcp_app.tool(
-        title="Get Sleepwalker visibility run status",
-        annotations=ToolAnnotations(
-            title="Get Sleepwalker visibility run status",
-            readOnlyHint=True,
-            destructiveHint=False,
-            idempotentHint=True,
-            openWorldHint=False,
-        ),
-    )(get_sleepwalker_visibility_run_status)
-
-
-if MCP_ENABLE_WRITE_TOOLS:
-    _register_write_tools()
-
-
-@mcp_app.tool(
-    title="Get Sleepwalker test results",
-    annotations=ToolAnnotations(
-        title="Get Sleepwalker test results",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def get_sleepwalker_test_results(test_id: McpTestId, limit: McpLimit = 5) -> dict[str, Any]:
-    """Fetch compact latest run history for a known test. Use get_sleepwalker_run_result for full details."""
-
-    test_id = _mcp_uuid(test_id, "test_id")
-    safe_limit = max(1, min(int(limit or 5), 5))
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            f"/v1/internal/mcp/tests/{_path_id(test_id)}/results",
-            {"user_id": ctx.user_id, "token_id": ctx.token_id, "limit": safe_limit},
-        )
-
-    return await _call_tool_guarded("get_sleepwalker_test_results", "runs:read", _run, {"test_id": test_id, "limit": safe_limit})
-
-
-@mcp_app.tool(
-    title="Get Sleepwalker reports by URL",
-    annotations=ToolAnnotations(
-        title="Get Sleepwalker reports by URL",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def get_sleepwalker_reports_by_url(url: McpSearchUrl, test_type: McpTestType = None, days: McpDays = 90, limit: McpLimit = 5) -> dict[str, Any]:
-    """Find owned CI/AC tests by URL and fetch their latest UI-visible runs."""
-
-    safe_url = str(url or "").strip()
-    if not safe_url:
-        raise ValueError("url is required")
-    safe_test_type = _mcp_clean_test_type(test_type)
-    if safe_test_type and safe_test_type not in HOSTED_MCP_TEST_TYPES:
-        raise ValueError("test_type must be content_intelligence or ai_citations")
-    safe_days = max(1, min(int(days or 90), 365))
-    safe_limit = max(1, min(int(limit or 5), 20))
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {"user_id": ctx.user_id, "token_id": ctx.token_id, "url": safe_url, "days": safe_days, "limit": safe_limit}
-        if safe_test_type:
-            payload["test_type"] = safe_test_type
-        return _call_engine_internal("/v1/internal/mcp/reports/by-url", payload)
-
-    metadata = {"url": safe_url, "days": safe_days, "limit": safe_limit}
-    if safe_test_type:
-        metadata["test_type"] = safe_test_type
-    return await _call_tool_guarded("get_sleepwalker_reports_by_url", "runs:read", _run, metadata)
-
-
-@mcp_app.tool(
-    title="Get Sleepwalker run result",
-    annotations=ToolAnnotations(
-        title="Get Sleepwalker run result",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def get_sleepwalker_run_result(run_id: McpRunId) -> dict[str, Any]:
-    """Fetch one full structured CI/AC run belonging to a saved test. Direct-URL runs created by create_sleepwalker_content_run or create_sleepwalker_visibility_run are read with their run-status tools instead. AC raw responses are fetched separately with get_sleepwalker_prompt_response."""
-
-    run_id = _mcp_uuid(run_id, "run_id")
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            f"/v1/internal/mcp/runs/by-id/{_path_id(run_id)}",
-            {"user_id": ctx.user_id, "token_id": ctx.token_id},
-        )
-
-    return await _call_tool_guarded("get_sleepwalker_run_result", "runs:read", _run, {"run_id": run_id})
-
-
-@mcp_app.tool(
-    title="Get Sleepwalker prompt response",
-    annotations=ToolAnnotations(
-        title="Get Sleepwalker prompt response",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def get_sleepwalker_prompt_response(
-    run_id: McpRunId,
-    result_index: McpResultIndex = None,
-    platform: McpPlatform = None,
-    prompt_index: McpPromptIndex = 0,
-    include_citations: McpIncludeCitations = True,
-    max_chars: McpMaxChars = 12000,
-    offset: McpOffset = 0,
-) -> dict[str, Any]:
-    """Fetch one capped AI Visibility prompt response from any run, saved-test or direct-URL. Use result_index or prompt_index for the flattened result list (same order as the status ca_result), or platform + prompt_index for the Nth prompt on a platform. Preferred over full include_results for reading large runs."""
-
-    safe_run_id = _mcp_uuid(run_id, "run_id")
-    safe_max_chars = max(1, min(int(max_chars or 12000), 25000))
-    safe_offset = max(0, int(offset or 0))
-    safe_prompt_index = max(0, int(prompt_index or 0))
-    safe_platform = _mcp_clean_platform_value(platform)
-    safe_include_citations = _mcp_clean_bool(include_citations, default=True)
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {
-            "user_id": ctx.user_id,
-            "token_id": ctx.token_id,
-            "include_citations": safe_include_citations,
-            "max_chars": safe_max_chars,
-            "offset": safe_offset,
-        }
-        if result_index is not None:
-            payload["result_index"] = int(result_index)
-        else:
-            payload["prompt_index"] = safe_prompt_index
-        if safe_platform:
-            payload["platform"] = safe_platform
-            payload["prompt_index"] = safe_prompt_index
-        return _call_engine_internal(f"/v1/internal/mcp/runs/{_path_id(safe_run_id)}/prompt-response", payload)
-
-    return await _call_tool_guarded("get_sleepwalker_prompt_response", "runs:read", _run, {"run_id": safe_run_id, "result_index": result_index, "platform": safe_platform})
-
-
-@mcp_app.tool(
-    title="Get Sleepwalker summaries",
-    annotations=ToolAnnotations(
-        title="Get Sleepwalker summaries",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def get_sleepwalker_summaries(
-    days: McpDays = 30,
-    limit: McpLimit = 50,
-    test_id: McpTestIdFilter = None,
-    test_type: McpTestType = None,
-    brand_name: McpBrandName = None,
-) -> dict[str, Any]:
-    """Scan compact CI/AC run summaries from the last 1-30 days before drilling into full runs."""
-
-    safe_days = max(1, min(int(days or 30), 30))
-    safe_limit = max(1, min(int(limit or 50), 100))
-    safe_test_id = _mcp_uuid(test_id, "test_id", required=False)
-    safe_test_type = _mcp_clean_test_type(test_type)
-    if safe_test_type and safe_test_type not in HOSTED_MCP_TEST_TYPES:
-        raise ValueError("test_type must be content_intelligence or ai_citations")
-    safe_brand_name = str(brand_name or "").strip() or None
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        payload = {"user_id": ctx.user_id, "token_id": ctx.token_id, "days": safe_days, "limit": safe_limit}
-        if safe_test_id:
-            payload["test_id"] = safe_test_id
-        if safe_test_type:
-            payload["test_type"] = safe_test_type
-        if safe_brand_name:
-            payload["brand_name"] = safe_brand_name
-        return _call_engine_internal(
-            "/v1/internal/mcp/runs/summaries",
-            payload,
-        )
-
-    metadata = {"days": safe_days, "limit": safe_limit}
-    if safe_test_id:
-        metadata["test_id"] = safe_test_id
-    if safe_test_type:
-        metadata["test_type"] = safe_test_type
-    if safe_brand_name:
-        metadata["brand_name"] = safe_brand_name
-    return await _call_tool_guarded(
-        "get_sleepwalker_summaries",
-        "runs:read",
-        _run,
-        metadata,
-    )
-
-
-@mcp_app.tool(
-    title="Get Sleepwalker consistent recommendations",
-    annotations=ToolAnnotations(
-        title="Get Sleepwalker consistent recommendations",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
-async def get_sleepwalker_consistent_recommendations(test_id: McpTestId, runs: McpRuns = 5, min_frequency: McpMinFrequency = 2) -> dict[str, Any]:
-    """Find recurring Content Intelligence recommendations across recent runs for a known test."""
-
-    safe_test_id = _mcp_uuid(test_id, "test_id")
-    safe_runs = max(1, min(int(runs or 5), 10))
-    safe_min_frequency = max(1, min(int(min_frequency or 2), safe_runs))
-
-    def _run(ctx: McpTokenRecord, client: Any) -> dict[str, Any]:
-        return _call_engine_internal(
-            "/v1/internal/mcp/recommendations/consistent",
-            {"user_id": ctx.user_id, "token_id": ctx.token_id, "test_id": safe_test_id, "limit": safe_runs, "min_frequency": safe_min_frequency},
-        )
-
-    return await _call_tool_guarded("get_sleepwalker_consistent_recommendations", "runs:read", _run, {"test_id": safe_test_id, "runs": safe_runs, "min_frequency": safe_min_frequency})
 
 
 # FastMCP's streamable_http_app() owns a session-manager lifespan. Mounted
@@ -2647,11 +1362,17 @@ _CSP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 _CSP_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{0,31}$")
 
 
-def _html_response(content: str, csp: str, headers: Optional[dict[str, str]] = None) -> HTMLResponse:
+def _html_response(
+    content: str,
+    csp: str,
+    headers: Optional[dict[str, str]] = None,
+    status_code: int = 200,
+) -> HTMLResponse:
     """HTML page that cannot be framed, leaks no referrer and is never cached."""
 
     return HTMLResponse(
         content,
+        status_code=status_code,
         headers={**(headers or {}), **_HTML_SECURITY_HEADERS, "Content-Security-Policy": csp},
     )
 
@@ -2766,6 +1487,8 @@ def _oauth_user_error_copy(code: str) -> str:
         "invalid_verification_code": "That code is invalid or expired. Check the latest email and try again.",
         "verification_unavailable": "Email verification is temporarily unavailable. Try again in a moment.",
         "authorization_failed": "Authorization failed. Try again in a moment.",
+        "signup_disabled": "Account creation is turned off on this server. Ask the administrator for an account.",
+        "too_many_attempts": "Too many sign-in attempts. Wait a few minutes and try again.",
     }.get(code, "Something went wrong. Try again in a moment.")
 
 
@@ -3101,8 +1824,12 @@ def _render_oauth_authorize_page(
     error_code: str | None = None,
     notice: str | None = None,
     email_value: str = "",
+    status_code: int = 200,
 ) -> HTMLResponse:
     mode = mode if mode in {"login", "signup", "verify"} else "login"
+    if not MCP_OAUTH_ALLOW_SIGNUP:
+        # Without sign-up, the page only signs in existing accounts.
+        mode = "login"
     hidden_inputs = _oauth_hidden_inputs(params)
     safe_scopes = html.escape(" ".join(scopes))
     safe_client_name = html.escape(client_info.display_name)
@@ -3170,6 +1897,11 @@ def _render_oauth_authorize_page(
 """
         title = "Check your email"
     else:
+        signup_link = (
+            f'<p class="switch-copy">Need an account? <a href="{signup_url}">Create one</a></p>'
+            if MCP_OAUTH_ALLOW_SIGNUP
+            else ""
+        )
         form_html = f"""
         <form method="post" action="/oauth/authorize" autocomplete="off">
           {hidden_inputs}
@@ -3187,7 +1919,7 @@ def _render_oauth_authorize_page(
           {legacy_token_fallback}
           <p class="fine-print">You can revoke this access later from MCP Access in Sleepwalker.</p>
           <button type="submit">Authorize</button>
-          <p class="switch-copy">Need an account? <a href="{signup_url}">Create one</a></p>
+          {signup_link}
         </form>
 """
         title = "Connect Sleepwalker"
@@ -3229,6 +1961,7 @@ def _render_oauth_authorize_page(
 </html>
 """,
         _oauth_page_csp(params.get("redirect_uri") or ""),
+        status_code=status_code,
     )
 
 
@@ -3253,11 +1986,12 @@ async def oauth_authorize_submit(request: Request):
         _enforce_oauth_cimd_preauth_throttle(request, form)
     except McpAuthError as exc:
         return _oauth_error(exc.message, exc.status_code)
+    source_key = _request_source_key(request)
     # Supabase Auth, token lookups and code storage are blocking calls.
-    return await anyio.to_thread.run_sync(_oauth_authorize_submit_blocking, form)
+    return await anyio.to_thread.run_sync(_oauth_authorize_submit_blocking, form, source_key)
 
 
-def _oauth_authorize_submit_blocking(form: dict[str, str]):
+def _oauth_authorize_submit_blocking(form: dict[str, str], source_key: str = "unknown"):
     try:
         redirect_uri, code_challenge, scopes, client_info = _validate_oauth_authorize_params(form)
     except McpAuthError as exc:
@@ -3265,9 +1999,24 @@ def _oauth_authorize_submit_blocking(form: dict[str, str]):
 
     intent = (form.get("intent") or "login").strip()
     email_value = (form.get("email") or "").strip()
+    if intent in _OAUTH_SIGNUP_INTENTS and not MCP_OAUTH_ALLOW_SIGNUP:
+        # Refused before Supabase Auth is called: this server does not create accounts.
+        return _render_oauth_authorize_page(
+            form,
+            scopes,
+            client_info,
+            mode="login",
+            error_code="signup_disabled",
+            email_value=email_value,
+            status_code=403,
+        )
     try:
         if intent == "signup_start":
-            signup_email, confirmed_user = _start_sleepwalker_signup(email_value, form.get("password") or "")
+            signup_email, confirmed_user = _counted_sign_in(
+                source_key,
+                None,
+                lambda: _start_sleepwalker_signup(email_value, form.get("password") or ""),
+            )
             if confirmed_user is None:
                 return _render_oauth_authorize_page(
                     form,
@@ -3287,19 +2036,31 @@ def _oauth_authorize_submit_blocking(form: dict[str, str]):
             client = _get_supabase_client()
             raw_token = form.get("mcp_token") or ""
             if MCP_OAUTH_ALLOW_TOKEN_PASTE and raw_token:
-                if not is_plausible_mcp_token(raw_token):
-                    raise McpAuthError("Invalid MCP bearer token")
-                ctx = validate_mcp_token(client, raw_token, required_scopes=scopes)
+
+                def check_pasted_token() -> McpTokenRecord:
+                    if not is_plausible_mcp_token(raw_token):
+                        raise McpAuthError("Invalid MCP bearer token")
+                    return validate_mcp_token(client, raw_token, required_scopes=scopes)
+
+                ctx = _counted_sign_in(source_key, None, check_pasted_token)
                 _enforce_mcp_profile_not_suspended(client, ctx.user_id)
                 user_id = ctx.user_id
                 token_name = ctx.name
             elif intent == "signup_verify":
-                oauth_user = _verify_sleepwalker_signup_otp(email_value, form.get("otp_token") or "")
+                oauth_user = _counted_sign_in(
+                    source_key,
+                    _oauth_login_account_key(email_value),
+                    lambda: _verify_sleepwalker_signup_otp(email_value, form.get("otp_token") or ""),
+                )
                 _enforce_mcp_profile_not_suspended(client, oauth_user.user_id)
                 user_id = oauth_user.user_id
                 token_name = oauth_user.email
             else:
-                oauth_user = _authenticate_sleepwalker_user(email_value, form.get("password") or "")
+                oauth_user = _counted_sign_in(
+                    source_key,
+                    _oauth_login_account_key(email_value),
+                    lambda: _authenticate_sleepwalker_user(email_value, form.get("password") or ""),
+                )
                 _enforce_mcp_profile_not_suspended(client, oauth_user.user_id)
                 user_id = oauth_user.user_id
                 token_name = oauth_user.email
@@ -3317,6 +2078,7 @@ def _oauth_authorize_submit_blocking(form: dict[str, str]):
             mode=mode,
             error_code=exc.message,
             email_value=email_value,
+            status_code=429 if exc.message == "too_many_attempts" else 200,
         )
     except Exception:
         logger.exception("OAuth authorization failed")

@@ -138,9 +138,11 @@ Recommended polling interval: 10 to 30 seconds.
 
 Saved Content Intelligence runs cost credits based on `analysis_depth`.
 
-By default the engine records the cost when the run is created, without
-checking the balance. With `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT=true`, it
-reserves the credits first and returns `402` when the balance is too low.
+The engine reserves the credits when the run is created and returns `402`
+when the balance is too low. The run settles them when it completes and
+releases them when it fails. An instance with
+`ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT=false` skips the balance check and
+records the cost as an estimate.
 
 See [Credit Lifecycle](../../self-hosting/credits.md#credit-lifecycle) for reservation, settlement, and release behavior.
 
@@ -150,7 +152,7 @@ See [Credit Lifecycle](../../self-hosting/credits.md#credit-lifecycle) for reser
 |---|---|
 | `400` | Invalid URL or unsupported analysis depth. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. Only when credit enforcement is on. |
+| `402` | Insufficient credits. |
 | `403` | API key is missing `content_intelligence:runs:create`, or this action is unavailable. |
 | `422` | Required fields are missing, have the wrong type, or violate a declared field bound. |
 

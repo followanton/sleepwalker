@@ -111,8 +111,13 @@ console.log(data);
       "billable": true,
       "credit_action": "visibility.prompts.suggest",
       "estimated_credits": "1.00",
-      "credits_enforced": false,
-      "reason": "prompt_generation_completed"
+      "credits_enforced": true,
+      "reason": "prompt_generation_completed",
+      "status": "settled",
+      "action_decision_id": "9c2d4e6f-0000-4000-8000-000000000012",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "released_credits": "0.00"
     },
     "payload_limits": {
       "content_view_returned": false,
@@ -135,9 +140,11 @@ A successful prompt suggestion costs 1 credit. If no prompts can be generated
 because the page is blocked or has too little content, the response includes
 `billing.billable: false` and costs nothing.
 
-By default the engine records this cost without checking the balance. With
-`ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=true`, it reserves the credits first
-and returns `402` when the balance is too low. See
+The engine reserves the credits before it fetches the page, returns `402`
+when the balance is too low, and settles or releases the reservation when the
+work ends. An instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
+skips the balance check and only reports the estimate, with
+`credits_enforced: false`. See
 [Credits](../../self-hosting/credits.md#enforcement).
 
 ## Errors
@@ -146,7 +153,7 @@ and returns `402` when the balance is too low. See
 |---|---|
 | `400` | Invalid URL or a blank `brand_name`. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. Only when credit enforcement is on. |
+| `402` | Insufficient credits. |
 | `403` | API key is missing `visibility:prompts:suggest`. |
 | `422` | `url` or `brand_name` is missing, or a request field has the wrong type. |
 

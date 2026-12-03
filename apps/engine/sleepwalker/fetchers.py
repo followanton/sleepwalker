@@ -1,3 +1,5 @@
+import codecs
+import http.client
 import zlib
 from typing import Any, Dict, Optional, Tuple, List
 from urllib.request import Request, HTTPRedirectHandler
@@ -8,7 +10,7 @@ import time
 from .helpers import USER_AGENT
 from .extractors.normalize import _clean_robots_value
 from .url_safety import UnsafeURL, validate_public_http_url
-from .http_transport import public_http_opener
+from .http_transport import fetch_deadline, public_http_opener
 from .state_manager import state_manager
 
 # Brotli is optional at runtime; only advertise encodings we can decode.
@@ -26,9 +28,60 @@ _STATIC_ACCEPT_ENCODING = _build_accept_encoding()
 
 # Static (urllib) fetches read untrusted bodies without a browser's sandbox,
 # so bound everything: bytes off the wire, decompressed size, and wall clock.
+# The wall clock is one absolute limit for the whole fetch (connect, TLS,
+# redirects, headers and body): see fetch_deadline in http_transport.py. The
+# body is read a little at a time, so the limit is also checked between reads.
 _MAX_FETCH_BYTES = 8 * 1024 * 1024
 _MAX_DECODED_BYTES = 24 * 1024 * 1024
 _FETCH_CHUNK_BYTES = 64 * 1024
+_READ_CHUNK_BYTES = 16 * 1024
+# Shortest time limit a caller can ask fetch_ssr_html for, in seconds.
+_MIN_FETCH_SECONDS = 5
+
+# Charsets a server may choose for the body. Python has codecs for many more,
+# and some are slow on hostile input (punycode decoding takes quadratic time),
+# so any other charset decodes as UTF-8 with replacement characters.
+_ALLOWED_CHARSET_CODECS = frozenset({
+    "utf-8", "utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "ascii",
+    "iso8859-1", "iso8859-2", "iso8859-3", "iso8859-4", "iso8859-5", "iso8859-6",
+    "iso8859-7", "iso8859-8", "iso8859-9", "iso8859-10", "iso8859-11", "iso8859-13",
+    "iso8859-14", "iso8859-15", "iso8859-16",
+    "cp1250", "cp1251", "cp1252", "cp1253", "cp1254", "cp1255", "cp1256", "cp1257",
+    "cp1258", "cp874", "cp866", "koi8-r", "koi8-u", "mac-roman", "mac-cyrillic", "tis-620",
+    "shift_jis", "cp932", "euc_jp", "iso2022_jp",
+    "gb2312", "gbk", "gb18030", "big5", "big5hkscs", "euc_kr", "cp949",
+})
+# Web labels that Python spells differently.
+_CHARSET_ALIASES = {
+    "windows-874": "cp874",
+    "windows-31j": "cp932",
+    "x-mac-roman": "mac-roman",
+    "x-mac-cyrillic": "mac-cyrillic",
+    "iso-8859-8-i": "iso8859-8",
+}
+_CHARSET_PARAM_RE = re.compile(r"charset=([^;\s]+)", re.IGNORECASE)
+_CHARSET_LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.:+-]{0,39}$")
+
+
+def _charset_codec(content_type: Optional[str]) -> str:
+    """Codec for a Content-Type header's charset, limited to common web encodings."""
+
+    match = _CHARSET_PARAM_RE.search(content_type or "")
+    if not match:
+        return "utf-8"
+    label = match.group(1).strip().strip("\"'").lower()
+    label = _CHARSET_ALIASES.get(label, label)
+    if not _CHARSET_LABEL_RE.match(label):
+        return "utf-8"
+    try:
+        name = codecs.lookup(label).name
+    except LookupError:
+        return "utf-8"
+    return name if name in _ALLOWED_CHARSET_CODECS else "utf-8"
+
+
+def _decode_body(raw: bytes, content_type: Optional[str]) -> str:
+    return raw.decode(_charset_codec(content_type), errors="replace")
 
 
 def _is_fetchable_content_type(ctype: str) -> bool:
@@ -218,13 +271,22 @@ def _read_body_capped(fp, headers, deadline: float) -> Tuple[bytes, Optional[str
     if enc == "br" and _brotli_mod is None:
         return b"", "Response is brotli-encoded but no brotli decoder is installed"
 
+    # read1 returns what one network read delivers, so a slow server cannot
+    # keep a single call waiting for a full chunk; the deadline is checked
+    # between reads, and the fetch deadline ends a read that waits too long.
+    read = getattr(fp, "read1", None) or fp.read
     raw = bytearray()
     while len(raw) < _MAX_FETCH_BYTES:
         if time.monotonic() > deadline:
             if raw:
                 break
             return b"", "Read deadline exceeded before any body bytes arrived"
-        chunk = fp.read(min(_FETCH_CHUNK_BYTES, _MAX_FETCH_BYTES - len(raw)))
+        try:
+            chunk = read(min(_READ_CHUNK_BYTES, _MAX_FETCH_BYTES - len(raw)))
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            if raw:
+                break
+            return b"", f"Reading the body failed: {exc.__class__.__name__}"
         if not chunk:
             break
         raw.extend(chunk)
@@ -349,11 +411,15 @@ class _RecordingRedirectHandler(HTTPRedirectHandler):
 
 def fetch_ssr_html(
     url: str,
-    timeout: int = 25,
+    timeout: float = 25,
     profile: str = "static",
     referer: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
     """Fetch one public page over HTTP(S) without a browser.
+
+    ``timeout`` is the time limit in seconds for the whole fetch, redirects
+    included (at least _MIN_FETCH_SECONDS). A body cut off by the limit is
+    returned as far as it arrived.
 
     Returns (html, error, canonical_from_link_header, robots_from_headers).
     Response status, headers and redirects are recorded in the thread-local
@@ -384,17 +450,26 @@ def fetch_ssr_html(
     if referer:
         req.add_header("Referer", referer)
 
-    body_read_budget = max(int(timeout or 25), 5)
+    # One absolute limit for everything below: connect, TLS, every redirect,
+    # status line, headers and body. It is also each socket operation's timeout.
+    time_limit = max(float(timeout or 25), _MIN_FETCH_SECONDS)
+    with fetch_deadline(time_limit) as limit:
+        html, error, h_canonical, h_robots = _fetch_ssr_html_within(
+            req, url, time_limit, limit.deadline
+        )
+        if limit.reached and html is None and error:
+            error = f"The page did not load within {time_limit:g} seconds"
+        return html, error, h_canonical, h_robots
+
+
+def _fetch_ssr_html_within(
+    req: Request, url: str, timeout: float, deadline: float
+) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    handler = _RecordingRedirectHandler()
     try:
-        handler = _RecordingRedirectHandler()
         opener = public_http_opener(handler)
         with opener.open(req, timeout=timeout) as resp:
-            # The body gets its own wall-clock budget, started after connect,
-            # TLS, redirects, and headers (those already answer to the
-            # per-operation socket timeout).
-            raw, body_err = _read_body_capped(
-                resp, resp.headers, time.monotonic() + body_read_budget
-            )
+            raw, body_err = _read_body_capped(resp, resp.headers, deadline)
             headers_lower = {k.lower(): v for k, v in resp.headers.items()}
             h_canonical, h_robots_combined, _, _ = parse_header_signals(headers_lower)
             # Record trace (even when the body is undecodable, so callers
@@ -422,38 +497,21 @@ def fetch_ssr_html(
             )
             if body_err:
                 return None, body_err, h_canonical, h_robots_combined
-            charset = "utf-8"
-            ctype = resp.headers.get("Content-Type", "")
-            m = re.search(r"charset=([^;\s]+)", ctype, re.IGNORECASE)
-            if m:
-                charset = m.group(1)
-            try:
-                html = raw.decode(charset, errors="replace")
-            except LookupError:
-                html = raw.decode("utf-8", errors="replace")
+            html = _decode_body(raw, resp.headers.get("Content-Type", ""))
             return html, None, h_canonical, h_robots_combined
     except HTTPError as e:
         # Attempt to read body for extraction on 4xx/5xx (same caps as success)
         try:
-            raw, body_err = _read_body_capped(
-                e, e.headers, time.monotonic() + body_read_budget
-            )
+            raw, body_err = _read_body_capped(e, e.headers, deadline)
         except Exception:
             raw, body_err = b"", None
         if body_err:
             raw = b""
-        charset = "utf-8"
         try:
             ctype = e.headers.get("Content-Type", "")
-            m = re.search(r"charset=([^;\s]+)", ctype, re.IGNORECASE)
-            if m:
-                charset = m.group(1)
         except Exception:
-            pass
-        try:
-            html = raw.decode(charset, errors="replace") if raw else None
-        except LookupError:
-            html = raw.decode("utf-8", errors="replace") if raw else None
+            ctype = ""
+        html = _decode_body(raw, ctype) if raw else None
         # Record trace (final status is error code)
         # Try to capture headers even from error response
         headers_dict = {}

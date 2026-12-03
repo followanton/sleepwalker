@@ -412,6 +412,36 @@ def authorize_visibility_run(
     )
 
 
+def validate_saved_visibility_test(
+    prompts: Sequence[str],
+    platforms: Sequence[str],
+    competitors: Sequence[str] = (),
+    limits: ActionLimits | None = None,
+) -> None:
+    """Raise ValueError(reason) when a saved AI Visibility test breaks the action limits.
+
+    A saved test runs every stored prompt on every stored platform, without
+    the deduplication of a queued run, so the raw counts are checked: prompt
+    count, prompt length, platform count, probe count (prompts x platforms)
+    and competitor count. Saved tests can be written straight to the
+    database, so they get the same caps as runs created through the API.
+    """
+
+    active_limits = limits or DEFAULT_ACTION_LIMITS
+    if len(prompts) > active_limits.max_prompts:
+        raise ValueError("too_many_prompts")
+    for prompt in prompts:
+        if len(_SPACE_RE.sub(" ", str(prompt or "").strip())) > active_limits.max_prompt_chars:
+            raise ValueError("prompt_too_long")
+    if len(platforms) > active_limits.max_platforms:
+        raise ValueError("too_many_platforms")
+    if len(prompts) * len(platforms) > active_limits.max_probes:
+        raise ValueError("too_many_probes")
+    named_competitors = [name for name in competitors if str(name or "").strip()]
+    if len(named_competitors) > active_limits.max_competitors:
+        raise ValueError("too_many_competitors")
+
+
 def build_visibility_requested_work(
     request: VisibilityRunRequest,
     probes: Sequence[VisibilityProbe],
@@ -716,6 +746,7 @@ __all__ = [
     "fund_probes_in_order",
     "probe_credit_units",
     "sanitize_models_map",
+    "validate_saved_visibility_test",
     "visible_probe_capacity",
     "expand_visibility_probes",
 ]

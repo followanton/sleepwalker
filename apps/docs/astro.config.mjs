@@ -122,6 +122,7 @@ export default defineConfig({
           label: 'Access',
           items: [
             { slug: 'mcp', label: 'MCP' },
+            { slug: 'mcp/local', label: 'Local mode' },
             { slug: 'mcp/setup' },
             {
               label: 'MCP tools',

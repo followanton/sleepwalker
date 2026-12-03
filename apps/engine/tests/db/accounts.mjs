@@ -1,5 +1,6 @@
-// What a signed-in browser session can do: its own profile preferences, its own saved
-// tests and runs, nothing of other accounts, and no more saved tests than the limit.
+// What a signed-in browser session can do: its own profile (without the suspension
+// fields) and preferences, its own saved tests and runs, nothing of other accounts, no
+// more saved tests than the limit, and only saved tests within the action limits.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { asRole, asUser, createSavedTest, createUser } from './helpers.mjs';
@@ -12,6 +13,13 @@ export async function testAccounts(admin, pg) {
 
   await asUser(admin, alice, async () => {
     assert.deepEqual((await admin.query('SELECT id FROM profiles')).rows, [{ id: alice }], 'A user sees only their own profile');
+    const own = (await admin.query(`SELECT id, email, created_at, updated_at, notify_email, onboarding_version
+      FROM profiles`)).rows;
+    assert.deepEqual(own.map(row => row.id), [alice], 'Named profile columns stay readable');
+    for (const statement of ['SELECT * FROM profiles', 'SELECT suspended_at FROM profiles',
+      'SELECT suspended_reason FROM profiles', 'SELECT id FROM profiles WHERE suspended_at IS NULL']) {
+      await assert.rejects(admin.query(statement), /permission denied/, `${statement} must not reveal the suspension fields`);
+    }
     const updated = await admin.query(`UPDATE profiles SET notify_email = false, onboarding_version = 2
       WHERE id = $1 RETURNING notify_email, onboarding_version`, [alice]);
     assert.deepEqual(updated.rows, [{ notify_email: false, onboarding_version: 2 }]);
@@ -33,10 +41,12 @@ export async function testAccounts(admin, pg) {
   await asUser(admin, alice, async () => {
     await assert.rejects(admin.query('UPDATE profiles SET suspended_at = NULL WHERE id = $1', [alice]), /permission denied/);
     await assert.rejects(admin.query('UPDATE profiles SET suspended_reason = NULL WHERE id = $1', [alice]), /permission denied/);
+    await assert.rejects(admin.query('SELECT suspended_reason FROM profiles WHERE id = $1', [alice]), /permission denied/,
+      'A suspended user cannot read the internal reason');
   });
   assert.notEqual((await profile(alice)).suspended_at, null, 'A suspended user cannot lift the suspension');
   await admin.query('UPDATE profiles SET suspended_at = NULL, suspended_reason = NULL WHERE id = $1', [alice]);
-  console.log('PASS: users change only notify_email and onboarding_version; email and suspension fields stay backend-only');
+  console.log('PASS: users read their profile without the suspension fields and change only notify_email and onboarding_version');
 
   const bobTest = await createSavedTest(admin, bob);
   const aliceTest = await asUser(admin, alice, async () => (await admin.query(

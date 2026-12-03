@@ -76,15 +76,15 @@ console.log(data);
     "user_id": "af408459-..."
   },
   "credits": {
-    "available_credit_units": "999996.00",
-    "used_credit_units": "4.00",
+    "available_credit_units": "999993.00",
+    "used_credit_units": "7.00",
     "active_grant_count": 1,
     "active_grants": [
       {
         "id": "5b1e2c3d-...",
         "source": "signup",
         "credit_units": "1000000.00",
-        "remaining_credit_units": "999996.00",
+        "remaining_credit_units": "999993.00",
         "expires_at": null,
         "created_at": "2026-11-17T09:00:00+00:00"
       }
@@ -98,12 +98,22 @@ console.log(data);
         "day": "2026-11-17",
         "source": "api",
         "action_count": 2,
-        "settled_credit_units": 4.00,
+        "settled_credit_units": 7.00,
         "pending_credit_units": 0
       }
     ]
   },
   "recent_credit_ledger": [
+    {
+      "id": "b6c7d8e9-...",
+      "created_at": "2026-11-17T10:40:00+00:00",
+      "action_name": "content_intelligence.runs.create",
+      "entry_type": "reservation",
+      "credit_units": "-3.00",
+      "status": "settled",
+      "run_id": null,
+      "reservation_id": "f0e1d2c3-..."
+    },
     {
       "id": "c4f1a2b3-...",
       "created_at": "2026-11-17T10:30:00+00:00",
@@ -114,16 +124,6 @@ console.log(data);
       "run_id": "6a75b22b-...",
       "reservation_id": "d2e3f4a5-..."
     },
-    {
-      "id": "e5f6a7b8-...",
-      "created_at": "2026-11-17T09:00:00+00:00",
-      "action_name": "billing.credits.signup_grant",
-      "entry_type": "grant",
-      "credit_units": "1000000.00",
-      "status": "posted",
-      "run_id": null,
-      "reservation_id": null
-    }
   ],
   "recent_usage_events": [
     {
@@ -134,16 +134,16 @@ console.log(data);
       "action_name": "content_intelligence.runs.create",
       "resource_type": "content_run",
       "resource_id": "414cee1a-...",
-      "event_type": "estimated",
+      "event_type": "reservation",
       "raw_units": 1,
       "credit_units": "3.00",
-      "settled_credit_units": "0.00",
+      "settled_credit_units": "3.00",
       "provider": null,
       "platform": null,
       "model": null,
       "prompt_count": 0,
       "probe_count": 0,
-      "status": "estimated"
+      "status": "settled"
     },
     {
       "id": "a1b2c3d4-...",
@@ -169,16 +169,19 @@ console.log(data);
     "credit_metering": "usage_meter",
     "read_endpoint_metered": false,
     "notes": [
-      "Credits meter usage. Runs are refused for a low balance only when credit enforcement is turned on.",
+      "Credits meter usage, and work the balance cannot cover is refused.",
       "Read-only usage calls are not charged."
     ]
   }
 }
 ```
 
-In this example, an AI Visibility run with 4 probes settled 4 credits. A
-Content Intelligence run recorded its cost of 3 credits as an estimate,
-because content run credit enforcement is off by default.
+In this example, an AI Visibility run with 4 probes settled 4 credits and a
+Content Intelligence run settled 3. On an instance that turned
+`ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` off, the Content Intelligence run would
+show the event type and status `estimated` instead, and the balance would not
+change. The first note in `billing_state.notes` describes the instance's
+settings.
 
 ## Response sections
 

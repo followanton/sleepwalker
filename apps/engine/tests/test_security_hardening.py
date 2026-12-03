@@ -136,8 +136,9 @@ def test_self_hosting_defaults():
     assert engine_service.ENABLE_VISIBILITY_PROBE_WORKER is True
     assert engine_service.ENABLE_MCP_WRITE_TOKEN_SCOPES is True
     assert engine_service.ENABLE_API_KEY_WRITE_SCOPES is True
-    assert engine_service.ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT is False
-    assert engine_service.ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT is False
+    # Credits are a hard limit unless the operator turns enforcement off.
+    assert engine_service.ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT is True
+    assert engine_service.ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT is True
     assert engine_service.ENABLE_API_DOCS is False
     assert engine_service.ENGINE_CORS_ORIGINS == ["http://localhost:3000", "http://127.0.0.1:3000"]
     assert engine_service.MAX_REQUEST_BODY_BYTES == 2 * 1024 * 1024
@@ -283,3 +284,36 @@ def test_user_routes_accept_hs256_tokens_end_to_end(monkeypatch):
     assert client.get("/v1/tests", headers={"Authorization": f"Bearer {_hs256()}"}).status_code == 200
     assert client.get("/v1/tests", headers={"Authorization": "Bearer " + _hs256(secret="x" * 40)}).status_code == 401
     assert client.get("/v1/tests").status_code == 401
+
+
+# The Supabase CLI's published default JWT secret, built at run time so the
+# literal value does not sit in the repository.
+SUPABASE_CLI_DEFAULT_JWT_SECRET = "-".join(
+    ["super", "secret", "jwt", "token", "with", "at", "least", "32", "characters", "long"]
+)
+
+
+def test_startup_warns_when_the_jwt_secret_is_the_supabase_cli_default(monkeypatch, caplog):
+    monkeypatch.setattr(engine_service, "SUPABASE_JWT_SECRET", SUPABASE_CLI_DEFAULT_JWT_SECRET)
+    monkeypatch.setattr(engine_service, "_configure_logging", lambda: None)
+    monkeypatch.setattr(engine_service, "_log_visibility_model_resolution", lambda: None)
+
+    with caplog.at_level("WARNING", logger=engine_service.logger.name):
+        engine_service._init_engine()
+
+    warnings = [record.getMessage() for record in caplog.records if "SUPABASE_JWT_SECRET" in record.getMessage()]
+    assert len(warnings) == 1
+    assert warnings[0].startswith("Security warning: SUPABASE_JWT_SECRET is the default JWT secret")
+    assert "only on your own computer" in warnings[0]
+    # The value itself is never logged.
+    assert SUPABASE_CLI_DEFAULT_JWT_SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("secret", ["", HS256_SECRET, SUPABASE_CLI_DEFAULT_JWT_SECRET + "-changed"])
+def test_no_warning_for_other_jwt_secrets(monkeypatch, caplog, secret):
+    monkeypatch.setattr(engine_service, "SUPABASE_JWT_SECRET", secret)
+
+    with caplog.at_level("WARNING", logger=engine_service.logger.name):
+        engine_service._warn_if_jwt_secret_is_well_known()
+
+    assert "SUPABASE_JWT_SECRET" not in caplog.text

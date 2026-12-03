@@ -27,8 +27,9 @@ The first release of Sleepwalker as a self-hosted app.
   useful set, Grok (xAI) and Gemini are optional. The model catalog lists only
   the platforms whose key is set.
 - Credits as a usage meter, with no payments. Every new account gets a
-  configurable grant (1,000,000 credits by default), and administrators can
-  add credits with SQL.
+  configurable grant (1,000,000 credits by default), administrators can add
+  credits with SQL, and credit enforcement is on by default, so an account
+  cannot spend more than its balance.
 - Email alerts for saved tests through any SMTP server.
 - HS256 verification of Supabase access tokens, for the local stack and for
   projects without asymmetric signing keys.
@@ -41,7 +42,21 @@ The first release of Sleepwalker as a self-hosted app.
   a configurable number of days, and each user can keep a limited number of
   saved tests.
 - Signed-in users can change only their alert setting and onboarding state on
-  their profile.
+  their profile, and cannot read the suspension fields.
+- Saved tests stay within the run limits (100 prompts of up to 500 characters,
+  10 competitors), checked by the database and again by the engine before
+  each manual or scheduled run.
+- Page fetches have one time limit for the connection, redirects, headers and
+  body, decode only common charsets, and each account can have only a few
+  page actions in progress.
+- In Docker Compose, the MCP server gets only its own settings, and the engine
+  does not get the MCP OAuth client secret.
+- The engine warns at startup when it verifies tokens with the local Supabase
+  stack's published JWT secret.
+- The MCP OAuth sign-in page offers sign-up only with `MCP_OAUTH_ALLOW_SIGNUP`,
+  limits sign-in attempts per account and client address, and fetches client
+  metadata documents only from public addresses on port 443.
+- An API key without scopes is read-only.
 - CI pins every action to a commit, verifies the gitleaks download against its
   release checksums, and checks commit authors and messages.
 

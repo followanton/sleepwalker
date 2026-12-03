@@ -1,6 +1,7 @@
 import { createApp, nextTick, type App as VueApp } from 'vue'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getUserSessionSnapshot } from '@/lib/sessionState'
+import { DB_PROFILE_COLUMNS } from '@/lib/supabase'
 import { clearAccessCredentials } from '@/composables/useAccessCredentials'
 import { clearUsageSummary } from '@/composables/useUsageSummary'
 import { clearVisibilityPlatforms } from '@/composables/useVisibilityPlatforms'
@@ -26,9 +27,9 @@ vi.mock('@/lib/supabase', async (importOriginal) => {
     } },
     supabaseDb: {
       from: (table: string) => {
-        const request = { table, filters: {} as Record<string, unknown>, single: false, method: 'select', payload: undefined as unknown }
+        const request = { table, filters: {} as Record<string, unknown>, single: false, method: 'select', payload: undefined as unknown, columns: undefined as string | undefined }
         const query = {
-          select: () => query,
+          select: (columns?: string) => { request.columns = columns; return query },
           eq: (key: string, value: unknown) => { request.filters[key] = value; return query },
           in: () => query,
           gte: () => query,
@@ -359,6 +360,20 @@ describe('console navigation and session integration', () => {
     const tables = mocks.query.mock.calls.map(([request]) => request.table)
     expect(tables).toContain('profiles')
     expect(tables).not.toContain('usage')
+  })
+
+  it('reads only the profile columns a signed-in user may see', async () => {
+    await mount()
+    const profileReads = () => mocks.query.mock.calls
+      .map(([request]) => request)
+      .filter(request => request.table === 'profiles' && request.method === 'select')
+    await vi.waitFor(() => expect(profileReads().length).toBeGreaterThan(0))
+    for (const request of profileReads()) {
+      // The database refuses select=* on profiles: the suspension fields are private.
+      expect(request.columns).toBe(DB_PROFILE_COLUMNS)
+      expect(request.columns).not.toContain('*')
+      expect(request.columns).not.toMatch(/suspended/)
+    }
   })
 
   it('shows very large credit grants as unlimited', async () => {

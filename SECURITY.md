@@ -67,5 +67,9 @@ explains how to protect a self-hosted instance. In short:
   to start with short or placeholder secrets;
 - serve the console, the engine and the MCP server over HTTPS when anyone else
   can reach them, and keep the database and internal routes private;
-- on an instance that strangers can reach, turn off open sign-up or lower the
-  credit grant.
+- use the local Supabase stack only on your own computer: its keys and
+  passwords are published, and other machines on your network may reach it;
+  for anything else, use your own Supabase project;
+- on an instance that strangers can reach, turn off open sign-up (in Supabase
+  Auth, and keep `MCP_OAUTH_ALLOW_SIGNUP` off), lower the credit grant and
+  leave credit enforcement on, which it is by default.

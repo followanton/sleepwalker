@@ -1,0 +1,207 @@
+name: End-to-end
+
+# Manual runs only: the tests call AI providers with real keys, which costs
+# money. See e2e/README.md for what each part proves and what a run costs.
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Which tests to run
+        type: choice
+        options:
+          - all
+          - stack
+          - local
+        default: all
+      platforms:
+        description: AI Visibility platforms to test, comma-separated. Empty means every platform with a key.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  e2e:
+    name: End-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
+      # A missing key or a stack that did not start fails the run instead of skipping tests.
+      SLEEPWALKER_E2E_STRICT: "1"
+      SLEEPWALKER_E2E_PLATFORMS: ${{ inputs.platforms }}
+      RUN_STACK: ${{ inputs.suite == 'all' || inputs.suite == 'stack' }}
+      RUN_LOCAL: ${{ inputs.suite == 'all' || inputs.suite == 'local' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.11.32"
+          # SHA-256 of the uv 0.11.32 x86_64-unknown-linux-gnu archive.
+          checksum: "aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967"
+
+      - name: Install the engine dependencies from the lockfile
+        run: uv sync --project apps/engine --frozen
+
+      # The full app, set up with the README quickstart commands.
+
+      - name: Set up Node for the CLI test
+        if: env.RUN_STACK == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Set up the Supabase CLI
+        if: env.RUN_STACK == 'true'
+        uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
+        with:
+          version: "2.84.2"
+
+      - name: Start Supabase
+        if: env.RUN_STACK == 'true'
+        # On success the output lists the local stack's keys, so it is kept in
+        # a file and only shown, masked, when the command fails.
+        run: |
+          set -euo pipefail
+          if ! supabase start > "$RUNNER_TEMP/supabase-start.log" 2>&1; then
+            python3 e2e/redact_logs.py --show "$RUNNER_TEMP/supabase-start.log"
+            exit 1
+          fi
+          echo "Supabase is running."
+
+      - name: Show the addresses the local Supabase listens on
+        if: env.RUN_STACK == 'true'
+        # Records whether the local stack is reachable only from this machine
+        # or from the network. Prints addresses and ports, nothing else.
+        run: ss -ltnH | awk '{print $4}' | grep -E ':543[0-9]{2}$' | sort -u || true
+
+      - name: Create the database
+        if: env.RUN_STACK == 'true'
+        run: supabase db reset
+
+      - name: Create the environment file
+        if: env.RUN_STACK == 'true'
+        run: scripts/setup-local-env.sh
+
+      - name: Add the provider keys to the environment file
+        if: env.RUN_STACK == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        # Appended lines win over the empty ones the template has. Values go
+        # in unquoted, so only characters that need no quoting are accepted,
+        # as in scripts/setup-local-env.sh. Values are never printed.
+        run: |
+          set -euo pipefail
+          umask 077
+          safe_value_pattern='^[A-Za-z0-9._~:/+=-]+$'
+          for name in OPENAI_API_KEY PERPLEXITY_API_KEY XAI_API_KEY GEMINI_API_KEY; do
+            value=${!name:-}
+            if [ -z "$value" ]; then
+              echo "$name is not set in the repository secrets."
+              continue
+            fi
+            if ! [[ "$value" =~ $safe_value_pattern ]]; then
+              echo "$name has characters this step does not write unquoted." >&2
+              exit 1
+            fi
+            printf '%s=%s\n' "$name" "$value" >> deploy/compose/.env
+            echo "Added $name."
+          done
+
+      - name: Start Sleepwalker
+        if: env.RUN_STACK == 'true'
+        run: docker compose -f deploy/compose/docker-compose.yml --profile mcp up --build -d
+
+      - name: Wait for the engine, the MCP server and the console
+        if: env.RUN_STACK == 'true'
+        run: |
+          set -euo pipefail
+          for url in http://localhost:8000/health http://localhost:8002/health http://localhost:3000/healthz; do
+            for attempt in $(seq 1 60); do
+              if curl -sSf -o /dev/null --max-time 5 "$url"; then
+                echo "$url is up after $attempt attempts."
+                continue 2
+              fi
+              sleep 5
+            done
+            echo "$url did not come up in time." >&2
+            docker compose -f deploy/compose/docker-compose.yml --profile mcp ps --all
+            exit 1
+          done
+
+      - name: Run the full app tests
+        if: env.RUN_STACK == 'true'
+        env:
+          # The tests read only the addresses, the Supabase keys and the
+          # scheduler secret from this file, and never print them.
+          SLEEPWALKER_E2E_STACK_ENV_FILE: deploy/compose/.env
+          # Only the four provider key names are read from it, so the
+          # config.js check can prove none of them reaches the browser.
+          SLEEPWALKER_E2E_ENV_FILE: deploy/compose/.env
+        run: uv run --project apps/engine --frozen pytest e2e -m stack
+
+      # Local mode does not need the stack, so it also runs when a stack step failed.
+      - name: Run the local mode tests
+        if: ${{ !cancelled() && env.RUN_LOCAL == 'true' }}
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PERPLEXITY_API_KEY: ${{ secrets.PERPLEXITY_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: uv run --project apps/engine --frozen pytest e2e -m local
+
+      - name: Collect the service logs
+        id: collect-logs
+        if: ${{ failure() && env.RUN_STACK == 'true' }}
+        run: |
+          set +e
+          mkdir -p e2e-logs
+          docker compose -f deploy/compose/docker-compose.yml --profile mcp ps --all > e2e-logs/compose-ps.txt 2>&1
+          docker compose -f deploy/compose/docker-compose.yml --profile mcp logs --no-color --timestamps > e2e-logs/compose.log 2>&1
+          for container in supabase_auth_sleepwalker supabase_rest_sleepwalker supabase_kong_sleepwalker; do
+            docker logs --timestamps "$container" > "e2e-logs/$container.log" 2>&1 || true
+          done
+          ls -l e2e-logs
+
+      - name: Check the service logs for secrets
+        id: check-logs
+        if: ${{ failure() && steps.collect-logs.outcome == 'success' }}
+        # Masks every secret from deploy/compose/.env and anything key-like,
+        # then fails if a known secret is still in a file.
+        run: python3 e2e/redact_logs.py --env-file deploy/compose/.env e2e-logs
+
+      - name: Upload the service logs
+        if: ${{ failure() && steps.check-logs.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-service-logs
+          path: e2e-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Tear down
+        if: ${{ always() && env.RUN_STACK == 'true' }}
+        run: |
+          docker compose -f deploy/compose/docker-compose.yml --profile mcp down --volumes --remove-orphans || true
+          supabase stop --no-backup || true
+          rm -f deploy/compose/.env

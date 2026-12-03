@@ -23,14 +23,15 @@ access path created an action and what it cost.
 
 | State | Meaning |
 |---|---|
-| Estimated | Sleepwalker recorded the expected cost without reserving credits. |
+| Estimated | Credit enforcement is off: Sleepwalker recorded the expected cost without reserving credits. |
 | Reserved | Credits were held before the work started. |
 | Settled | The action finished and its credits were used. |
 | Released | Reserved credits were returned because the work did not complete or was cancelled. |
 | Failed | The action failed after it was created. |
 
-Which actions reserve credits and which only record an estimate depends on
-your instance's settings. See [Credits](../self-hosting/credits.md#enforcement).
+By default every action that uses credits reserves them before it starts. An
+instance that turns credit enforcement off records some actions only as an
+estimate. See [Credits](../self-hosting/credits.md#enforcement).
 
 The same data is available through [`GET /v1/activity`](../api/usage/activity.md)
 and [`GET /v1/usage`](../api/usage/usage.md).

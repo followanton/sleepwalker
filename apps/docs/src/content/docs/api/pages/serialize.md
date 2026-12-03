@@ -105,8 +105,13 @@ console.log(data);
       "billable": true,
       "credit_action": "pages.content.serialize",
       "estimated_credits": "1.00",
-      "credits_enforced": false,
-      "reason": "content_serialization_completed"
+      "credits_enforced": true,
+      "reason": "content_serialization_completed",
+      "status": "settled",
+      "action_decision_id": "9c2d4e6f-0000-4000-8000-000000000011",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "released_credits": "0.00"
     },
     "payload_limits": {
       "raw_extraction_returned": false,
@@ -145,9 +150,11 @@ curl -s http://localhost:8000/v1/pages/content/serialize \
 A successful page serialization costs 1 credit. Failed validation, blocked
 pages and unsupported pages return `billing.billable: false` and cost nothing.
 
-By default the engine records this cost without checking the balance. With
-`ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=true`, it reserves the credits first
-and returns `402` when the balance is too low. See
+The engine reserves the credits before it fetches the page, returns `402`
+when the balance is too low, and settles or releases the reservation when the
+work ends. An instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
+skips the balance check and only reports the estimate, with
+`credits_enforced: false`. See
 [Credits](../../self-hosting/credits.md#enforcement).
 
 ## Errors
@@ -156,7 +163,7 @@ and returns `402` when the balance is too low. See
 |---|---|
 | `400` | Invalid URL or unsupported `extraction_mode`. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. Only when credit enforcement is on. |
+| `402` | Insufficient credits. |
 | `403` | API key is missing `pages:content:serialize`. |
 | `422` | `url` is missing, or `max_chars`/`offset` has the wrong type or falls outside its declared bound. |
 | `503` | Credit storage is temporarily unavailable. Try again shortly. |

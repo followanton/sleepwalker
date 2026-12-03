@@ -17,6 +17,19 @@ def _normalize_public_test_url(url):
     return f"https://{raw}"
 
 
+@pytest.fixture
+def credits_not_enforced(monkeypatch):
+    """An instance that turned credit enforcement off.
+
+    Enforcement is on by default. Tests of an action's own payload, which use
+    fakes without credit storage, opt out with this fixture; the enforced
+    paths have their own tests.
+    """
+
+    monkeypatch.setattr(engine_service, "ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT", False, raising=False)
+    monkeypatch.setattr(engine_service, "ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT", False, raising=False)
+
+
 class _FakeResponse:
     def __init__(self, data=None):
         self.data = data
@@ -1319,7 +1332,7 @@ def test_ac_generate_prompts_requires_supabase_user_auth(monkeypatch):
     assert called == []
 
 
-def test_ac_generate_prompts_with_supabase_user_auth(monkeypatch):
+def test_ac_generate_prompts_with_supabase_user_auth(monkeypatch, credits_not_enforced):
     """Authenticated prompt generation keeps the existing extraction/generation flow."""
 
     monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
@@ -1362,7 +1375,7 @@ def test_ac_generate_prompts_with_supabase_user_auth(monkeypatch):
     assert "payload_limits" not in resp.json()
 
 
-def test_internal_mcp_suggest_visibility_prompts_returns_compact_billable_payload(monkeypatch):
+def test_internal_mcp_suggest_visibility_prompts_returns_compact_billable_payload(monkeypatch, credits_not_enforced):
     """MCP prompt suggestion reuses dashboard logic without returning raw content."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -1427,7 +1440,7 @@ def test_internal_mcp_suggest_visibility_prompts_returns_compact_billable_payloa
     assert "raw_response" not in payload
 
 
-def test_internal_mcp_serialize_page_content_returns_bounded_payload(monkeypatch):
+def test_internal_mcp_serialize_page_content_returns_bounded_payload(monkeypatch, credits_not_enforced):
     """MCP content serialization returns a chunked content view, not raw extraction."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -1486,7 +1499,7 @@ def test_internal_mcp_serialize_page_content_returns_bounded_payload(monkeypatch
     assert captured["kwargs"]["run_dir"] is None
 
 
-def test_internal_mcp_serialize_page_content_empty_extraction_is_not_success(monkeypatch):
+def test_internal_mcp_serialize_page_content_empty_extraction_is_not_success(monkeypatch, credits_not_enforced):
     """Empty extraction should not be returned as a successful content view."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -1618,7 +1631,7 @@ def test_internal_mcp_score_content_denies_before_work_when_one_off_credits_are_
     assert fake_db.tables["credit_ledger"] == []
 
 
-def test_internal_mcp_discover_content_trends_returns_compact_billable_payload(monkeypatch):
+def test_internal_mcp_discover_content_trends_returns_compact_billable_payload(monkeypatch, credits_not_enforced):
     """MCP trend discovery returns trends/citations without raw content or raw LLM text."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -1706,7 +1719,7 @@ def test_internal_mcp_discover_content_trends_returns_compact_billable_payload(m
     assert "extra_internal_field" not in payload["trends"][0]
 
 
-def test_internal_mcp_score_content_with_supplied_trends_returns_compact_payload(monkeypatch):
+def test_internal_mcp_score_content_with_supplied_trends_returns_compact_payload(monkeypatch, credits_not_enforced):
     """MCP content scoring can reuse supplied trends without returning raw content."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -1824,7 +1837,7 @@ def test_internal_mcp_score_content_with_supplied_trends_returns_compact_payload
     assert "internal_note" not in payload["trend_scores"][0]
 
 
-def test_internal_mcp_score_content_without_trends_discovers_them(monkeypatch):
+def test_internal_mcp_score_content_without_trends_discovers_them(monkeypatch, credits_not_enforced):
     """MCP content scoring can discover trends internally when none are supplied."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -1895,7 +1908,7 @@ def test_internal_mcp_score_content_without_trends_discovers_them(monkeypatch):
     assert payload["billing"]["credits_enforced"] is False
 
 
-def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch):
+def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credits_not_enforced):
     """MCP CI run creation should persist a worker-visible runs row for an owned saved CI test."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -2038,7 +2051,7 @@ def test_internal_mcp_content_run_status_falls_back_to_saved_ci_run(monkeypatch)
     engine_service.ContentRunStatusResponse(**payload)
 
 
-def test_internal_mcp_create_content_run_queues_direct_url_content_run(monkeypatch):
+def test_internal_mcp_create_content_run_queues_direct_url_content_run(monkeypatch, credits_not_enforced):
     """MCP CI run creation can persist a standalone direct-URL run without creating a hidden test."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -2508,7 +2521,7 @@ def test_content_run_worker_endpoint_releases_enforced_direct_url_content_run_on
     assert fake_db.tables["credit_grants"][0]["remaining_credit_units"] == "20.00"
 
 
-def test_ac_generate_prompts_insufficient_content_returns_manual_prompt_issue(monkeypatch):
+def test_ac_generate_prompts_insufficient_content_returns_manual_prompt_issue(monkeypatch, credits_not_enforced):
     """Low-content extraction is a manual-prompt warning, not a red 400."""
 
     monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
@@ -2599,7 +2612,8 @@ def test_api_key_create_returns_raw_key_once_and_stores_hash(monkeypatch):
     assert raw_key.startswith("sw_api_live_")
     assert payload["key_record"]["name"] == "Production API"
     stored = fake_db.api_keys[0]
-    assert set(stored["scopes"]) == set(engine_service.DEFAULT_API_SCOPES)
+    # No scopes in the request means a read-only key.
+    assert stored["scopes"] == ["runs:read", "tests:read"]
     assert stored["key_hash"] == "sha256:" + hashlib.sha256(raw_key.encode()).hexdigest()
     assert raw_key not in json.dumps(stored)
     assert "key_hash" not in payload["key_record"]
@@ -3868,7 +3882,7 @@ def test_internal_mcp_consistent_recommendations_explains_insufficient_history(m
 
 
 
-def test_run_managed_ci_persists_ci_fields(monkeypatch):
+def test_run_managed_ci_persists_ci_fields(monkeypatch, credits_not_enforced):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
     monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
@@ -3933,7 +3947,7 @@ def test_run_managed_ci_persists_ci_fields(monkeypatch):
     assert fake_db.tests["00000000-0000-4000-8000-000000000101"]["last_run"] == data["timestamp"]
 
 
-def test_run_managed_ac_persists_visibility_rollup(monkeypatch):
+def test_run_managed_ac_persists_visibility_rollup(monkeypatch, credits_not_enforced):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
     monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
@@ -6291,7 +6305,7 @@ def test_ac_drop_crossed_alert_threshold_handles_edge_cases():
     assert engine_service._ac_drop_crossed_alert_threshold(20, 50, None) is False
 
 
-def test_run_managed_has_no_plan_based_run_limit(monkeypatch):
+def test_run_managed_has_no_plan_based_run_limit(monkeypatch, credits_not_enforced):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
     monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
@@ -7314,7 +7328,7 @@ def test_internal_mcp_run_result_points_direct_url_runs_at_status_tools(monkeypa
 # --- browserless content extraction: challenge and substance guards ---
 
 
-def test_internal_mcp_serialize_blocks_bot_challenge_unbilled(monkeypatch):
+def test_internal_mcp_serialize_blocks_bot_challenge_unbilled(monkeypatch, credits_not_enforced):
     """Classify a detected bot challenge as blocked and non-billable.
 
     Credit enforcement is off here; actual refunds need transaction coverage.
@@ -7348,7 +7362,7 @@ def test_internal_mcp_serialize_blocks_bot_challenge_unbilled(monkeypatch):
     assert payload["billing"]["billable"] is False
 
 
-def test_internal_mcp_serialize_stub_content_view_is_non_billable(monkeypatch):
+def test_internal_mcp_serialize_stub_content_view_is_non_billable(monkeypatch, credits_not_enforced):
     """A content view that is only the header stub must not bill."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
@@ -7476,7 +7490,7 @@ def _mcp_guard_env(monkeypatch):
     monkeypatch.setattr(engine_service, "process_url", _challenge_ssr_envelope)
 
 
-def test_internal_mcp_trends_block_bot_challenge_unbilled(monkeypatch):
+def test_internal_mcp_trends_block_bot_challenge_unbilled(monkeypatch, credits_not_enforced):
     _mcp_guard_env(monkeypatch)
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -7491,7 +7505,7 @@ def test_internal_mcp_trends_block_bot_challenge_unbilled(monkeypatch):
     assert payload["billing"]["billable"] is False
 
 
-def test_internal_mcp_score_blocks_bot_challenge_unbilled(monkeypatch):
+def test_internal_mcp_score_blocks_bot_challenge_unbilled(monkeypatch, credits_not_enforced):
     _mcp_guard_env(monkeypatch)
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -7506,7 +7520,7 @@ def test_internal_mcp_score_blocks_bot_challenge_unbilled(monkeypatch):
     assert payload["billing"]["billable"] is False
 
 
-def test_internal_mcp_prompts_block_bot_challenge_unbilled(monkeypatch):
+def test_internal_mcp_prompts_block_bot_challenge_unbilled(monkeypatch, credits_not_enforced):
     _mcp_guard_env(monkeypatch)
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -7548,7 +7562,7 @@ def test_execute_ci_run_threads_prev_ca_result(monkeypatch):
     assert captured["prev_ca_result"] is prev_ca
 
 
-def test_internal_mcp_score_stub_content_is_refused_unbilled(monkeypatch):
+def test_internal_mcp_score_stub_content_is_refused_unbilled(monkeypatch, credits_not_enforced):
     """The score endpoint must refuse header-stub content views, even when the
     URL alone is long enough to pass a naive 50-char length check."""
 

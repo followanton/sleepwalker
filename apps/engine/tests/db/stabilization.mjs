@@ -14,6 +14,7 @@ import { testCreditRecovery } from './credit-recovery.mjs';
 import { testWorkerRecovery } from './worker-recovery.mjs';
 import { testBilling } from './billing.mjs';
 import { testAccounts } from './accounts.mjs';
+import { testSavedTestInputs } from './saved-test-inputs.mjs';
 import { testMaintenance } from './maintenance.mjs';
 import { testPermissions } from './permissions.mjs';
 import { testVisibilityLifecycle, testVisibilityCancellation } from './visibility-lifecycle.mjs';
@@ -80,6 +81,7 @@ try {
   await testSavedContent(client, pg, user, savedTest);
   await testBilling(client, pg);
   await testAccounts(client, pg);
+  await testSavedTestInputs(client);
   await testMaintenance(client);
   await testPermissions(client);
   if (process.env.SW_TEST_POSTGREST || process.env.SW_TEST_PYTHON) {

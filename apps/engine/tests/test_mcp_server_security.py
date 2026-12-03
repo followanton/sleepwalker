@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from fastapi.testclient import TestClient
 
+import mcp_tools
 from mcp_security import (
     AUDIT_METADATA_MAX_BYTES,
     AUDIT_METADATA_MAX_STRING_CHARS,
@@ -61,14 +62,22 @@ def reload_server(monkeypatch):
 
 @pytest.fixture
 def server(monkeypatch):
-    """The MCP server with one configured confidential OAuth client."""
+    """The MCP server with one configured confidential OAuth client.
+
+    Tool functions called directly run on the server's runtime, as they do
+    behind its /mcp endpoint.
+    """
 
     import mcp_server_cloud
 
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_REDIRECT_URIS", [CLAUDE_REDIRECT_URI])
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", STRONG_CLIENT_SECRET)
     monkeypatch.setattr(mcp_server_cloud, "_oauth_authorization_codes", {})
-    return mcp_server_cloud
+    # Sign-in attempt counts live in module memory; every test starts empty.
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_address_attempts", {})
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_account_failures", {})
+    with mcp_tools.use_runtime(mcp_server_cloud.mcp_app.tool_runtime):
+        yield mcp_server_cloud
 
 
 def _authorize_params(server, verifier="a" * 64, **overrides):
@@ -227,15 +236,15 @@ def test_another_authenticated_client_cannot_redeem_the_code(server, monkeypatch
     verifier = "v" * 64
     code, _ = _issue_code(server, monkeypatch, client, verifier)
 
-    def fake_get(url, **_kwargs):
+    def fake_download(url, _max_bytes):
         assert url == CIMD_CLIENT_ID
-        return _FakeHttpResponse({
+        return json.dumps({
             "client_id": CIMD_CLIENT_ID,
             "redirect_uris": [CLAUDE_REDIRECT_URI],
             "token_endpoint_auth_method": "none",
-        })
+        }).encode("utf-8")
 
-    monkeypatch.setattr(server.requests, "get", fake_get)
+    monkeypatch.setattr(server, "_download_cimd_metadata", fake_download)
     resp = client.post(
         "/oauth/token",
         data=_token_form(server, code, verifier, client_id=CIMD_CLIENT_ID, client_secret=None),
@@ -298,7 +307,7 @@ def test_tool_call_audit_rows_store_capped_arguments(server, monkeypatch):
 
     async def call():
         server._current_mcp_token.set(_token_ctx(server))
-        return await server.suggest_sleepwalker_visibility_prompts(
+        return await mcp_tools.suggest_sleepwalker_visibility_prompts(
             url="https://example.com/" + "p" * 50_000,
             brand_name="B" * 50_000,
         )
@@ -358,7 +367,7 @@ def test_invalid_ids_never_reach_the_engine_or_the_audit_log(server, monkeypatch
     monkeypatch.setattr(server, "_call_tool_guarded", fake_guard)
 
     with pytest.raises(ValueError, match="must be a UUID"):
-        asyncio.run(getattr(server, tool)(**kwargs))
+        asyncio.run(getattr(mcp_tools, tool)(**kwargs))
     assert engine_calls == []
     assert guarded_calls == []
 
@@ -376,8 +385,8 @@ def test_engine_paths_use_canonical_ids(server, monkeypatch):
     monkeypatch.setattr(server, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(server, "_call_engine_internal", fake_engine)
 
-    asyncio.run(server.get_sleepwalker_run_result(run_id="{" + RUN_ID.upper() + "}"))
-    asyncio.run(server.cancel_sleepwalker_visibility_run(run_id=RUN_ID.replace("-", "")))
+    asyncio.run(mcp_tools.get_sleepwalker_run_result(run_id="{" + RUN_ID.upper() + "}"))
+    asyncio.run(mcp_tools.cancel_sleepwalker_visibility_run(run_id=RUN_ID.replace("-", "")))
 
     assert engine_calls == [
         f"/v1/internal/mcp/runs/by-id/{RUN_ID}",
@@ -407,7 +416,7 @@ def test_tool_calls_run_blocking_work_off_the_event_loop(server, monkeypatch):
 
     async def call():
         server._current_mcp_token.set(_token_ctx(server))
-        return await server.list_sleepwalker_tests()
+        return await mcp_tools.list_sleepwalker_tests()
 
     assert asyncio.run(call()) == {"tests": []}
     assert seen == ["database", "engine"]
@@ -476,7 +485,8 @@ def _assert_html_security_headers(resp):
 
 
 @pytest.mark.parametrize("mode", ["login", "signup", "verify"])
-def test_login_and_consent_pages_send_strict_security_headers(server, mode):
+def test_login_and_consent_pages_send_strict_security_headers(server, monkeypatch, mode):
+    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
     resp = TestClient(server.app).get("/oauth/authorize", params=_authorize_params(server, auth_mode=mode))
 
     assert resp.status_code == 200
@@ -521,7 +531,8 @@ def test_error_and_token_responses_are_never_cached(server):
     assert authorize.headers["cache-control"] == "no-store"
 
 
-def test_pages_link_no_hosted_service_and_glama_claim_is_gone(server):
+def test_pages_link_no_hosted_service_and_glama_claim_is_gone(server, monkeypatch):
+    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
     client = TestClient(server.app)
 
     assert client.get("/.well-known/glama.json").status_code == 404
@@ -580,8 +591,8 @@ def test_defaults_are_local_and_oauth_stays_off(reload_server):
 def test_client_metadata_documents_need_configured_hosts(reload_server, monkeypatch):
     module = reload_server(MCP_OAUTH_ALLOW_CIMD_CLIENTS="true", MCP_OAUTH_CIMD_ALLOWED_HOSTS=None)
     monkeypatch.setattr(
-        module.requests,
-        "get",
+        module,
+        "_download_cimd_metadata",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("metadata fetched")),
     )
 
@@ -615,6 +626,8 @@ def _signup_form(server, verifier):
 def supabase_auth(server, monkeypatch):
     monkeypatch.setattr(server, "SUPABASE_URL", "http://127.0.0.1:54321")
     monkeypatch.setattr(server, "SUPABASE_ANON_KEY", "local-anon-key")
+    # Sign-up from the sign-in page is off unless MCP_OAUTH_ALLOW_SIGNUP is set.
+    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
 
 
 def test_signup_with_email_confirmation_off_continues_authorization(server, supabase_auth, monkeypatch):

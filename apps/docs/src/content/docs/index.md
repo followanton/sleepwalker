@@ -13,6 +13,7 @@ HTTP API, an MCP server for agents and a command-line tool.
 
 | Step | Page |
 |---|---|
+| Use Sleepwalker from your MCP client, without Docker or a database | [Local mode](mcp/local.md) |
 | Run your own instance | [Self-hosting](self-hosting/index.md) |
 | Make your first requests | [Quickstart](quickstart.md) |
 | Learn the vocabulary | [Core concepts](core-concepts.md) |
@@ -28,6 +29,9 @@ run an agent starts through MCP shows up in the console and in the API.
 | [MCP](mcp/index.md) | You want an agent to read reports or run Sleepwalker actions. |
 | [API](api/index.md) | You want scripts, scheduled jobs or product integrations. |
 | [CLI](cli/index.md) | You want terminal workflows and CI jobs. |
+
+[Local mode](mcp/local.md) is the exception: it runs the MCP server on its
+own, on your computer, and keeps its results in a local file.
 
 ## Workflows
 

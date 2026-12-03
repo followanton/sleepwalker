@@ -162,7 +162,17 @@ def test_core_and_mcp_code_never_imports_a_browser():
     root = Path(__file__).resolve().parents[1]
     files = sorted((root / "sleepwalker").rglob("*.py")) + [
         root / name
-        for name in ("mcp_server_cloud.py", "mcp_security.py", "mcp_cloud_smoke.py", "mcp_oauth_smoke.py")
+        for name in (
+            "mcp_server_cloud.py",
+            "mcp_tools.py",
+            "sleepwalker_mcp.py",
+            "local_backend.py",
+            "local_store.py",
+            "local_views.py",
+            "mcp_security.py",
+            "mcp_cloud_smoke.py",
+            "mcp_oauth_smoke.py",
+        )
     ]
     for path in files:
         tree = ast.parse(path.read_text())

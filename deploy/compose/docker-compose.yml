@@ -9,8 +9,10 @@
 #
 # Optional MCP server: add --profile mcp after "docker compose".
 # Settings live in deploy/compose/.env (made from .env.example, never committed).
-# Ports are bound to 127.0.0.1. For access from other machines, put a reverse
-# proxy with TLS in front instead of opening the ports.
+# Ports are bound to 127.0.0.1. With the local Supabase stack this setup is for
+# your own computer only: that stack uses published keys. For access from other
+# machines, point it at your own Supabase project and put a reverse proxy with
+# TLS in front instead of opening the ports. See the self-hosting security docs.
 
 name: sleepwalker
 
@@ -31,7 +33,12 @@ services:
     build:
       context: ../../apps/engine
       dockerfile: Dockerfile
+    # The engine reads most of .env: Supabase, provider keys, shared secrets,
+    # SMTP and its own settings. The MCP OAuth client secret belongs to the MCP
+    # server alone, so the engine gets an empty value instead.
     env_file: .env
+    environment:
+      MCP_OAUTH_CLIENT_SECRET: ""
     command: ["uvicorn", "engine_service:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "127.0.0.1:8000:8000"
@@ -104,7 +111,47 @@ services:
   mcp:
     <<: *engine-service
     profiles: ["mcp"]
-    env_file: .env
+    # Only the settings mcp_server_cloud.py reads. The MCP server never gets the
+    # provider keys, the JWT secret, the worker and scheduler secrets or SMTP.
+    # It refuses to start while ENGINE_INTERNAL_MCP_SECRET is empty or weak.
+    # Empty optional values fall back to the server's defaults.
+    environment:
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      ENGINE_INTERNAL_BASE_URL: ${ENGINE_INTERNAL_BASE_URL:-http://engine:8000}
+      ENGINE_INTERNAL_MCP_SECRET: ${ENGINE_INTERNAL_MCP_SECRET:-}
+      ENGINE_INTERNAL_TIMEOUT_SECONDS: ${ENGINE_INTERNAL_TIMEOUT_SECONDS:-}
+      MCP_ENABLE_WRITE_TOOLS: ${MCP_ENABLE_WRITE_TOOLS:-}
+      MCP_RATE_LIMIT_PER_HOUR: ${MCP_RATE_LIMIT_PER_HOUR:-}
+      MCP_STATUS_RATE_LIMIT_PER_HOUR: ${MCP_STATUS_RATE_LIMIT_PER_HOUR:-}
+      MCP_PUBLIC_BASE_URL: ${MCP_PUBLIC_BASE_URL:-}
+      MCP_RESOURCE_URL: ${MCP_RESOURCE_URL:-}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
+      MCP_OAUTH_ISSUER_URL: ${MCP_OAUTH_ISSUER_URL:-}
+      MCP_OAUTH_REDIRECT_URIS: ${MCP_OAUTH_REDIRECT_URIS:-}
+      MCP_OAUTH_CLIENT_ID: ${MCP_OAUTH_CLIENT_ID:-}
+      MCP_OAUTH_CLIENT_SECRET: ${MCP_OAUTH_CLIENT_SECRET:-}
+      MCP_OAUTH_CLIENT_DISPLAY_NAME: ${MCP_OAUTH_CLIENT_DISPLAY_NAME:-}
+      MCP_OAUTH_ALLOW_PUBLIC_CLIENT: ${MCP_OAUTH_ALLOW_PUBLIC_CLIENT:-}
+      MCP_OAUTH_ALLOW_SIGNUP: ${MCP_OAUTH_ALLOW_SIGNUP:-}
+      MCP_OAUTH_ALLOW_TOKEN_PASTE: ${MCP_OAUTH_ALLOW_TOKEN_PASTE:-}
+      MCP_OAUTH_ALLOW_CIMD_CLIENTS: ${MCP_OAUTH_ALLOW_CIMD_CLIENTS:-}
+      MCP_OAUTH_CIMD_ALLOWED_HOSTS: ${MCP_OAUTH_CIMD_ALLOWED_HOSTS:-}
+      MCP_OAUTH_CIMD_METADATA_MAX_BYTES: ${MCP_OAUTH_CIMD_METADATA_MAX_BYTES:-}
+      MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE: ${MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE:-}
+      MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS: ${MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS:-}
+      MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT: ${MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT:-}
+      MCP_OAUTH_LOGIN_WINDOW_SECONDS: ${MCP_OAUTH_LOGIN_WINDOW_SECONDS:-}
+      MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS: ${MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS:-}
+      MCP_OAUTH_CODE_TTL_SECONDS: ${MCP_OAUTH_CODE_TTL_SECONDS:-}
+      MCP_OAUTH_CODE_STORE: ${MCP_OAUTH_CODE_STORE:-}
+      MCP_OAUTH_DEFAULT_SCOPES: ${MCP_OAUTH_DEFAULT_SCOPES:-}
+      MCP_OAUTH_SUPPORTED_SCOPES: ${MCP_OAUTH_SUPPORTED_SCOPES:-}
+      # Read by uvicorn: proxy addresses whose X-Forwarded-For it trusts. An
+      # empty value trusts no proxy, so the default is uvicorn's own.
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}"
     command: ["uvicorn", "mcp_server_cloud:app", "--host", "0.0.0.0", "--port", "8002"]
     ports:
       - "127.0.0.1:8002:8002"

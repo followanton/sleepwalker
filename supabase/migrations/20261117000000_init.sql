@@ -4,8 +4,9 @@
 -- engine, worker, MCP server and console use, on a fresh Supabase project.
 --
 -- Access model: the browser roles get only what the console needs. Signed-in users
--- read their own profile and runs, manage their own saved tests and call
--- get_runs_dashboard. Everything else goes through the engine, which uses the
+-- read their own profile (without the suspension fields) and runs, manage their own
+-- saved tests within the run limits and call get_runs_dashboard. Everything else
+-- goes through the engine, which uses the
 -- service role. Instance-wide settings, such as the sign-up credit grant and the
 -- saved test limit, live in public.instance_settings.
 
@@ -100,19 +101,22 @@ CREATE POLICY "Users can update own profile" ON public.profiles
   USING ((select auth.uid()) = id)
   WITH CHECK ((select auth.uid()) = id);
 
--- Signed-in users may change only their notification and onboarding preferences.
--- The email stays the sign-up address, and suspension fields are backend-only.
+-- Signed-in users may read their own profile without the suspension fields, and
+-- change only their notification and onboarding preferences. The email stays the
+-- sign-up address, and suspension fields are backend-only. Column grants mean a
+-- browser query must name its columns: select=* is refused.
 REVOKE ALL ON public.profiles FROM PUBLIC, anon, authenticated, service_role;
 GRANT ALL ON public.profiles TO service_role;
-GRANT SELECT ON public.profiles TO authenticated;
+GRANT SELECT (id, email, created_at, updated_at, notify_email, onboarding_version)
+  ON public.profiles TO authenticated;
 GRANT UPDATE (notify_email, onboarding_version) ON public.profiles TO authenticated;
 
 COMMENT ON COLUMN public.profiles.email IS
   'Sign-up email address. Alert emails go here. Not writable by users.';
 COMMENT ON COLUMN public.profiles.suspended_at IS
-  'When set, backend services should block this account from running engine actions.';
+  'When set, backend services should block this account from running engine actions. Not readable by users.';
 COMMENT ON COLUMN public.profiles.suspended_reason IS
-  'Internal reason for suspension. Do not expose directly to end users.';
+  'Internal reason for suspension. Not readable or writable by users.';
 COMMENT ON COLUMN public.profiles.onboarding_version IS
   'Latest optional product onboarding completed or dismissed by the user. This field does not grant access or affect billing.';
 
@@ -1250,6 +1254,68 @@ DROP TRIGGER IF EXISTS enforce_saved_test_limit ON public.tests;
 CREATE TRIGGER enforce_saved_test_limit
 BEFORE INSERT ON public.tests
 FOR EACH ROW EXECUTE FUNCTION public.enforce_saved_test_limit();
+
+-- Signed-in users write saved tests straight through the Data API, so the database
+-- keeps prompts and competitors within the engine's action limits
+-- (apps/engine/sleepwalker/actions.py): a list of at most 100 prompts of up to 500
+-- characters each, and at most 10 competitor names of up to 200 characters each.
+-- The engine checks the same limits again before it runs a saved test.
+CREATE OR REPLACE FUNCTION public.validate_saved_test_inputs()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_prompt jsonb;
+BEGIN
+  IF NEW.prompts IS NOT NULL THEN
+    IF jsonb_typeof(NEW.prompts) <> 'array' THEN
+      RAISE EXCEPTION 'saved test is not valid'
+        USING ERRCODE = '22023', DETAIL = 'Prompts must be a list of text.';
+    END IF;
+    IF jsonb_array_length(NEW.prompts) > 100 THEN
+      RAISE EXCEPTION 'saved test is not valid'
+        USING ERRCODE = '22023', DETAIL = 'A saved test can have at most 100 prompts.';
+    END IF;
+    FOR v_prompt IN SELECT value FROM jsonb_array_elements(NEW.prompts) LOOP
+      IF jsonb_typeof(v_prompt) <> 'string' THEN
+        RAISE EXCEPTION 'saved test is not valid'
+          USING ERRCODE = '22023', DETAIL = 'Prompts must be a list of text.';
+      END IF;
+      IF char_length(v_prompt #>> '{}') > 500 THEN
+        RAISE EXCEPTION 'saved test is not valid'
+          USING ERRCODE = '22023', DETAIL = 'Each prompt can be at most 500 characters long.';
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF NEW.competitors IS NOT NULL THEN
+    IF array_ndims(NEW.competitors) > 1 THEN
+      RAISE EXCEPTION 'saved test is not valid'
+        USING ERRCODE = '22023', DETAIL = 'Competitors must be a list of names.';
+    END IF;
+    IF cardinality(NEW.competitors) > 10 THEN
+      RAISE EXCEPTION 'saved test is not valid'
+        USING ERRCODE = '22023', DETAIL = 'A saved test can track at most 10 competitors.';
+    END IF;
+    IF array_position(NEW.competitors, NULL) IS NOT NULL THEN
+      RAISE EXCEPTION 'saved test is not valid'
+        USING ERRCODE = '22023', DETAIL = 'Competitors must be a list of names.';
+    END IF;
+    IF EXISTS (SELECT 1 FROM unnest(NEW.competitors) AS c(name) WHERE char_length(c.name) > 200) THEN
+      RAISE EXCEPTION 'saved test is not valid'
+        USING ERRCODE = '22023', DETAIL = 'Each competitor name can be at most 200 characters long.';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS validate_saved_test_inputs ON public.tests;
+CREATE TRIGGER validate_saved_test_inputs
+BEFORE INSERT OR UPDATE OF prompts, competitors ON public.tests
+FOR EACH ROW EXECUTE FUNCTION public.validate_saved_test_inputs();
 
 CREATE OR REPLACE FUNCTION public.get_runs_dashboard(
   test_ids uuid[],
@@ -4021,6 +4087,7 @@ REVOKE ALL ON FUNCTION
   public.handle_new_user(),
   public.handle_verified_user_credit_grant(),
   public.enforce_saved_test_limit(),
+  public.validate_saved_test_inputs(),
   public.get_runs_dashboard(uuid[], timestamptz),
   public.create_visibility_run_queue(jsonb, jsonb, jsonb, jsonb),
   public.claim_visibility_probes(integer, text, text, integer, integer),
@@ -4057,6 +4124,7 @@ GRANT EXECUTE ON FUNCTION
   public.handle_new_user(),
   public.handle_verified_user_credit_grant(),
   public.enforce_saved_test_limit(),
+  public.validate_saved_test_inputs(),
   public.get_runs_dashboard(uuid[], timestamptz),
   public.create_visibility_run_queue(jsonb, jsonb, jsonb, jsonb),
   public.claim_visibility_probes(integer, text, text, integer, integer),

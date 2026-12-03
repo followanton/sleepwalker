@@ -29,7 +29,8 @@ def test_browser_roles_get_only_console_table_grants():
     grants = [s for s in _statements(sql) if s.startswith("GRANT ") and " ON FUNCTION" not in s]
     to_browser = sorted(s for s in grants if re.search(r"\bTO (anon|authenticated)\b", s))
     assert to_browser == [
-        "GRANT SELECT ON public.profiles TO authenticated",
+        # Every profile column except suspended_at and suspended_reason.
+        "GRANT SELECT (id, email, created_at, updated_at, notify_email, onboarding_version) ON public.profiles TO authenticated",
         "GRANT SELECT ON public.runs TO authenticated",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON public.tests TO authenticated",
         "GRANT UPDATE (notify_email, onboarding_version) ON public.profiles TO authenticated",

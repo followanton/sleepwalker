@@ -21,7 +21,9 @@ const SECURITY_DEFINER = ['enforce_saved_test_limit', 'grant_signup_credit_balan
   'guard_active_scheduled_test_delete', 'handle_new_user', 'handle_verified_user_credit_grant',
   'is_email_domain_blocked', 'prune_audit_events', 'reject_blocked_email_domain'];
 const PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN'];
-const AUTHENTICATED_TABLES = { profiles: ['SELECT'], tests: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], runs: ['SELECT'] };
+const AUTHENTICATED_TABLES = { tests: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'], runs: ['SELECT'] };
+// Profiles are readable column by column: everything except the suspension fields.
+const PROFILE_READABLE_COLUMNS = ['created_at', 'email', 'id', 'notify_email', 'onboarding_version', 'updated_at'];
 const POLICIES = [
   'profiles.Users can update own profile', 'profiles.Users can view own profile',
   'runs.Users can view own runs', 'tests.Users can delete own tests', 'tests.Users can insert own tests',
@@ -77,7 +79,7 @@ export async function testSchema(client) {
       assert.equal(row.authenticated, (AUTHENTICATED_TABLES[t.relname] || []).includes(privilege),
         `authenticated ${privilege} on ${t.relname}`);
     }
-    // Column-level grants beyond the table grants above: only the two profile columns.
+    // Column-level grants beyond the table grants above: only the profile columns below.
     const forbidden = { profiles: 'INSERT, REFERENCES', tests: 'REFERENCES', runs: 'INSERT, UPDATE, REFERENCES' }[t.relname]
       ?? 'SELECT, INSERT, UPDATE, REFERENCES';
     const { rows: [columns] } = await client.query(`SELECT
@@ -90,11 +92,15 @@ export async function testSchema(client) {
     WHERE attrelid = 'public.profiles'::regclass AND attnum > 0 AND NOT attisdropped
       AND has_column_privilege('authenticated', attrelid, attnum, 'UPDATE') ORDER BY attname`)).rows.map(r => r.attname);
   assert.deepEqual(updatable, ['notify_email', 'onboarding_version'], 'Signed-in users may update only these profile columns');
+  const readable = (await client.query(`SELECT attname FROM pg_attribute
+    WHERE attrelid = 'public.profiles'::regclass AND attnum > 0 AND NOT attisdropped
+      AND has_column_privilege('authenticated', attrelid, attnum, 'SELECT') ORDER BY attname`)).rows.map(r => r.attname);
+  assert.deepEqual(readable, PROFILE_READABLE_COLUMNS, 'Signed-in users read every profile column except the suspension fields');
   const policies = (await client.query(`SELECT tablename || '.' || policyname AS name, roles::text AS roles
     FROM pg_policies WHERE schemaname = 'public' ORDER BY 1`)).rows;
   assert.deepEqual(policies.map(p => p.name), POLICIES);
   for (const policy of policies) assert.equal(policy.roles, '{authenticated}', `${policy.name} applies to signed-in users only`);
-  console.log('PASS: anon has no table or column privileges; authenticated has only profile reads and two columns, own tests, run reads');
+  console.log('PASS: anon has no table or column privileges; authenticated reads profile columns except suspension fields, updates two, owns tests, reads runs');
 
   const functions = (await client.query(`SELECT p.proname, p.prosecdef, p.proconfig,
       has_function_privilege('anon', p.oid, 'EXECUTE') AS anon,
@@ -102,7 +108,7 @@ export async function testSchema(client) {
       has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_role
     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public' ORDER BY p.proname`)).rows;
-  assert.equal(functions.length, 33);
+  assert.equal(functions.length, 34);
   for (const fn of functions) {
     assert.equal(fn.anon, false, `anon cannot execute ${fn.proname}`);
     assert.equal(fn.authenticated, fn.proname === 'get_runs_dashboard', `authenticated execute on ${fn.proname}`);
@@ -111,7 +117,7 @@ export async function testSchema(client) {
   }
   assert.deepEqual(functions.filter(fn => fn.prosecdef).map(fn => fn.proname), SECURITY_DEFINER,
     'Only trigger helpers, the sign-up grant and audit pruning run with owner rights');
-  console.log('PASS: 33 functions pin search_path; only get_runs_dashboard is callable by signed-in users; 8 reviewed SECURITY DEFINER functions');
+  console.log('PASS: 34 functions pin search_path; only get_runs_dashboard is callable by signed-in users; 8 reviewed SECURITY DEFINER functions');
 
   await client.query('BEGIN');
   try {

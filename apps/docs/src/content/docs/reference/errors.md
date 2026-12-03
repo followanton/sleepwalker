@@ -55,7 +55,7 @@ the endpoint, the machine-readable key is `reason` or `error`:
 | `404` | The resource does not exist or belongs to another account. |
 | `413` | The request body is larger than `MAX_REQUEST_BODY_BYTES` (2 MiB by default). |
 | `422` | A required body or query field is missing, has the wrong type or breaks a declared bound. |
-| `429` | The API key's rate limit was exceeded. |
+| `429` | The API key's rate limit was exceeded, or the account already has the most page actions or saved test runs in progress. |
 | `500` | Extraction, a provider call or another server operation failed. |
 | `503` | The action is temporarily unavailable. |
 
@@ -81,4 +81,7 @@ Structured action errors may include these `reason` or `errors` values:
 | `too_many_probes` | Probe count exceeds the visibility run limit. |
 | `too_many_competitors` | Competitor count exceeds the visibility run limit. |
 | `prompt_too_long` | One prompt exceeds the prompt length limit. |
+| `saved_test_over_limits` | A saved test has more prompts, platforms, probes or competitors than a run allows. `errors` names the limit. |
+| `too_many_active_actions` | The account already has the most page actions in progress (`MAX_ACTIVE_PAGE_ACTIONS_PER_USER`). |
+| `too_many_active_runs` | The account already has the most saved test runs in progress (`MAX_ACTIVE_MANAGED_RUNS_PER_USER`). |
 | `invalid_cursor` | `starting_after` does not match a visible run. |

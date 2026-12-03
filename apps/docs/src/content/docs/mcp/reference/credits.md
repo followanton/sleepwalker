@@ -6,7 +6,8 @@ description: Credit costs and billing metadata for Sleepwalker MCP tools.
 MCP tools use the same credits as the console, the API and the CLI. Read tools
 do not use credits. Action tools return billing metadata.
 
-On a self-hosted instance, credits are a usage meter. See
+On a self-hosted instance, credits are a usage meter and, by default, a hard
+limit: an action the balance cannot cover fails before it starts. See
 [Credits](../../self-hosting/credits.md) for the default grant and how an
 administrator adds credits.
 
@@ -31,7 +32,7 @@ credit for Perplexity and ChatGPT, 3 for Gemini and 6 for Grok. Call
 
 Action tools include a `billing` block or matching credit fields:
 
-With credit enforcement on, the block shows the reservation and its outcome:
+Credit enforcement is on by default, so the block shows the reservation and its outcome:
 
 ```json
 {
@@ -50,8 +51,9 @@ With credit enforcement on, the block shows the reservation and its outcome:
 }
 ```
 
-On a default instance, one-off actions only record an estimate. Their block
-has `credits_enforced: false` and no reservation fields:
+On an instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`, one-off
+actions only report an estimate. Their block has `credits_enforced: false` and
+no reservation fields:
 
 ```json
 {
@@ -73,7 +75,7 @@ the page was blocked or empty. `reason` names the outcome. See
 
 | State | Meaning |
 |---|---|
-| `estimated` | Sleepwalker recorded the expected cost without reserving credits. |
+| `estimated` | Credit enforcement is off: Sleepwalker reported or recorded the expected cost without reserving credits. |
 | `reserved` | Credits were held before work started. |
 | `settled` | Credits were used after the work succeeded. |
 | `released` | Reserved credits were returned because the work did not complete. |

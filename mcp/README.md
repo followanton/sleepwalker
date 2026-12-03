@@ -5,13 +5,36 @@ Sleepwalker instance: they can read reports, serialize public pages, suggest
 visibility prompts, create and cancel AI Visibility runs, score content,
 discover trends and create Content Intelligence runs.
 
-It is part of this repository (`apps/engine/mcp_server_cloud.py`) and runs from
-the same image as the engine. It speaks Streamable HTTP and forwards every tool
-call to your engine, so it uses the AI provider keys you configured there.
+It runs in two ways:
 
-## Run it
+- **Local mode** (`apps/engine/sleepwalker_mcp.py`): your MCP client starts
+  the server on your computer and talks to it over stdio. There is no Docker,
+  database, account or token, and the results stay in a local SQLite file.
+- **Full app** (`apps/engine/mcp_server_cloud.py`): the server runs from the
+  same image as the engine, speaks Streamable HTTP and forwards every tool call
+  to your engine, so it uses the AI provider keys you configured there.
 
-Follow the quickstart in the [root README](../README.md) first. Then start the
+## Run it on your computer
+
+Local mode offers 15 of the 19 tools. The four that read saved tests need the
+full app. Install once, then add the server to your client. With Claude Code:
+
+```bash
+git clone https://github.com/followanton/sleepwalker.git
+cd sleepwalker
+uv --directory apps/engine sync --frozen
+claude mcp add sleepwalker --scope user \
+  -e OPENAI_API_KEY=your-openai-key \
+  -e PERPLEXITY_API_KEY=your-perplexity-key \
+  -- uv --directory "$PWD/apps/engine" run sleepwalker_mcp.py
+```
+
+See [Local mode](../apps/docs/src/content/docs/mcp/local.md) for Claude
+Desktop, Cursor, the settings and the limits.
+
+## Run it with the full app
+
+Follow the full app quickstart in the [root README](../README.md) first. Then start the
 stack with the `mcp` profile:
 
 ```bash
@@ -61,7 +84,8 @@ covers the details.
 [`tools.json`](tools.json) lists every tool with its required scope and credit
 behavior. Read tools use no credits. Action tools use credits from the
 account's balance, which is a usage meter on your own instance: every new user
-gets a grant you configure. See
+gets a grant you configure, and by default an action the balance cannot cover
+fails before it starts. See
 [credits](../apps/docs/src/content/docs/self-hosting/credits.md).
 
 With `MCP_ENABLE_WRITE_TOOLS=false`, the server offers the seven read tools for

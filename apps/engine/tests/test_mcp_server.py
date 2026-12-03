@@ -282,6 +282,58 @@ def configured_connector(monkeypatch):
         importlib.reload(mcp_server_cloud)
 
 
+@pytest.fixture(autouse=True)
+def fresh_sign_in_limits(monkeypatch):
+    """Each test starts with empty sign-in attempt counts (they live in module memory)."""
+
+    import mcp_server_cloud
+
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_address_attempts", {})
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_account_failures", {})
+
+
+def _serve_client_metadata(monkeypatch, module, client_id, redirect_uri):
+    """Answer client metadata document fetches in memory; returns the fetched client IDs.
+
+    The real fetch, with its address, port, redirect, size and time checks, is
+    covered in tests/test_mcp_oauth_hardening.py.
+    """
+
+    fetched = []
+
+    def fake_download(url, max_bytes):
+        fetched.append(url)
+        assert url == client_id
+        return json.dumps({
+            "client_id": client_id,
+            "redirect_uris": [redirect_uri],
+            "response_types": ["code"],
+            "grant_types": ["authorization_code"],
+            "token_endpoint_auth_method": "none",
+        }).encode("utf-8")
+
+    monkeypatch.setattr(module, "_download_cimd_metadata", fake_download)
+    return fetched
+
+
+def _refuse_client_metadata_fetch(monkeypatch, module):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the client metadata document must not be fetched")
+
+    monkeypatch.setattr(module, "_download_cimd_metadata", refuse)
+
+
+@pytest.fixture(autouse=True)
+def cloud_tool_runtime():
+    """Run tool functions called directly on the HTTP server's runtime, as its /mcp endpoint does."""
+
+    import mcp_server_cloud
+    import mcp_tools
+
+    with mcp_tools.use_runtime(mcp_server_cloud.mcp_app.tool_runtime):
+        yield
+
+
 def test_mcp_server_registers_read_and_action_tools_by_default():
     import mcp_server_cloud
 
@@ -691,6 +743,7 @@ def test_mcp_transport_uses_configured_hosts_and_origins(monkeypatch):
 
 def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -713,26 +766,26 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    assert asyncio.run(mcp_server_cloud.list_sleepwalker_tests(limit=500))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.serialize_sleepwalker_page_content(
+    assert asyncio.run(mcp_tools.list_sleepwalker_tests(limit=500))["ok"] is True
+    assert asyncio.run(mcp_tools.serialize_sleepwalker_page_content(
         url="https://example.com",
         extraction_mode="ssr",
         max_chars=999999,
         offset=2,
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.suggest_sleepwalker_visibility_prompts(
+    assert asyncio.run(mcp_tools.suggest_sleepwalker_visibility_prompts(
         url="https://example.com",
         brand_name="Example",
         language="en",
         country="US",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.discover_sleepwalker_content_trends(
+    assert asyncio.run(mcp_tools.discover_sleepwalker_content_trends(
         url="https://example.com",
         extraction_mode="full",
         language="en",
         country="US",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.score_sleepwalker_content(
+    assert asyncio.run(mcp_tools.score_sleepwalker_content(
         url="https://example.com",
         extraction_mode="ssr",
         industry="AI visibility software",
@@ -740,19 +793,19 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
         language="en",
         country="US",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_content_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_content_run(
         test_id="11111111-1111-4111-8111-111111111111",
         analysis_depth="score",
         idempotency_key="ci-idem-1",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_content_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_content_run(
         url="https://example.com/new-page",
         analysis_depth="full",
         language="en",
         country="US",
         idempotency_key="direct-ci-idem-1",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_visibility_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_visibility_run(
         url="https://example.com",
         target_entity="Example",
         prompts=["p0", "p1"],
@@ -760,16 +813,16 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
         competitors=["Acme"],
         idempotency_key="idem-1",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.list_sleepwalker_content_runs(status="queued", limit=999))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_content_run_status(run_id="55555555-5555-4555-8555-555555555555", include_result=True))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.list_sleepwalker_visibility_runs(status="queued", limit=999))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_visibility_run_status(run_id="66666666-6666-4666-8666-666666666666", include_results=True))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_test_results(test_id="33333333-3333-4333-8333-333333333333", limit=1))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_reports_by_url(url="https://example.com/page/", test_type="content_intelligence", days=999, limit=999))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_run_result(run_id="44444444-4444-4444-8444-444444444444"))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_prompt_response(run_id="44444444-4444-4444-8444-444444444444", result_index=2, max_chars=999999))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_summaries(days=999, limit=999, test_id="33333333-3333-4333-8333-333333333333"))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_consistent_recommendations(test_id="33333333-3333-4333-8333-333333333333", runs=99, min_frequency=99))["ok"] is True
+    assert asyncio.run(mcp_tools.list_sleepwalker_content_runs(status="queued", limit=999))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_content_run_status(run_id="55555555-5555-4555-8555-555555555555", include_result=True))["ok"] is True
+    assert asyncio.run(mcp_tools.list_sleepwalker_visibility_runs(status="queued", limit=999))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_visibility_run_status(run_id="66666666-6666-4666-8666-666666666666", include_results=True))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_test_results(test_id="33333333-3333-4333-8333-333333333333", limit=1))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_reports_by_url(url="https://example.com/page/", test_type="content_intelligence", days=999, limit=999))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_run_result(run_id="44444444-4444-4444-8444-444444444444"))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_prompt_response(run_id="44444444-4444-4444-8444-444444444444", result_index=2, max_chars=999999))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_summaries(days=999, limit=999, test_id="33333333-3333-4333-8333-333333333333"))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_consistent_recommendations(test_id="33333333-3333-4333-8333-333333333333", runs=99, min_frequency=99))["ok"] is True
 
     assert guarded_calls == [
         ("list_sleepwalker_tests", "tests:read", {"limit": 50}),
@@ -1009,6 +1062,7 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
 
 def test_hosted_mcp_forwards_estonian_locale_to_all_analysis_tools(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1031,19 +1085,19 @@ def test_hosted_mcp_forwards_estonian_locale_to_all_analysis_tools(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    assert asyncio.run(mcp_server_cloud.suggest_sleepwalker_visibility_prompts(
+    assert asyncio.run(mcp_tools.suggest_sleepwalker_visibility_prompts(
         url="https://example.ee", brand_name="Example", language="et", country="EE",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.discover_sleepwalker_content_trends(
+    assert asyncio.run(mcp_tools.discover_sleepwalker_content_trends(
         url="https://example.ee", language="et", country="EE",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.score_sleepwalker_content(
+    assert asyncio.run(mcp_tools.score_sleepwalker_content(
         url="https://example.ee", language="et", country="EE",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_content_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_content_run(
         url="https://example.ee", language="et", country="EE",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_visibility_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_visibility_run(
         url="https://example.ee",
         target_entity="Example",
         prompts=["Which tools are available?"],
@@ -1061,6 +1115,7 @@ def test_hosted_mcp_forwards_estonian_locale_to_all_analysis_tools(monkeypatch):
 
 def test_hosted_mcp_discovery_tools_default_to_fifty(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1081,8 +1136,8 @@ def test_hosted_mcp_discovery_tools_default_to_fifty(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    assert asyncio.run(mcp_server_cloud.list_sleepwalker_tests())["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_summaries())["ok"] is True
+    assert asyncio.run(mcp_tools.list_sleepwalker_tests())["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_summaries())["ok"] is True
 
     assert engine_calls == [
         ("/v1/internal/mcp/tests/list", {"user_id": "user-1", "token_id": "token-1", "limit": 50}),
@@ -1092,6 +1147,7 @@ def test_hosted_mcp_discovery_tools_default_to_fifty(monkeypatch):
 
 def test_hosted_mcp_visibility_run_splits_comma_separated_platform_string(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1114,7 +1170,7 @@ def test_hosted_mcp_visibility_run_splits_comma_separated_platform_string(monkey
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_visibility_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_visibility_run(
         url="https://example.com",
         target_entity="Example",
         prompts=["p0"],
@@ -1159,6 +1215,7 @@ def test_hosted_mcp_visibility_run_splits_comma_separated_platform_string(monkey
 
 def test_hosted_mcp_agent_friendly_scalar_normalization(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1184,22 +1241,22 @@ def test_hosted_mcp_agent_friendly_scalar_normalization(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    assert asyncio.run(mcp_server_cloud.list_sleepwalker_tests(test_type="AI Visibility"))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.serialize_sleepwalker_page_content(
+    assert asyncio.run(mcp_tools.list_sleepwalker_tests(test_type="AI Visibility"))["ok"] is True
+    assert asyncio.run(mcp_tools.serialize_sleepwalker_page_content(
         url="https://example.com",
         extraction_mode="browser",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.create_sleepwalker_content_run(
+    assert asyncio.run(mcp_tools.create_sleepwalker_content_run(
         url="https://example.com",
         analysis_depth="quick",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.list_sleepwalker_visibility_runs(status="in progress"))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_visibility_run_status(
+    assert asyncio.run(mcp_tools.list_sleepwalker_visibility_runs(status="in progress"))["ok"] is True
+    assert asyncio.run(mcp_tools.get_sleepwalker_visibility_run_status(
         run_id="66666666-6666-4666-8666-666666666666",
         include_probes="false",
         include_results="yes",
     ))["ok"] is True
-    assert asyncio.run(mcp_server_cloud.get_sleepwalker_prompt_response(
+    assert asyncio.run(mcp_tools.get_sleepwalker_prompt_response(
         run_id="44444444-4444-4444-8444-444444444444",
         platform="ChatGPT",
         include_citations="false",
@@ -1267,33 +1324,34 @@ def test_hosted_mcp_agent_friendly_scalar_normalization(monkeypatch):
 
 def test_hosted_mcp_next_action_tool_names_are_registered(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
 
     monkeypatch.setenv("MCP_ENABLE_WRITE_TOOLS", "true")
     mcp_server_cloud = importlib.reload(mcp_server_cloud)
     try:
         tool_names = _tool_names(mcp_server_cloud.mcp_app)
         next_actions = [
-            mcp_server_cloud._mcp_visibility_next_action(
+            mcp_tools._mcp_visibility_next_action(
                 run_id="66666666-6666-4666-8666-666666666666",
                 status="queued",
             ),
-            mcp_server_cloud._mcp_visibility_next_action(
+            mcp_tools._mcp_visibility_next_action(
                 run_id="66666666-6666-4666-8666-666666666666",
                 status="completed",
             ),
-            mcp_server_cloud._mcp_content_next_action(
+            mcp_tools._mcp_content_next_action(
                 run_id="55555555-5555-4555-8555-555555555555",
                 status="queued",
             ),
-            mcp_server_cloud._mcp_content_next_action(
+            mcp_tools._mcp_content_next_action(
                 run_id="55555555-5555-4555-8555-555555555555",
                 status="completed",
             ),
-            mcp_server_cloud._mcp_saved_content_next_action(
+            mcp_tools._mcp_saved_content_next_action(
                 run_id="77777777-7777-4777-8777-777777777777",
                 status="queued",
             ),
-            mcp_server_cloud._mcp_saved_content_next_action(
+            mcp_tools._mcp_saved_content_next_action(
                 run_id="77777777-7777-4777-8777-777777777777",
                 status="completed",
             ),
@@ -1308,6 +1366,7 @@ def test_hosted_mcp_next_action_tool_names_are_registered(monkeypatch):
 
 def test_hosted_mcp_queued_run_responses_include_next_action(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1326,12 +1385,15 @@ def test_hosted_mcp_queued_run_responses_include_next_action(monkeypatch):
         return fn(ctx, None)
 
     def fake_engine_call(path, payload):
+        # The engine's shapes: each created run is nested under its kind.
         if path == "/v1/internal/mcp/visibility/runs":
             return {
-                "run_id": "66666666-6666-4666-8666-666666666666",
-                "status": "queued",
-                "estimated_credits": "2.00",
-                "reserved_credits": "2.00",
+                "visibility_run": {
+                    "run_id": "66666666-6666-4666-8666-666666666666",
+                    "status": "queued",
+                    "estimated_credits": "2.00",
+                    "reserved_credits": "2.00",
+                }
             }
         if path == "/v1/internal/mcp/content-intelligence/runs":
             return {
@@ -1346,7 +1408,7 @@ def test_hosted_mcp_queued_run_responses_include_next_action(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    visibility_response = asyncio.run(mcp_server_cloud.create_sleepwalker_visibility_run(
+    visibility_response = asyncio.run(mcp_tools.create_sleepwalker_visibility_run(
         url="https://example.com",
         target_entity="Example",
         prompts=["p0"],
@@ -1366,7 +1428,7 @@ def test_hosted_mcp_queued_run_responses_include_next_action(monkeypatch):
         "note": "This run is still processing. Poll this status tool instead of creating a duplicate run.",
     }
 
-    content_response = asyncio.run(mcp_server_cloud.create_sleepwalker_content_run(
+    content_response = asyncio.run(mcp_tools.create_sleepwalker_content_run(
         url="https://example.com",
         analysis_depth="full",
     ))
@@ -1383,6 +1445,7 @@ def test_hosted_mcp_queued_run_responses_include_next_action(monkeypatch):
 
 def test_hosted_mcp_saved_content_run_uses_run_result_followup(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1423,7 +1486,7 @@ def test_hosted_mcp_saved_content_run_uses_run_result_followup(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    content_response = asyncio.run(mcp_server_cloud.create_sleepwalker_content_run(
+    content_response = asyncio.run(mcp_tools.create_sleepwalker_content_run(
         test_id="22222222-2222-4222-8222-222222222222",
         analysis_depth="score",
     ))
@@ -1437,7 +1500,7 @@ def test_hosted_mcp_saved_content_run_uses_run_result_followup(monkeypatch):
         "note": "This run is still processing. Poll this status tool instead of creating a duplicate run.",
     }
 
-    status_response = asyncio.run(mcp_server_cloud.get_sleepwalker_content_run_status(
+    status_response = asyncio.run(mcp_tools.get_sleepwalker_content_run_status(
         run_id="77777777-7777-4777-8777-777777777777",
     ))
     assert status_response["next_action"] == {
@@ -1453,6 +1516,7 @@ def test_hosted_mcp_saved_content_run_uses_run_result_followup(monkeypatch):
 
 def test_hosted_mcp_terminal_status_next_action_respects_included_results(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -1475,7 +1539,7 @@ def test_hosted_mcp_terminal_status_next_action_respects_included_results(monkey
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    visibility_compact = asyncio.run(mcp_server_cloud.get_sleepwalker_visibility_run_status(
+    visibility_compact = asyncio.run(mcp_tools.get_sleepwalker_visibility_run_status(
         run_id="66666666-6666-4666-8666-666666666666",
         include_results=False,
     ))
@@ -1491,13 +1555,13 @@ def test_hosted_mcp_terminal_status_next_action_respects_included_results(monkey
         "note": "The run is complete. Fetch the full AI Visibility results only when the user needs detailed evidence.",
     }
 
-    visibility_full = asyncio.run(mcp_server_cloud.get_sleepwalker_visibility_run_status(
+    visibility_full = asyncio.run(mcp_tools.get_sleepwalker_visibility_run_status(
         run_id="66666666-6666-4666-8666-666666666666",
         include_results=True,
     ))
     assert "next_action" not in visibility_full
 
-    content_compact = asyncio.run(mcp_server_cloud.get_sleepwalker_content_run_status(
+    content_compact = asyncio.run(mcp_tools.get_sleepwalker_content_run_status(
         run_id="55555555-5555-4555-8555-555555555555",
         include_result=False,
     ))
@@ -1509,7 +1573,7 @@ def test_hosted_mcp_terminal_status_next_action_respects_included_results(monkey
         "note": "The run is complete. Fetch the full Content Intelligence result only when the user needs detailed evidence.",
     }
 
-    content_full = asyncio.run(mcp_server_cloud.get_sleepwalker_content_run_status(
+    content_full = asyncio.run(mcp_tools.get_sleepwalker_content_run_status(
         run_id="55555555-5555-4555-8555-555555555555",
         include_result=True,
     ))
@@ -1518,6 +1582,7 @@ def test_hosted_mcp_terminal_status_next_action_respects_included_results(monkey
 
 def test_hosted_mcp_create_visibility_run_requires_write_scope(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
@@ -1537,7 +1602,7 @@ def test_hosted_mcp_create_visibility_run_requires_write_scope(monkeypatch):
     try:
         with pytest.raises(McpAuthError, match="missing required scope"):
             asyncio.run(
-                mcp_server_cloud.create_sleepwalker_visibility_run(
+                mcp_tools.create_sleepwalker_visibility_run(
                     url="https://example.com",
                     target_entity="Example",
                     prompts=["p0"],
@@ -1570,6 +1635,7 @@ def test_hosted_mcp_create_visibility_run_requires_write_scope(monkeypatch):
 
 def test_hosted_mcp_serialize_page_content_requires_write_scope(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
@@ -1589,7 +1655,7 @@ def test_hosted_mcp_serialize_page_content_requires_write_scope(monkeypatch):
     try:
         with pytest.raises(McpAuthError, match="missing required scope"):
             asyncio.run(
-                mcp_server_cloud.serialize_sleepwalker_page_content(
+                mcp_tools.serialize_sleepwalker_page_content(
                     url="https://example.com",
                     extraction_mode="ssr",
                 )
@@ -1616,6 +1682,7 @@ def test_hosted_mcp_serialize_page_content_requires_write_scope(monkeypatch):
 
 def test_hosted_mcp_suggest_visibility_prompts_requires_write_scope(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
@@ -1635,7 +1702,7 @@ def test_hosted_mcp_suggest_visibility_prompts_requires_write_scope(monkeypatch)
     try:
         with pytest.raises(McpAuthError, match="missing required scope"):
             asyncio.run(
-                mcp_server_cloud.suggest_sleepwalker_visibility_prompts(
+                mcp_tools.suggest_sleepwalker_visibility_prompts(
                     url="https://example.com",
                     brand_name="Example",
                 )
@@ -1662,6 +1729,7 @@ def test_hosted_mcp_suggest_visibility_prompts_requires_write_scope(monkeypatch)
 
 def test_hosted_mcp_discover_content_trends_requires_write_scope(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
@@ -1681,7 +1749,7 @@ def test_hosted_mcp_discover_content_trends_requires_write_scope(monkeypatch):
     try:
         with pytest.raises(McpAuthError, match="missing required scope"):
             asyncio.run(
-                mcp_server_cloud.discover_sleepwalker_content_trends(
+                mcp_tools.discover_sleepwalker_content_trends(
                     url="https://example.com",
                     extraction_mode="ssr",
                 )
@@ -1708,6 +1776,7 @@ def test_hosted_mcp_discover_content_trends_requires_write_scope(monkeypatch):
 
 def test_hosted_mcp_score_content_requires_write_scope(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
@@ -1727,7 +1796,7 @@ def test_hosted_mcp_score_content_requires_write_scope(monkeypatch):
     try:
         with pytest.raises(McpAuthError, match="missing required scope"):
             asyncio.run(
-                mcp_server_cloud.score_sleepwalker_content(
+                mcp_tools.score_sleepwalker_content(
                     url="https://example.com",
                     extraction_mode="ssr",
                     trends=[{"topic": "Agent search"}],
@@ -1757,6 +1826,7 @@ def test_hosted_mcp_score_content_requires_write_scope(monkeypatch):
 
 def test_hosted_mcp_create_content_run_requires_write_scope(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
@@ -1776,7 +1846,7 @@ def test_hosted_mcp_create_content_run_requires_write_scope(monkeypatch):
     try:
         with pytest.raises(McpAuthError, match="missing required scope"):
             asyncio.run(
-                mcp_server_cloud.create_sleepwalker_content_run(
+                mcp_tools.create_sleepwalker_content_run(
                     test_id="11111111-1111-4111-8111-111111111111",
                     analysis_depth="full",
                     idempotency_key="idem-1",
@@ -2210,20 +2280,7 @@ def test_hosted_mcp_oauth_authorize_accepts_cimd_client(monkeypatch):
     monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
     client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
     redirect_uri = "https://claude.ai/api/mcp/auth_callback"
-
-    def fake_get(url, **kwargs):
-        assert url == client_id
-        assert kwargs["allow_redirects"] is False
-        assert kwargs["stream"] is True
-        return _FakeHttpResponse({
-            "client_id": client_id,
-            "redirect_uris": [redirect_uri],
-            "response_types": ["code"],
-            "grant_types": ["authorization_code"],
-            "token_endpoint_auth_method": "none",
-        })
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
+    fetched = _serve_client_metadata(monkeypatch, mcp_server_cloud, client_id, redirect_uri)
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
 
@@ -2240,6 +2297,7 @@ def test_hosted_mcp_oauth_authorize_accepts_cimd_client(monkeypatch):
     assert resp.status_code == 200
     assert "claude.ai is requesting read-only access to your Sleepwalker workspace" in resp.text
     assert "Paste a Sleepwalker MCP token" not in resp.text
+    assert fetched == [client_id]
 
 
 def test_hosted_mcp_oauth_authorize_accepts_cimd_client_without_resource(monkeypatch):
@@ -2248,18 +2306,7 @@ def test_hosted_mcp_oauth_authorize_accepts_cimd_client_without_resource(monkeyp
     monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
     client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
     redirect_uri = "https://claude.ai/api/mcp/auth_callback"
-
-    def fake_get(url, **_kwargs):
-        assert url == client_id
-        return _FakeHttpResponse({
-            "client_id": client_id,
-            "redirect_uris": [redirect_uri],
-            "response_types": ["code"],
-            "grant_types": ["authorization_code"],
-            "token_endpoint_auth_method": "none",
-        })
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
+    _serve_client_metadata(monkeypatch, mcp_server_cloud, client_id, redirect_uri)
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
 
@@ -2283,20 +2330,7 @@ def test_hosted_mcp_oauth_authorize_accepts_chatgpt_cimd_client(monkeypatch):
     monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
     client_id = "https://chatgpt.com/oauth/sleepwalker/client.json"
     redirect_uri = "https://chatgpt.com/connector/oauth/sleepwalker-callback"
-
-    def fake_get(url, **kwargs):
-        assert url == client_id
-        assert kwargs["allow_redirects"] is False
-        assert kwargs["stream"] is True
-        return _FakeHttpResponse({
-            "client_id": client_id,
-            "redirect_uris": [redirect_uri],
-            "response_types": ["code"],
-            "grant_types": ["authorization_code"],
-            "token_endpoint_auth_method": "none",
-        })
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
+    _serve_client_metadata(monkeypatch, mcp_server_cloud, client_id, redirect_uri)
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
 
@@ -2321,71 +2355,7 @@ def test_hosted_mcp_oauth_authorize_rejects_chatgpt_subdomain_by_default(monkeyp
     monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
     client_id = "https://evil.chatgpt.com/oauth/sleepwalker/client.json"
     redirect_uri = "https://evil.chatgpt.com/connector/oauth/sleepwalker-callback"
-
-    def fake_get(_url, **_kwargs):
-        raise AssertionError("disallowed CIMD host should be rejected before metadata fetch")
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
-    client = TestClient(mcp_server_cloud.app)
-    verifier = "a" * 64
-
-    resp = client.get("/oauth/authorize", params={
-        "response_type": "code",
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "resource": mcp_server_cloud.MCP_RESOURCE_URL,
-        "scope": "tests:read runs:read",
-        "code_challenge": _pkce_challenge(verifier),
-        "code_challenge_method": "S256",
-    })
-
-    assert resp.status_code == 400
-    assert resp.json()["error"] == "invalid_client"
-
-
-def test_hosted_mcp_oauth_authorize_rejects_redirecting_cimd_metadata(monkeypatch):
-    import mcp_server_cloud
-
-    monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
-    client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
-    redirect_uri = "https://claude.ai/api/mcp/auth_callback"
-
-    def fake_get(url, **kwargs):
-        assert url == client_id
-        assert kwargs["allow_redirects"] is False
-        return _FakeHttpResponse({}, status_code=302, content=b"")
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
-    client = TestClient(mcp_server_cloud.app)
-    verifier = "a" * 64
-
-    resp = client.get("/oauth/authorize", params={
-        "response_type": "code",
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "resource": mcp_server_cloud.MCP_RESOURCE_URL,
-        "scope": "tests:read runs:read",
-        "code_challenge": _pkce_challenge(verifier),
-        "code_challenge_method": "S256",
-    })
-
-    assert resp.status_code == 400
-    assert resp.json()["error"] == "invalid_client"
-
-
-def test_hosted_mcp_oauth_authorize_rejects_oversized_cimd_metadata(monkeypatch):
-    import mcp_server_cloud
-
-    monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
-    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CIMD_METADATA_MAX_BYTES", 16)
-    client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
-    redirect_uri = "https://claude.ai/api/mcp/auth_callback"
-
-    def fake_get(url, **_kwargs):
-        assert url == client_id
-        return _FakeHttpResponse({}, content=b'{"client_id":"' + b"x" * 32 + b'"}')
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
+    _refuse_client_metadata_fetch(monkeypatch, mcp_server_cloud)
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
 
@@ -2412,18 +2382,7 @@ def test_hosted_mcp_oauth_authorize_throttles_cimd_attempts_by_source(monkeypatc
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE", 2)
     client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
     redirect_uri = "https://claude.ai/api/mcp/auth_callback"
-
-    def fake_get(url, **_kwargs):
-        assert url == client_id
-        return _FakeHttpResponse({
-            "client_id": client_id,
-            "redirect_uris": [redirect_uri],
-            "response_types": ["code"],
-            "grant_types": ["authorization_code"],
-            "token_endpoint_auth_method": "none",
-        })
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
+    _serve_client_metadata(monkeypatch, mcp_server_cloud, client_id, redirect_uri)
     client = TestClient(mcp_server_cloud.app)
 
     def request_once():
@@ -2439,7 +2398,6 @@ def test_hosted_mcp_oauth_authorize_throttles_cimd_attempts_by_source(monkeypatc
                 "code_challenge": _pkce_challenge(verifier),
                 "code_challenge_method": "S256",
             },
-            headers={"cf-connecting-ip": "203.0.113.10"},
         )
 
     assert request_once().status_code == 200
@@ -2453,7 +2411,7 @@ def test_hosted_mcp_oauth_authorize_rejects_disallowed_cimd_host(monkeypatch):
     import mcp_server_cloud
 
     monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("network called")))
+    _refuse_client_metadata_fetch(monkeypatch, mcp_server_cloud)
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
 
@@ -2497,9 +2455,10 @@ def test_hosted_mcp_oauth_authorize_uses_sleepwalker_login_form_by_default():
     assert "Claude" not in resp.text
 
 
-def test_hosted_mcp_oauth_authorize_can_render_signup_mode():
+def test_hosted_mcp_oauth_authorize_can_render_signup_mode(monkeypatch):
     import mcp_server_cloud
 
+    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_SIGNUP", True)
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
 
@@ -2660,6 +2619,7 @@ def test_hosted_mcp_oauth_signup_verification_flow_issues_account_bound_mcp_toke
     import mcp_server_cloud
 
     mcp_server_cloud._oauth_authorization_codes.clear()
+    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_SIGNUP", True)
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", "test-client-secret")
     monkeypatch.setattr(mcp_server_cloud, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(mcp_server_cloud, "SUPABASE_ANON_KEY", "anon-key")
@@ -2758,6 +2718,7 @@ def test_hosted_mcp_oauth_signup_verification_flow_issues_account_bound_mcp_toke
 def test_hosted_mcp_oauth_signup_does_not_authorize_duplicate_account(monkeypatch):
     import mcp_server_cloud
 
+    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_SIGNUP", True)
     monkeypatch.setattr(mcp_server_cloud, "SUPABASE_URL", "https://example.supabase.co")
     monkeypatch.setattr(mcp_server_cloud, "SUPABASE_ANON_KEY", "anon-key")
     monkeypatch.setattr(mcp_server_cloud, "_oauth_authorization_codes", {})
@@ -2860,18 +2821,7 @@ def test_hosted_mcp_oauth_authorization_code_flow_can_use_cimd_public_client_wit
     monkeypatch.setenv("MCP_OAUTH_ALLOW_CIMD_CLIENTS", "true")
     client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
     redirect_uri = "https://claude.ai/api/mcp/auth_callback"
-
-    def fake_get(url, **_kwargs):
-        assert url == client_id
-        return _FakeHttpResponse({
-            "client_id": client_id,
-            "redirect_uris": [redirect_uri],
-            "response_types": ["code"],
-            "grant_types": ["authorization_code"],
-            "token_endpoint_auth_method": "none",
-        })
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "get", fake_get)
+    _serve_client_metadata(monkeypatch, mcp_server_cloud, client_id, redirect_uri)
     fake_db = _FakeMcpClient(profiles=[{"id": "user-1", "email": "user@example.com", "suspended_at": None}])
     monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: fake_db)
     monkeypatch.setattr(
@@ -3012,11 +2962,12 @@ def test_call_tool_guarded_rate_limit_audits_excluded_error_code(monkeypatch):
 
 def test_all_poll_status_guidance_points_at_exempt_status_tools():
     import mcp_server_cloud
+    import mcp_tools
 
     actions = [
-        mcp_server_cloud._mcp_visibility_next_action(run_id="44444444-4444-4444-8444-444444444444", status="queued"),
-        mcp_server_cloud._mcp_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="queued", include_result=False),
-        mcp_server_cloud._mcp_saved_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="queued"),
+        mcp_tools._mcp_visibility_next_action(run_id="44444444-4444-4444-8444-444444444444", status="queued"),
+        mcp_tools._mcp_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="queued", include_result=False),
+        mcp_tools._mcp_saved_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="queued"),
     ]
     for action in actions:
         assert action["type"] == "poll_status"
@@ -3024,13 +2975,13 @@ def test_all_poll_status_guidance_points_at_exempt_status_tools():
 
 
 def test_saved_content_run_polls_status_tool_but_fetches_run_result():
-    import mcp_server_cloud
+    import mcp_tools
 
-    polling = mcp_server_cloud._mcp_saved_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="running")
+    polling = mcp_tools._mcp_saved_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="running")
     assert polling["tool"] == "get_sleepwalker_content_run_status"
     assert polling["arguments"] == {"run_id": "44444444-4444-4444-8444-444444444444", "include_result": False}
 
-    fetch = mcp_server_cloud._mcp_saved_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="completed")
+    fetch = mcp_tools._mcp_saved_content_next_action(run_id="44444444-4444-4444-8444-444444444444", status="completed")
     assert fetch["type"] == "fetch_result"
     assert fetch["tool"] == "get_sleepwalker_run_result"
     assert fetch["arguments"] == {"run_id": "44444444-4444-4444-8444-444444444444"}
@@ -3038,6 +2989,7 @@ def test_saved_content_run_polls_status_tool_but_fetches_run_result():
 
 def test_hosted_mcp_list_run_tools_forward_starting_after(monkeypatch):
     import mcp_server_cloud
+    import mcp_tools
     from mcp_security import McpTokenRecord
 
     ctx = McpTokenRecord(
@@ -3058,9 +3010,9 @@ def test_hosted_mcp_list_run_tools_forward_starting_after(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
     monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
 
-    asyncio.run(mcp_server_cloud.list_sleepwalker_content_runs(starting_after="88888888-8888-4888-8888-888888888888"))
-    asyncio.run(mcp_server_cloud.list_sleepwalker_visibility_runs(starting_after="99999999-9999-4999-8999-999999999999"))
-    asyncio.run(mcp_server_cloud.list_sleepwalker_content_runs())
+    asyncio.run(mcp_tools.list_sleepwalker_content_runs(starting_after="88888888-8888-4888-8888-888888888888"))
+    asyncio.run(mcp_tools.list_sleepwalker_visibility_runs(starting_after="99999999-9999-4999-8999-999999999999"))
+    asyncio.run(mcp_tools.list_sleepwalker_content_runs())
 
     assert engine_calls == [
         ("/v1/internal/mcp/content-intelligence/runs/list", {"user_id": "user-1", "token_id": "token-1", "limit": 20, "starting_after": "88888888-8888-4888-8888-888888888888"}),
@@ -3075,11 +3027,11 @@ def test_mcp_clean_models_map_preserves_alias_keys():
     Collapsing {"openai": ..., "chatgpt": ...} in the adapter would let JSON
     key order silently pick which model runs and at which price.
     """
-    import mcp_server_cloud
+    import mcp_tools
 
-    cleaned = mcp_server_cloud._mcp_clean_models_map(
+    cleaned = mcp_tools._mcp_clean_models_map(
         {"openai": "gpt-5.4", "chatgpt": "gpt-5.5", " ": "x", "grok": "  "}
     )
     assert cleaned == {"openai": "gpt-5.4", "chatgpt": "gpt-5.5"}
-    assert mcp_server_cloud._mcp_clean_models_map(None) == {}
-    assert mcp_server_cloud._mcp_clean_models_map("latest") == {}
+    assert mcp_tools._mcp_clean_models_map(None) == {}
+    assert mcp_tools._mcp_clean_models_map("latest") == {}

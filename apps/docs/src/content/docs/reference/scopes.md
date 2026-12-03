@@ -7,7 +7,8 @@ Scopes describe what an API key or MCP token can do.
 
 - **API keys** created on the console's **API** screen include every action
   scope by default. Turn off **Allow actions** when a client should only read
-  reports.
+  reports. A key created or stored without any scopes is read-only: it gets
+  the two read scopes, never the action scopes.
 - **MCP bearer tokens** created on the **MCP** screen get the two read scopes,
   plus the action scopes when **Allow actions** is on. The console shows that
   option while MCP write tools are enabled, and selects it by default.

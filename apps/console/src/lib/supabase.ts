@@ -32,13 +32,19 @@ export const supabaseDb = createClient(clientUrl, clientAnonKey, {
 })
 
 // Database types matching our schema
+
+/**
+ * Profile columns a signed-in user may read. The database grants SELECT per
+ * column and keeps the suspension fields private, so queries must name these
+ * columns: select('*') is refused.
+ */
+export const DB_PROFILE_COLUMNS = 'id,email,notify_email,onboarding_version,created_at,updated_at'
+
 export interface DbProfile {
   id: string
   email: string
   notify_email: boolean
   onboarding_version: number
-  suspended_at?: string | null
-  suspended_reason?: string | null
   created_at: string
   updated_at: string
 }

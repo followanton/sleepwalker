@@ -8,6 +8,9 @@ machine or server and bring your own AI provider keys. The providers bill you
 directly for the model calls Sleepwalker makes. Sleepwalker itself charges
 nothing: it counts usage in credits so you can see what each run did.
 
+If you only want to use Sleepwalker from an MCP client on your own computer,
+[local mode](../mcp/local.md) needs no Docker, database or account.
+
 This page explains what you run and gets a local instance working with Docker
 Compose. The other pages in this section cover
 [configuration](configuration.md), [Supabase](supabase.md),
@@ -51,6 +54,11 @@ browser ---> console (3000) ---> engine API (8000) ---> AI providers, target pag
 
 ## Quickstart with Docker Compose
 
+This quickstart runs everything on your own computer, for you alone. For an
+instance that other machines reach, use
+[your own Supabase project](supabase.md#your-own-supabase-project) instead of
+the local stack, and follow [Security](security.md).
+
 Run every command from the root of the repository.
 
 ### 1. Get the code
@@ -76,6 +84,11 @@ again.
 | Database | `127.0.0.1:54322` |
 | Studio | `http://127.0.0.1:54323` |
 | Mail catcher | `http://127.0.0.1:54324` |
+
+The local stack uses published keys and passwords, and the Supabase CLI 2.x
+makes these ports reachable from other machines on your network too. Use it
+only on a network you trust, or restrict it as
+[Security](security.md#the-local-supabase-stack) explains.
 
 ### 3. Create the database
 
@@ -121,7 +134,8 @@ docker compose -f deploy/compose/docker-compose.yml up --build
 This starts the engine, the worker, the scheduler and the console. The first
 build takes a few minutes. Containers reach the local Supabase stack at
 `http://host.docker.internal:54321`, and your browser reaches it at
-`http://127.0.0.1:54321`. The published ports listen on `127.0.0.1` only.
+`http://127.0.0.1:54321`. Sleepwalker's own ports (3000, 8000 and 8002)
+listen on `127.0.0.1` only.
 
 To also run the MCP server on port 8002, add the `mcp` profile:
 
@@ -137,7 +151,8 @@ right away. If you turn confirmation on, the confirmation email arrives in the
 mail catcher at `http://127.0.0.1:54324`.
 
 Every new account gets the configured credit grant, 1,000,000 credits by
-default. See [Credits](credits.md).
+default. Actions that use credits stop when the balance runs out. See
+[Credits](credits.md).
 
 ### 8. Create an API key
 

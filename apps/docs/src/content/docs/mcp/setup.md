@@ -110,9 +110,11 @@ URL in `MCP_OAUTH_REDIRECT_URIS`. Set it up first as described in
    authorize the connection.
 
 The easiest way to get an account is to sign up in the console first. The
-sign-in page also has a sign-up form. It asks for the confirmation code from
-the sign-up email, so it only works when email confirmation is on in Supabase
-Auth and the confirmation email template includes the code (`{{ .Token }}`).
+sign-in page only has a sign-up form when the MCP server has
+`MCP_OAUTH_ALLOW_SIGNUP` turned on, and it is off by default. With email
+confirmation on in Supabase Auth, the form asks for the confirmation code from
+the sign-up email, so the confirmation email template must include the code
+(`{{ .Token }}`).
 
 After authorization, the client can read reports and run the action tools.
 Actions use the account's credits.

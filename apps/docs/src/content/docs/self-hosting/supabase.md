@@ -46,8 +46,13 @@ Which value goes where:
 for you.
 
 The local JWT secret, anon key and service role key are the same well-known
-values on every machine. They are fine for local development and must never
-protect a server that others can reach.
+values on every machine, and the database password is `postgres`. They are
+fine for development on your own computer and must never protect a server
+that others can reach. The engine logs a security warning at startup while
+`SUPABASE_JWT_SECRET` is the local default. The Supabase CLI 2.x also makes
+the stack's ports reachable from other machines on your network; see
+[The local Supabase stack](security.md#the-local-supabase-stack) for how to
+check and restrict that.
 
 ## Your own Supabase project
 

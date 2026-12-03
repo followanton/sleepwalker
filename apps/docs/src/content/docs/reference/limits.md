@@ -60,11 +60,41 @@ The response shows what ran, what did not run, and why.
 | Visibility results returned per paged status request | 400 |
 | Request body size | 2 MiB (`MAX_REQUEST_BODY_BYTES`) |
 
+## Saved tests
+
+A saved AI Visibility test runs every prompt on every platform it lists, so it
+has the same limits as a run created through the API. The database refuses a
+saved test with too many or too long prompts or competitors, and the engine
+checks every limit again before each run.
+
+| Area | Limit |
+|---|---:|
+| Prompts per saved test | 100 |
+| Prompt length | 500 characters |
+| Platforms per saved test | 4 |
+| Probes per run (prompts x platforms) | 400 |
+| Competitors per saved test | 10 |
+| Competitor name length | 200 characters |
+
+A manual run of a saved test outside these limits fails with `400` and the
+reason `saved_test_over_limits`. A scheduled run records a failed run that
+names the limit. Neither uses credits or calls a provider.
+
 ## Rate limits
 
 Each API key can make 300 authenticated requests per hour by default. Change
 the limit with `API_KEY_RATE_LIMIT_PER_HOUR`. A key over the limit gets
 `429 rate_limited`.
+
+Each account can have 3 page actions (serialization, prompt suggestions, trend
+discovery and content scoring) and 3 saved test runs in progress at the same
+time, whether they come from the console, an API key or MCP. Another one gets
+`429` with the reason `too_many_active_actions` or `too_many_active_runs`.
+Change the limits with `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` and
+`MAX_ACTIVE_MANAGED_RUNS_PER_USER`.
+
+Each page fetch has one time limit of 25 seconds for the connection,
+redirects, headers and body together, and reads at most 8 MiB.
 
 MCP tool calls have their own limits per user. See
 [MCP limits](../mcp/reference/limits.md#rate-limits).
