@@ -154,8 +154,9 @@ gitleaks dir . --redact
   jobs for the areas you changed; the **CI result** check must pass.
 - Pull requests are squash-merged.
 
-Dependabot pull requests fail the commit check because Dependabot signs off
-its commits. The maintainer applies accepted updates in a separate commit.
+Dependencies are updated by the maintainer in their own commits. The
+repository uses GitHub's security alerts and has no automatic update pull
+requests. If an alert or a release needs an update sooner, open an issue.
 
 ## License
 
