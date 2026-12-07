@@ -63,7 +63,9 @@ EXPECTED_VISIBILITY_MODELS = {
     ),
     "openai": (
         ("gpt-6-luna", True, "standard", "1.00"),
-        ("gpt-6.1-sol", False, "latest", "6.00"),
+        ("gpt-6.2-sol", False, "latest", "6.00"),
+        ("gpt-6.1-sol", False, "prior", "6.00"),
+        ("gpt-6.1-terra", False, "standard", "3.00"),
         ("gpt-5.6-terra", False, "prior", "6.00"),
         ("gpt-5.4-mini", False, "prior", "1.00"),
     ),
@@ -82,8 +84,8 @@ EXPECTED_VISIBILITY_MODEL_ROLES = {
     "perplexity": {"default": "sonar", "latest": "sonar", "prior": "sonar"},
     "openai": {
         "default": "gpt-6-luna",
-        "latest": "gpt-6.1-sol",
-        "prior": "gpt-5.6-terra",
+        "latest": "gpt-6.2-sol",
+        "prior": "gpt-6.1-sol",
     },
     "grok": {
         "default": "grok-4.3",

@@ -24,7 +24,7 @@ Use the quick runs at the top of the navigation:
 
 - **Track AI Visibility** sends a few prompts about a brand to the AI
   platforms your instance has keys for.
-- **Analyze Content** scores one page with Content Intelligence.
+- **Analyze content** scores one page with Content Intelligence.
 
 Open the result from **Console** when it completes. **Activity logs** shows
 what ran, where it came from and the credits it used.
@@ -84,11 +84,13 @@ npx -y @sleepwalkerai/cli doctor
 npx -y @sleepwalkerai/cli ci score https://www.example.com
 ```
 
-To keep the engine address in the CLI's own config instead of the
-environment, run `sleepwalker config set api-base-url http://localhost:8000`
-after installing the CLI. Always point the CLI at your engine: its built-in
-default is the former hosted API. `doctor` checks the API address, the key and
-your credits. See [CLI](cli/index.md).
+CLI 0.5.0 or newer talks to `http://localhost:8000` by default, so
+`SLEEPWALKER_API_BASE_URL` is only needed for an engine somewhere else. To
+keep such an address in the CLI's own config instead of the environment, run
+`sleepwalker config set api-base-url https://api.sleepwalker.example.com`
+after installing the CLI. The CLI accepts plain `http://` only for `localhost`
+and loopback addresses, so use `https://` for a remote engine. `doctor` checks
+the API address, the key and your credits. See [CLI](cli/index.md).
 
 ## 6. Connect an MCP client
 

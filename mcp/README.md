@@ -53,9 +53,9 @@ Supabase stack:
 | `MCP_PUBLIC_BASE_URL` | The address clients use (`http://localhost:8002` by default) |
 | `MCP_ENABLE_WRITE_TOOLS` | `true` by default. Set it to `false` to offer read-only tools |
 
-To show the MCP address in the console, set
-`VITE_MCP_SERVER_URL=http://localhost:8002/mcp` as well. All settings are
-described in the
+With the engine at `http://localhost:8000`, the console already shows the MCP
+address `http://localhost:8002/mcp`. Set `VITE_MCP_SERVER_URL` only when the
+MCP server has another address. All settings are described in the
 [configuration reference](../apps/docs/src/content/docs/self-hosting/configuration.md).
 
 ## Connect a client

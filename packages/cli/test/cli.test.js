@@ -5,6 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { runCli } from "../src/cli.js";
+import { DEFAULT_API_BASE_URL, isLoopbackHost, validateApiBaseUrl } from "../src/config.js";
 
 function memoryIo({ env = {}, responses = [] } = {}) {
   const isolatedEnv = {
@@ -236,8 +237,346 @@ test("doctor checks API key and usage endpoint", async () => {
   assert.match(stdout(), /Sleepwalker CLI is ready/);
   assert.match(stdout(), /Available credits\s+42\.00/);
   assert.match(stdout(), /Next/);
-  assert.match(stdout(), /sleepwalker reports by-url https:\/\/www\.sleepwalker\.ai/);
+  assert.match(stdout(), /sleepwalker reports by-url https:\/\/www\.example\.com/);
   assert.match(stdout(), /scope error/);
+});
+
+// --- API base URL: local default and one validation rule for every source ---
+
+// Every command that sends a request to the engine. `--watch` is included so
+// the polling path is covered too.
+const ENGINE_COMMANDS = [
+  ["credits"],
+  ["usage"],
+  ["auth", "whoami"],
+  ["activity", "list"],
+  ["tests", "list"],
+  ["reports", "by-url", "https://www.example.com"],
+  ["page", "serialize", "https://www.example.com"],
+  ["visibility", "suggest-prompts", "https://www.example.com", "--brand", "Acme Outdoor"],
+  ["visibility", "models"],
+  [
+    "visibility", "run", "https://www.example.com",
+    "--brand", "Acme Outdoor",
+    "--prompt", "What are the best waterproof hiking jackets?",
+    "--platform", "perplexity",
+    "--watch",
+  ],
+  ["visibility", "status", "run_123"],
+  ["visibility", "list"],
+  ["ci", "score", "https://www.example.com"],
+  ["ci", "run", "https://www.example.com", "--watch"],
+  ["ci", "status", "run_123"],
+  ["ci", "list"],
+];
+
+const HTTP_RULE = /HTTP API base URLs are only allowed for localhost or loopback addresses/;
+
+function configDirWith(config) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleepwalker-cli-"));
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(config));
+  return dir;
+}
+
+test("uses the local engine when no API base URL is configured", async () => {
+  const { io, requests } = memoryIo({ env: { SLEEPWALKER_API_KEY: "sw_api_live_test" } });
+  await runCli(["credits"], io);
+  assert.equal(requests.length, 1);
+  assert.equal(new URL(requests[0].url).origin, "http://localhost:8000");
+  assert.equal(new URL(requests[0].url).pathname, "/v1/usage");
+
+  const shown = memoryIo();
+  await runCli(["config", "show", "--json"], shown.io);
+  const payload = JSON.parse(shown.stdout());
+  assert.equal(payload.api_base_url, DEFAULT_API_BASE_URL);
+  assert.equal(payload.api_base_url, "http://localhost:8000");
+  assert.equal(payload.api_base_url_source, "default");
+});
+
+test("help, command reference and init name the local defaults", async () => {
+  const help = memoryIo();
+  await runCli(["--help"], help.io);
+  assert.match(help.stdout(), /API base\n\s+http:\/\/localhost:8000\n/);
+
+  const commands = memoryIo();
+  await runCli(["commands"], commands.io);
+  assert.match(commands.stdout(), /SLEEPWALKER_API_BASE_URL\s+Address of your engine\. Defaults to http:\/\/localhost:8000\./);
+  assert.match(commands.stdout(), /Plain http:\/\/ works only for localhost and loopback addresses\./);
+
+  const init = memoryIo();
+  await runCli(["init"], init.io);
+  assert.match(init.stdout(), /API base\s+http:\/\/localhost:8000/);
+  assert.match(init.stdout(), /Open your Sleepwalker console \(http:\/\/localhost:3000 by default\) and go to API\./);
+  assert.match(init.stdout(), /sleepwalker reports by-url https:\/\/www\.example\.com/);
+  assert.equal(init.requests.length, 0);
+});
+
+test("refuses a remote http API base URL from the environment on every engine command", async () => {
+  for (const args of ENGINE_COMMANDS) {
+    const { io, requests } = memoryIo({
+      env: {
+        SLEEPWALKER_API_KEY: "sw_api_live_test",
+        SLEEPWALKER_API_BASE_URL: "http://remote-host:8000",
+      },
+      responses: [{ status: 200, body: { run_id: "run_123", status: "completed" } }],
+    });
+    await assert.rejects(
+      () => runCli(args, io),
+      (error) => {
+        assert.match(error.message, /^SLEEPWALKER_API_BASE_URL was refused\./, args.join(" "));
+        assert.match(error.message, HTTP_RULE, args.join(" "));
+        return true;
+      },
+    );
+    assert.equal(requests.length, 0, `${args.join(" ")} must not send a request`);
+  }
+});
+
+test("refuses every API base URL from the environment that is not https or loopback http", async () => {
+  const refused = [
+    ["http://remote-host", HTTP_RULE],
+    ["http://192.168.1.20:8000", HTTP_RULE],
+    ["http://0.0.0.0:8000", HTTP_RULE],
+    ["http://localhost.example.com:8000", HTTP_RULE],
+    ["http://127.0.0.1.example.com:8000", HTTP_RULE],
+    // The host is what follows the "@", not the part that looks local.
+    ["http://localhost@remote-host:8000", HTTP_RULE],
+    ["http://127.0.0.1:8000@remote-host", HTTP_RULE],
+    ["HTTP://Remote-Host:8000", HTTP_RULE],
+    ["ftp://localhost:8000", /API base URL must start with https:\/\/ or http:\/\//],
+    ["file:///tmp/engine", /API base URL must start with https:\/\/ or http:\/\//],
+    ["localhost:8000", /API base URL must start with https:\/\/ or http:\/\//],
+    ["//remote-host:8000", /Invalid API base URL/],
+    ["remote-host", /Invalid API base URL/],
+    ["   ", /Invalid API base URL/],
+  ];
+  for (const [value, expected] of refused) {
+    const { io, requests } = memoryIo({
+      env: { SLEEPWALKER_API_KEY: "sw_api_live_test", SLEEPWALKER_API_BASE_URL: value },
+    });
+    await assert.rejects(
+      () => runCli(["credits"], io),
+      (error) => {
+        assert.match(error.message, /^SLEEPWALKER_API_BASE_URL was refused\./, value);
+        assert.match(error.message, expected, value);
+        return true;
+      },
+    );
+    assert.equal(requests.length, 0, `${value} must not send a request`);
+  }
+});
+
+test("accepts loopback http and remote https API base URLs from the environment", async () => {
+  const accepted = [
+    ["http://127.0.0.1:8000", "http://127.0.0.1:8000"],
+    ["http://localhost:8000", "http://localhost:8000"],
+    ["http://localhost:8000/", "http://localhost:8000"],
+    ["http://LOCALHOST:8010", "http://localhost:8010"],
+    ["http://127.0.0.2:9000", "http://127.0.0.2:9000"],
+    ["http://[::1]:8000", "http://[::1]:8000"],
+    ["https://engine.example.com", "https://engine.example.com"],
+    ["https://engine.example.com:8443/", "https://engine.example.com:8443"],
+  ];
+  for (const [value, origin] of accepted) {
+    const { io, requests } = memoryIo({
+      env: { SLEEPWALKER_API_KEY: "sw_api_live_test", SLEEPWALKER_API_BASE_URL: value },
+    });
+    await runCli(["credits"], io);
+    assert.equal(requests.length, 1, value);
+    assert.equal(new URL(requests[0].url).origin, origin, value);
+    assert.equal(new URL(requests[0].url).pathname, "/v1/usage", value);
+    assert.equal(requests[0].options.headers.Authorization, "Bearer sw_api_live_test", value);
+
+    const shown = memoryIo({ env: { SLEEPWALKER_API_BASE_URL: value } });
+    await runCli(["config", "show", "--json"], shown.io);
+    const payload = JSON.parse(shown.stdout());
+    assert.equal(payload.api_base_url, origin, value);
+    assert.equal(payload.api_base_url_source, "env", value);
+  }
+});
+
+test("refuses an invalid stored API base URL before any request", async () => {
+  const invalid = [
+    ["http://remote-host:8000", HTTP_RULE],
+    ["ftp://engine.example.com", /API base URL must start with https:\/\/ or http:\/\//],
+    ["not a url", /Invalid API base URL/],
+    [8000, /Invalid API base URL/],
+    [{ url: "https://engine.example.com" }, /Invalid API base URL/],
+  ];
+  for (const [apiBaseUrl, expected] of invalid) {
+    const dir = configDirWith({ apiKey: "sw_api_live_test", apiBaseUrl });
+    const label = JSON.stringify(apiBaseUrl);
+    for (const args of [["credits"], ["ci", "run", "https://www.example.com"], ["config", "show"]]) {
+      const { io, requests } = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: dir } });
+      await assert.rejects(
+        () => runCli(args, io),
+        (error) => {
+          assert.match(error.message, /^The stored API base URL in .*config\.json was refused\./, label);
+          assert.match(error.message, expected, label);
+          assert.match(error.message, /sleepwalker config clear api-base-url/, label);
+          return true;
+        },
+      );
+      assert.equal(requests.length, 0, `${label}: ${args.join(" ")} must not send a request`);
+    }
+  }
+});
+
+test("a stored API base URL that was refused can be replaced or cleared", async () => {
+  const replaceDir = configDirWith({ apiKey: "sw_api_live_test", apiBaseUrl: "http://remote-host:8000" });
+  await runCli(
+    ["config", "set", "api-base-url", "https://engine.example.com"],
+    memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: replaceDir } }).io,
+  );
+  const replaced = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: replaceDir } });
+  await runCli(["credits"], replaced.io);
+  assert.equal(new URL(replaced.requests[0].url).origin, "https://engine.example.com");
+
+  const clearDir = configDirWith({ apiKey: "sw_api_live_test", apiBaseUrl: "http://remote-host:8000" });
+  await runCli(["config", "clear", "api-base-url"], memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: clearDir } }).io);
+  const cleared = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: clearDir } });
+  await runCli(["credits"], cleared.io);
+  assert.equal(new URL(cleared.requests[0].url).origin, "http://localhost:8000");
+});
+
+test("a refused environment value never falls back to the stored value or the default", async () => {
+  const dir = configDirWith({ apiKey: "sw_api_live_test", apiBaseUrl: "https://engine.example.com" });
+  const refused = memoryIo({
+    env: { SLEEPWALKER_CONFIG_DIR: dir, SLEEPWALKER_API_BASE_URL: "http://remote-host:8000" },
+  });
+  await assert.rejects(() => runCli(["credits"], refused.io), HTTP_RULE);
+  assert.equal(refused.requests.length, 0);
+
+  // A valid environment value still wins over the stored one.
+  const env = memoryIo({
+    env: { SLEEPWALKER_CONFIG_DIR: dir, SLEEPWALKER_API_BASE_URL: "http://127.0.0.1:8000" },
+  });
+  await runCli(["credits"], env.io);
+  assert.equal(new URL(env.requests[0].url).origin, "http://127.0.0.1:8000");
+});
+
+test("a refused API base URL is never repeated in the error", async () => {
+  const { io, requests } = memoryIo({
+    env: {
+      SLEEPWALKER_API_KEY: "sw_api_live_test",
+      // A secret pasted into the wrong variable must not end up in logs.
+      SLEEPWALKER_API_BASE_URL: "sw_api_live_pasted_into_the_wrong_variable",
+    },
+  });
+  await assert.rejects(
+    () => runCli(["credits"], io),
+    (error) => {
+      assert.match(error.message, /Invalid API base URL/);
+      assert.doesNotMatch(error.message, /pasted_into_the_wrong_variable/);
+      return true;
+    },
+  );
+  assert.equal(requests.length, 0);
+});
+
+test("doctor reports a refused API base URL as a failed check and sends nothing", async () => {
+  const env = {
+    SLEEPWALKER_API_KEY: "sw_api_live_test",
+    SLEEPWALKER_API_BASE_URL: "http://remote-host:8000",
+  };
+  const human = memoryIo({ env });
+  await assert.rejects(() => runCli(["doctor"], human.io), /doctor found setup issues/);
+  assert.equal(human.requests.length, 0);
+  assert.match(human.stdout(), /Sleepwalker CLI needs attention/);
+  assert.match(human.stdout(), /error\s+API base: SLEEPWALKER_API_BASE_URL was refused\./);
+  assert.match(human.stdout(), HTTP_RULE);
+
+  const json = memoryIo({ env });
+  await assert.rejects(() => runCli(["doctor", "--json"], json.io), /doctor found setup issues/);
+  assert.equal(json.requests.length, 0);
+  const payload = JSON.parse(json.stdout());
+  assert.equal(payload.ready, false);
+  assert.equal(payload.api_base_url, null);
+  assert.equal(payload.api_base_url_source, "env");
+  assert.equal(payload.checks[0].name, "API base");
+  assert.equal(payload.checks[0].status, "error");
+  assert.match(payload.checks[0].detail, HTTP_RULE);
+  assert.equal(payload.checks.some((check) => check.name === "API reachability"), false);
+});
+
+test("help and init explain a refused API base URL instead of failing", async () => {
+  const env = {
+    SLEEPWALKER_API_KEY: "sw_api_live_test",
+    SLEEPWALKER_API_BASE_URL: "http://remote-host:8000",
+  };
+  const help = memoryIo({ env });
+  await runCli(["--help"], help.io);
+  assert.match(help.stdout(), /Config needs attention: SLEEPWALKER_API_BASE_URL was refused\./);
+  assert.match(help.stdout(), /API base\n\s+Not available until the config issue above is fixed\./);
+  assert.doesNotMatch(help.stdout(), /localhost:8000|remote-host/);
+
+  const init = memoryIo({ env });
+  await runCli(["init", "--json"], init.io);
+  const payload = JSON.parse(init.stdout());
+  assert.equal(payload.configured, false);
+  assert.equal(payload.api_base_url, null);
+  assert.match(payload.config_error, HTTP_RULE);
+
+  const initHuman = memoryIo({ env });
+  await runCli(["init"], initHuman.io);
+  assert.match(initHuman.stdout(), /Config issue\nSLEEPWALKER_API_BASE_URL was refused\./);
+  // No "API base" row: no address is in use while the configured one is refused.
+  assert.doesNotMatch(initHuman.stdout(), /^API base\s/m);
+
+  assert.equal(help.requests.length + init.requests.length + initHuman.requests.length, 0);
+});
+
+test("help and init report an unreadable config file and show no address", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleepwalker-cli-"));
+  fs.writeFileSync(path.join(dir, "config.json"), "{ not json");
+  const help = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: dir } });
+  await runCli(["--help"], help.io);
+  assert.match(help.stdout(), /Config needs attention: Could not read Sleepwalker config at /);
+  assert.match(help.stdout(), /API base\n\s+Not available until the config issue above is fixed\./);
+
+  const init = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: dir } });
+  await runCli(["init", "--json"], init.io);
+  const payload = JSON.parse(init.stdout());
+  assert.equal(payload.configured, false);
+  assert.equal(payload.api_base_url, null);
+  assert.match(payload.config_error, /Could not read Sleepwalker config at /);
+
+  const credits = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: dir, SLEEPWALKER_API_KEY: "sw_api_live_test" } });
+  await assert.rejects(() => runCli(["credits"], credits.io), /Could not read Sleepwalker config at /);
+  assert.equal(help.requests.length + init.requests.length + credits.requests.length, 0);
+});
+
+test("okf export needs no engine and ignores a refused API base URL", async () => {
+  const out = fs.mkdtempSync(path.join(os.tmpdir(), "sleepwalker-okf-test-"));
+  const { io, stdout, requests } = memoryIo({
+    env: { SLEEPWALKER_API_BASE_URL: "http://remote-host:8000" },
+    responses: [{
+      status: 200,
+      body: "<html><head><title>Start</title></head><body><main><h1>Start</h1><p>Hello.</p></main></body></html>",
+      headers: { "content-type": "text/html" },
+    }],
+  });
+  await runCli(["okf", "export", "https://a.example/start", "--content", "--out", out, "--json"], io);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "https://a.example/start");
+  assert.equal(requests[0].options.headers.Authorization, undefined);
+  assert.equal(JSON.parse(stdout()).credits, 0);
+});
+
+test("validateApiBaseUrl returns the normalized address and isLoopbackHost is strict", () => {
+  assert.equal(validateApiBaseUrl(" https://Engine.Example.com/ "), "https://engine.example.com");
+  assert.equal(validateApiBaseUrl("https://engine.example.com:443"), "https://engine.example.com");
+  assert.equal(validateApiBaseUrl("http://127.1:8000"), "http://127.0.0.1:8000");
+  assert.equal(validateApiBaseUrl(DEFAULT_API_BASE_URL), DEFAULT_API_BASE_URL);
+  assert.throws(() => validateApiBaseUrl(undefined), /Invalid API base URL/);
+  assert.throws(() => validateApiBaseUrl(""), /Invalid API base URL/);
+
+  for (const host of ["localhost", "LOCALHOST", "127.0.0.1", "127.255.255.254", "::1", "[::1]"]) {
+    assert.equal(isLoopbackHost(host), true, host);
+  }
+  for (const host of ["", "0.0.0.0", "128.0.0.1", "localhost.", "localhost.example.com", "engine.localhost", "::ffff:127.0.0.1", "127.example.com"]) {
+    assert.equal(isLoopbackHost(host), false, host);
+  }
 });
 
 test("creates visibility run with repeated prompts and platforms", async () => {
@@ -562,6 +901,79 @@ test("ci score human output includes recommendations and next commands", async (
   assert.doesNotMatch(stdout(), /\u001b/);
   assert.match(stdout(), /Settled credits\s+3\.00/);
   assert.match(stdout(), /sleepwalker ci run 'https:\/\/example\.com' --depth full/);
+});
+
+// The engine wraps one-off action results: {"content_score": {...}} and
+// {"prompt_suggestion": {...}}. Human output reads inside the wrapper, and
+// --json still prints the response as the engine sent it.
+test("ci score reads the engine's content_score wrapper", async () => {
+  const body = {
+    content_score: {
+      url: "https://www.example.com",
+      page_type: "homepage",
+      trend_source: "discovered",
+      overall_score: 82,
+      overall_band: "Good",
+      top_recommendations: ["Add a step-by-step care guide."],
+      billing: { status: "settled", settled_credits: "3.00" },
+    },
+  };
+  const human = memoryIo({
+    env: { SLEEPWALKER_API_KEY: "sw_api_live_test" },
+    responses: [{ status: 200, body }],
+  });
+  await runCli(["ci", "score", "https://www.example.com"], human.io);
+  assert.match(human.stdout(), /Overall\s+82 - Good/);
+  assert.match(human.stdout(), /Page type\s+homepage/);
+  assert.match(human.stdout(), /Trend source\s+discovered/);
+  assert.match(human.stdout(), /Settled credits\s+3\.00/);
+  assert.match(human.stdout(), /- Add a step-by-step care guide\./);
+
+  const issue = memoryIo({
+    env: { SLEEPWALKER_API_KEY: "sw_api_live_test" },
+    responses: [{
+      status: 200,
+      body: { content_score: { content_score_issue: true, issue_message: "The page had too little content to score." } },
+    }],
+  });
+  await runCli(["ci", "score", "https://www.example.com"], issue.io);
+  assert.equal(issue.stdout(), "The page had too little content to score.\n");
+
+  const json = memoryIo({
+    env: { SLEEPWALKER_API_KEY: "sw_api_live_test" },
+    responses: [{ status: 200, body }],
+  });
+  await runCli(["ci", "score", "https://www.example.com", "--json"], json.io);
+  assert.deepEqual(JSON.parse(json.stdout()), body);
+});
+
+test("visibility suggest-prompts reads the engine's prompt_suggestion wrapper", async () => {
+  const body = {
+    prompt_suggestion: {
+      url: "https://www.example.com",
+      brand_name: "Acme Outdoor",
+      prompts: ["What are the best waterproof hiking jackets?", "Which outdoor brands make durable tents?"],
+      prompt_count: 2,
+    },
+  };
+  const human = memoryIo({
+    env: { SLEEPWALKER_API_KEY: "sw_api_live_test" },
+    responses: [{ status: 200, body }],
+  });
+  await runCli(["visibility", "suggest-prompts", "https://www.example.com", "--brand", "Acme Outdoor"], human.io);
+  assert.match(human.stdout(), /- What are the best waterproof hiking jackets\?/);
+  assert.match(human.stdout(), /- Which outdoor brands make durable tents\?/);
+  assert.match(
+    human.stdout(),
+    /sleepwalker visibility run 'https:\/\/www\.example\.com' --brand 'Acme Outdoor' --prompt 'What are the best waterproof hiking jackets\?' --platform perplexity/,
+  );
+
+  const json = memoryIo({
+    env: { SLEEPWALKER_API_KEY: "sw_api_live_test" },
+    responses: [{ status: 200, body }],
+  });
+  await runCli(["visibility", "suggest-prompts", "https://www.example.com", "--brand", "Acme Outdoor", "--json"], json.io);
+  assert.deepEqual(JSON.parse(json.stdout()), body);
 });
 
 test("interactive visibility run includes generated idempotency key", async () => {

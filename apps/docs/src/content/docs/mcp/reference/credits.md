@@ -20,11 +20,13 @@ administrator adds credits.
 | `discover_sleepwalker_content_trends` | 1 |
 | `score_sleepwalker_content` with supplied trends | 2 |
 | `score_sleepwalker_content` without supplied trends | 3 |
-| `create_sleepwalker_visibility_run` | the sum of each queued probe's model price |
+| `create_sleepwalker_visibility_run` | the sum of each queued probe's `credits_per_probe` |
 | `create_sleepwalker_content_run` with `analysis_depth: score` | 3 |
 | `create_sleepwalker_content_run` with `analysis_depth: full` | 6 |
 
-Every visibility probe costs its model's own price. The platform defaults are 1
+Every visibility probe uses its model's `credits_per_probe`. That number is a
+weight, not a price: heavier models use more credits per answer, roughly
+following what the provider charges for them. The platform defaults are 1
 credit for Perplexity and ChatGPT, 3 for Gemini and 6 for Grok. Call
 `list_sleepwalker_visibility_models` for each model's `credits_per_probe`.
 

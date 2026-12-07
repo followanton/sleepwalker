@@ -177,7 +177,7 @@ def total_tokens(response: Dict[str, Any]) -> int:
 
 
 def usage_metadata(response: Dict[str, Any]) -> Dict[str, Any]:
-    """JSON-safe token and cost counters for margin reviews."""
+    """JSON-safe token and cost counters, as the provider reports them."""
 
     usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
     cost = usage.get("cost") if isinstance(usage.get("cost"), dict) else {}

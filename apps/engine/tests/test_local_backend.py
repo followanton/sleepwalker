@@ -516,7 +516,7 @@ def test_visibility_run_completes_in_the_background_with_summary(make_backend, p
     openai_calls = [call for call in providers.calls if call["platform"] == "openai"]
     perplexity_calls = [call for call in providers.calls if call["platform"] == "perplexity"]
     assert len(openai_calls) == len(perplexity_calls) == 2
-    assert all(call["models"] == {"openai": "gpt-6.1-sol"} for call in openai_calls)
+    assert all(call["models"] == {"openai": "gpt-6.2-sol"} for call in openai_calls)
     assert all(call["models"] is None for call in perplexity_calls)
     assert all(call["competitors"] == ["Rival"] for call in providers.calls)
     assert all(len(call["prompts"]) == 1 for call in providers.calls)
@@ -2011,6 +2011,29 @@ def test_redact_secrets_removes_key_like_text_and_caps_the_length():
 
     long_text = local_backend.redact_secrets("x" * 5000)
     assert len(long_text) == local_backend.MAX_ERROR_CHARS and long_text.endswith("…")
+
+
+def test_answers_with_characters_that_cannot_be_saved_are_stored_cleaned(make_backend, providers, monkeypatch):
+    # Half of an emoji pair and a NUL, added after the parser ran, so only the
+    # storage cleaning in local_store can save the result.
+    half, nul, replacement = chr(0xD83D), chr(0), chr(0xFFFD)
+
+    def odd_provider(**kwargs):
+        result = providers.query_citations(**kwargs)
+        item = result["results"][0]
+        item["response_text"] += f" {half}{nul}"
+        item["citations"].append(f"https://odd.example/{half}")
+        return result
+
+    monkeypatch.setattr(local_backend, "query_citations", odd_provider)
+    backend = make_backend()
+    run_id = backend.call("/v1/internal/mcp/visibility/runs", _one_probe())["visibility_run"]["run_id"]
+    status = run_to_end(backend, run_id)
+    assert status["status"] == "completed", status
+    answer = backend.call(f"/v1/internal/mcp/runs/{run_id}/prompt-response", {"result_index": 0})
+    assert answer["response_text"].endswith(f" {replacement}")
+    assert f"https://odd.example/{replacement}" in answer["citations"]
+    backend.close()
 
 
 def test_provider_and_page_errors_are_redacted_before_they_are_stored_or_returned(

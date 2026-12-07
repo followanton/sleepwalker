@@ -28,9 +28,11 @@ Compose. The other pages in this section cover
 | Supabase | Postgres for all data and Supabase Auth for accounts and sign-in emails. | API `http://127.0.0.1:54321` |
 | Docs (optional) | This site. Run `npm run dev` in `apps/docs`. | `http://localhost:4321` |
 
-The engine, worker and MCP server use one Python image
-(`ghcr.io/followanton/sleepwalker-engine`); only the start command differs.
-The console has its own image (`ghcr.io/followanton/sleepwalker-console`).
+The engine, worker and MCP server use one Python image; only the start command
+differs. The console has its own image. The images are not published to a
+registry yet. Docker Compose builds them on your machine and tags them
+`ghcr.io/followanton/sleepwalker-engine` and
+`ghcr.io/followanton/sleepwalker-console`.
 
 ```text
 browser ---> console (3000) ---> engine API (8000) ---> AI providers, target pages
@@ -45,12 +47,15 @@ browser ---> console (3000) ---> engine API (8000) ---> AI providers, target pag
 ## Requirements
 
 - Docker with Docker Compose v2.
-- The [Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started). It runs the local Supabase stack in Docker.
+- The [Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started), 2.84 or newer. It runs the local Supabase stack in Docker.
 - Git.
+- openssl. The setup script uses it to generate the shared secrets.
+- macOS, Linux or WSL on Windows. The setup script is a bash script.
 - An OpenAI API key and a Perplexity API key. Together they cover Content
   Intelligence and AI Visibility on ChatGPT and Perplexity. Keys for Grok
   (xAI) and Gemini are optional and add those platforms.
-- Node.js 22 only if you build the docs or run the console outside Docker.
+- Node.js 22.12 or newer, and below 25, only if you build the docs or run the
+  console outside Docker.
 
 ## Quickstart with Docker Compose
 
@@ -137,6 +142,14 @@ build takes a few minutes. Containers reach the local Supabase stack at
 `http://127.0.0.1:54321`. Sleepwalker's own ports (3000, 8000 and 8002)
 listen on `127.0.0.1` only.
 
+To check that the engine is up, run this in a second terminal:
+
+```bash
+curl -s http://localhost:8000/health
+```
+
+A running engine answers with JSON in which `status` is `healthy`.
+
 To also run the MCP server on port 8002, add the `mcp` profile:
 
 ```bash
@@ -176,7 +189,7 @@ Intelligence score.
 
 ## Stop and restart
 
-- `Ctrl+C` stops the compose services. `docker compose -f deploy/compose/docker-compose.yml down` removes the containers.
+- `Ctrl+C` stops the compose services. `docker compose -f deploy/compose/docker-compose.yml down` removes the containers. If you started the stack with `--profile mcp`, run `docker compose -f deploy/compose/docker-compose.yml --profile mcp down` instead, so the MCP server container is removed too.
 - `supabase stop` stops the local Supabase stack and keeps its data. The next
   `supabase start` brings it back.
 - After you pull a new version, run the compose command with `--build` again.
@@ -195,7 +208,7 @@ in Docker through the Supabase CLI.
    `ENGINE_INTERNAL_MCP_SECRET` (`openssl rand -hex 32`), and your provider
    keys. On your machine, `SUPABASE_URL` is `http://127.0.0.1:54321`. See
    [Configuration](configuration.md) for every setting.
-3. Start the engine. It needs Python 3.12 and
+3. Start the engine. It needs Python 3.11 or newer (tested on 3.12) and
    [uv](https://docs.astral.sh/uv/):
 
    ```bash
@@ -204,12 +217,11 @@ in Docker through the Supabase CLI.
    uv run uvicorn engine_service:app --reload --port 8000
    ```
 
-4. Start the worker in a second terminal. It reads its settings from the
-   environment, so export the same file first:
+4. Start the worker in a second terminal. Like the engine, it loads
+   `apps/engine/.env` itself:
 
    ```bash
    cd apps/engine
-   set -a; source .env; set +a
    uv run python visibility_probe_worker.py
    ```
 

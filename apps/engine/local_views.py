@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, Field
 
 from sleepwalker.ac_query import _build_summary, _is_errored_result
+from sleepwalker.search_trace import normalize_search_trace, without_search_trace, without_source_lists
 
 
 CI_ANALYSIS_DEPTH_SCORE = "score"
@@ -634,6 +635,9 @@ def _visibility_result_to_ac_result(row: Dict[str, Any]) -> Dict[str, Any]:
         result["model"] = row.get("model")
     if row.get("probe_id"):
         result["visibility_probe_id"] = row.get("probe_id")
+    search_trace = normalize_search_trace(_mcp_dict(row.get("provider_metadata")).get("search_trace"))
+    if search_trace is not None:
+        result["search_trace"] = search_trace
     return result
 
 
@@ -703,10 +707,16 @@ def _build_visibility_ca_result(
         if platform not in platforms:
             platforms.append(platform)
 
+    # Each platform's block repeats its answers. The search trace is kept once,
+    # on the answer in ``results``.
     platform_results = {
         platform: _visibility_platform_result(
             platform=platform,
-            results=[item for item in results if _mcp_text(item.get("platform") or "unknown") == platform],
+            results=[
+                without_search_trace(item)
+                for item in results
+                if _mcp_text(item.get("platform") or "unknown") == platform
+            ],
             run=run,
             competitors=competitors,
             analysis_date=analysis_date,
@@ -1011,10 +1021,15 @@ def _prompt_response_payload(
     })
     if item.get("model"):
         response["model"] = item.get("model")
+    search_trace = normalize_search_trace(item.get("search_trace"))
     if payload.include_citations is not False:
         response["citations"] = _mcp_string_list(item.get("citations"))
     else:
         response["citation_count"] = len(_mcp_string_list(item.get("citations")))
+        search_trace = without_source_lists(search_trace)
+    # None means the answer has no recorded trace: it failed, or it was
+    # stored before Sleepwalker recorded searches.
+    response["search_trace"] = search_trace
     return response
 
 
@@ -1114,6 +1129,9 @@ def _visibility_probe_execution_from_ac_result(
     }
     if prompt_provider_metadata:
         provider_metadata["provider_response"] = prompt_provider_metadata
+    search_trace = normalize_search_trace(first_result.get("search_trace"))
+    if search_trace is not None:
+        provider_metadata["search_trace"] = search_trace
     result_row = {
         "user_id": probe.get("user_id"),
         "run_id": probe.get("run_id"),

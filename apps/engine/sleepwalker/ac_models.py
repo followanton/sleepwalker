@@ -17,36 +17,28 @@ Model resolution precedence at query time (see ac_query._query_platform):
 
     per-run override  >  env var (e.g. PERPLEXITY_MODEL)  >  catalog default
 
-Pricing is per model, not per tier. An entry may carry an explicit
-``credit_units`` price whether or not it is the default; entries without one
+Credits are per model, not per tier. An entry may carry an explicit
+``credit_units`` weight whether or not it is the default; entries without one
 fall back to ``DEFAULT_PROBE_CREDIT_UNITS``. ``tier`` is only a generation
 badge (latest / prior / lite) that drives role-keyword resolution and client
-grouping; it does not set any price. This lets two models in the same tier
-cost different amounts (e.g. gpt-5.6-terra and gpt-5.4-mini are both "prior"
-but cost 6 credits and 1), which flat tiers could not express.
+grouping; it does not set the weight. This lets two models in the same tier
+weigh different amounts (e.g. gpt-5.6-terra and gpt-5.4-mini are both "prior"
+but use 6 credits and 1), which flat tiers could not express.
 
-Setting a price: a model's ``credit_units`` is fixed once, when it enters the
-catalog, from its measured provider cost:
+Setting a weight: a model's ``credit_units`` is set once, when it enters the
+catalog. It roughly follows what one answer with web search costs at the
+provider, on the ladder {1, 2, 3, 4, 6, 12, 15}: 1 for the cheapest models
+and 15 for the heaviest. Whoever runs Sleepwalker pays the provider directly,
+so the weight is a usage meter, not a bill.
 
-    credit_units = ceil(measured_cost_eur * MARGIN / EUR_PER_CREDIT)
-    snapped up to the price ladder {1, 2, 3, 4, 6, 12, 15}
-
-with EUR_PER_CREDIT = 0.02 and MARGIN ~= 1.5. Record the measured cost and the
-resulting price in the per-model note below, alongside the citation-probe
-evidence. Reprice only at the quarterly catalog review or when telemetry shows
-drift; never chase provider rate cards ad hoc. The prices below are
-conservative estimates derived from token totals without the input/output
-split (output tokens cost ~6x input); tighten them once the OpenAI Usage/Costs
-API (admin-scoped key) or persisted per-probe input/output token counts make
-the true cost exact.
-
-Adding a model = adding one ``ModelOption`` line here, after a live citation
-probe against this account. Removing one disables it for new runs (existing
-probe rows keep their recorded model and reserved credits). Each platform must
-have exactly one ``default=True`` option (priced flat unless it carries an
-explicit ``credit_units``), and every non-default option must carry both a
-``tier`` badge and an explicit ``credit_units`` price. Defaults must stay in
-sync with the documented env-var fallbacks.
+Adding a model = adding one ``ModelOption`` line here, after live citation
+probes through the engine with that model. Removing one disables it for new
+runs (existing probe rows keep their recorded model and reserved credits).
+Each platform must have exactly one ``default=True`` option (weighted flat
+unless it carries an explicit ``credit_units``), and every non-default option
+must carry an explicit ``credit_units`` weight. A ``tier`` badge is optional:
+an entry without one is reported as ``standard``. Defaults must stay in sync
+with the documented env-var fallbacks.
 
 This module is intentionally pure Python with no third-party imports so
 ``actions.py`` (also pure) can depend on it.
@@ -74,14 +66,15 @@ VISIBILITY_MODEL_TIERS = frozenset({"latest", "prior", "lite"})
 class ModelOption:
     """One selectable model for a visibility platform.
 
-    Pricing is per model: ``credit_units`` is the entry's per-probe price and
+    Credits are per model: ``credit_units`` is the entry's per-probe weight and
     is required on every non-default entry. A default entry may carry an
-    explicit price too (gemini-3.8-flash, grok-4.3); when its ``credit_units``
+    explicit weight too (gemini-3.8-flash, grok-4.3); when its ``credit_units``
     is None the flat ``DEFAULT_PROBE_CREDIT_UNITS`` applies. ``default=True``
     only sets which model runs when nothing is selected; it never sets a
-    price. ``tier`` is a generation badge (``latest``/``prior``/``lite``) that
-    drives role-keyword resolution and client grouping, never price; same-tier
-    models may be priced differently.
+    weight. ``tier`` is an optional generation badge (``latest``/``prior``/
+    ``lite``) that drives role-keyword resolution and client grouping, never
+    the weight; same-tier models may weigh differently, and an entry without a
+    badge is reported as ``standard``.
 
     ``timeout_seconds`` overrides the pipeline's per-call timeout for slow
     models (flagship + web search can exceed the 30s default); None uses the
@@ -96,55 +89,40 @@ class ModelOption:
     timeout_seconds: int | None = None
 
 
-# Every option was verified with a live citation probe through the override
-# path against this account before inclusion. The notes record the measured
-# provider cost (EUR at 0.92 per USD; promotional prices are costed at their
-# post-promotion list price so the catalog survives the promotion ending) so
-# repricing from new data is a one-line edit.
+# Every option was checked with live citation probes through the override path
+# before it was added. The notes record what the probes showed.
 # - sonar (default): runs through the Agent API as perplexity/sonar (see
-#   perplexity_agent.py); 3 probes, 15 citations each, ~6.5s,
-#   provider-reported cost USD 0.0045/probe -> flat default price.
-# - gpt-6-luna (default): 3 probes, 1-3 citations, 8-12s,
-#   USD 0.011-0.023/probe (mean 0.015; the USD 10/1k web_search call fee
-#   dominates). The model free ChatGPT serves. Flat default price.
-# - gpt-6.1-sol: 3 probes, 3-5 citations, 17-30s, USD 0.061-0.089
-#   (mean 0.073) -> 6 credits. Newest of the Sol line paid ChatGPT serves.
-# - gpt-5.6-terra: 6 citations, 18.5k tokens avg over a 50-probe run,
-#   ~EUR 0.07-0.12/probe -> 6 credits.
-# - gpt-5.4-mini: USD 0.019/probe; selectable at a 1-credit price so trend
-#   lines recorded on it can continue.
-# - grok-4.3 (default): 3 probes, 5-11 citations, 15-23s,
-#   ~USD 0.03-0.08/probe -> 6 credits. xAI bills web_search at USD 5/1k calls
-#   plus the search content it feeds back as input tokens.
-# - grok-4.7: 6 probes, 40-80 citations, 47-80s (timeout 150),
-#   7-10 web searches each; xAI-billed cost (cost_in_usd_ticks) USD
-#   0.166-0.213/probe, mean 0.19 -> 15 credits. What paid Grok serves (Expert
-#   and Heavy modes).
-# - gemini-3.8-flash (default): 3 probes, USD 0.011-0.030/probe at the
-#   post-promotion USD 1.50/7.50 rate -> 3 credits. Grounding is
-#   discretionary: it searched on 1 of 3 probes, so many answers carry no
-#   citations.
-# - gemini-4-argon: 3 probes, 1-11 citations, 24-29s (timeout 90),
-#   USD 0.036-0.072/probe at the post-promotion USD 4/20 rate plus USD 14/1k
-#   search queries -> 4 credits.
-# - gemini-3.6-flash: 13 citations, 2,429 tokens, 13.9s; at USD 1.50/7.50
-#   per M even the all-output bound is ~EUR 0.017 -> 2 credits.
-# - gemini-3.5-flash-lite: 13 citations, 1,039 tokens, 5.7s; ~EUR 0.002 ->
-#   1 credit. Lite models invoke Google Search grounding at their own
-#   discretion, so occasional zero-citation answers are expected.
+#   perplexity_agent.py); 15 citations per probe, about 6.5s.
+# - gpt-6-luna (default): 1-3 citations, 8-12s.
+# - gpt-6.2-sol: 2-7 citations, 1-2 web searches, under 20s. Same provider
+#   price per token as gpt-6.1-sol.
+# - gpt-6.1-sol: 3-5 citations, 17-30s.
+# - gpt-6.1-terra: 2-6 citations, 1-3 web searches, under 20s. About half
+#   the provider price per token of the Sol models.
+# - gpt-5.6-terra: about 6 citations and 18.5k tokens per probe.
+# - gpt-5.4-mini: the lightest OpenAI option.
+# - grok-4.3 (default): 5-11 citations, 15-23s.
+# - grok-4.7: 40-80 citations, 47-80s (timeout 150), 7-10 web searches per
+#   probe.
+# - gemini-3.8-flash (default): grounding is discretionary: it searched on 1
+#   of 3 probes, so many answers carry no citations.
+# - gemini-4-argon: 1-11 citations, 24-29s (timeout 90).
+# - gemini-3.6-flash: 13 citations, 13.9s.
+# - gemini-3.5-flash-lite: 13 citations, 5.7s. Lite models invoke Google
+#   Search grounding at their own discretion, so occasional zero-citation
+#   answers are expected.
 # Deliberately absent:
 # - sonar-pro: the Agent API has no Pro tier. perplexity_agent maps any
 #   stored sonar-pro value to perplexity/sonar.
 # - gpt-5.5, gpt-5.6-sol, gpt-5.6-luna, gpt-5.4, gpt-5.4-nano: superseded by
 #   GPT-6.
-# - gpt-6-astra: USD 10/50 per M, ChatGPT Pro's reasoning model; not added.
-# - gemini-3.7-flash, gemini-3.5-flash: deprecated by Google, which answers
-#   them with 3.8 Flash and 3.6 Flash.
-# - gemini-2.5-flash, gemini-3.1-flash-lite: unused (2.5 Flash is closed to
-#   new accounts; 3.1 Flash Lite has an announced shutdown).
-# - grok-4.20-0309-non-reasoning: older than grok-4.3 and unused (77s
-#   probes).
-# - grok-4-fast: retired by xAI, which answers the id with grok-4.3.
+# - gpt-6-astra, gpt-6.2-astra: reasoning models at several times the Sol
+#   price per token; not added.
+# - gemini-4-carbon, gemini-4-hydrogen, gemini-4-neon: not probed yet.
+# - gemini-3.7-flash, gemini-3.5-flash: superseded by 3.8 Flash and 3.6 Flash.
+# - gemini-2.5-flash, gemini-3.1-flash-lite: older generations.
+# - grok-4.20-0309-non-reasoning: older than grok-4.3 (77s probes).
+# - grok-4-fast: retired by xAI.
 # - grok-4.5, grok-4.6: superseded by grok-4.7 at the same token price.
 # - gemini pro: only gemini-3.1-pro-preview exists on the API, still preview.
 VISIBILITY_MODEL_CATALOG: Mapping[str, tuple[ModelOption, ...]] = {
@@ -153,9 +131,11 @@ VISIBILITY_MODEL_CATALOG: Mapping[str, tuple[ModelOption, ...]] = {
     ),
     "openai": (
         ModelOption(id="gpt-6-luna", label="GPT-6 Luna", default=True),
-        ModelOption(id="gpt-6.1-sol", label="GPT-6.1 Sol", tier="latest", credit_units=Decimal("6.00"), timeout_seconds=120),
-        # First prior badge = the prior role target; gpt-5.4-mini stays
-        # id-selectable behind it.
+        ModelOption(id="gpt-6.2-sol", label="GPT-6.2 Sol", tier="latest", credit_units=Decimal("6.00"), timeout_seconds=120),
+        # First prior badge = the prior role target; gpt-5.6-terra and
+        # gpt-5.4-mini stay id-selectable behind it.
+        ModelOption(id="gpt-6.1-sol", label="GPT-6.1 Sol", tier="prior", credit_units=Decimal("6.00"), timeout_seconds=120),
+        ModelOption(id="gpt-6.1-terra", label="GPT-6.1 Terra", credit_units=Decimal("3.00"), timeout_seconds=90),
         ModelOption(id="gpt-5.6-terra", label="GPT-5.6 Terra", tier="prior", credit_units=Decimal("6.00"), timeout_seconds=90),
         ModelOption(id="gpt-5.4-mini", label="GPT-5.4 mini", tier="prior", credit_units=Decimal("1.00")),
     ),

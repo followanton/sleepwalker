@@ -1338,29 +1338,50 @@ AS $$
     r.created_at,
     CASE
       WHEN r.ca_result IS NULL THEN NULL
-      WHEN NOT (r.ca_result ? 'results')
-        OR jsonb_typeof(r.ca_result->'results') <> 'array'
-        THEN r.ca_result
-      ELSE jsonb_set(
-        r.ca_result,
-        '{results}',
-        COALESCE((
-          SELECT jsonb_agg(
-            CASE
-              WHEN jsonb_typeof(result_element) = 'object' THEN
-                (result_element - 'response_text')
-                || jsonb_build_object(
-                  '__has_response',
-                  length(COALESCE(result_element->>'response_text', '')) > 0
-                )
-              ELSE result_element
-            END
-            ORDER BY result_ordinality
+      WHEN jsonb_typeof(r.ca_result) <> 'object' THEN r.ca_result
+      ELSE r.ca_result
+        -- Answer text and search traces are the heavy parts of a result, and
+        -- the dashboard needs neither. __has_response keeps the error check.
+        || CASE
+          WHEN jsonb_typeof(r.ca_result->'results') = 'array' THEN jsonb_build_object(
+            'results',
+            COALESCE((
+              SELECT jsonb_agg(
+                CASE
+                  WHEN jsonb_typeof(result_element) = 'object' THEN
+                    (result_element - 'response_text' - 'search_trace')
+                    || jsonb_build_object(
+                      '__has_response',
+                      length(COALESCE(result_element->>'response_text', '')) > 0
+                    )
+                  ELSE result_element
+                END
+                ORDER BY result_ordinality
+              )
+              FROM jsonb_array_elements(r.ca_result->'results') WITH ORDINALITY
+                AS result_items(result_element, result_ordinality)
+            ), '[]'::jsonb)
           )
-          FROM jsonb_array_elements(r.ca_result->'results') WITH ORDINALITY
-            AS result_items(result_element, result_ordinality)
-        ), '[]'::jsonb)
-      )
+          ELSE '{}'::jsonb
+        END
+        -- Each platform block repeats its results in full. Keep the block's
+        -- model and summary, leave the copies out.
+        || CASE
+          WHEN jsonb_typeof(r.ca_result->'platform_results') = 'object' THEN jsonb_build_object(
+            'platform_results',
+            COALESCE((
+              SELECT jsonb_object_agg(
+                platform_key,
+                CASE
+                  WHEN jsonb_typeof(platform_block) = 'object' THEN platform_block - 'results'
+                  ELSE platform_block
+                END
+              )
+              FROM jsonb_each(r.ca_result->'platform_results') AS platform_items(platform_key, platform_block)
+            ), '{}'::jsonb)
+          )
+          ELSE '{}'::jsonb
+        END
     END AS ca_result,
     r.overall_score,
     r.overall_band
@@ -1373,7 +1394,7 @@ AS $$
 $$;
 
 COMMENT ON FUNCTION public.get_runs_dashboard(uuid[], timestamptz) IS
-  'Authenticated dashboard run fetch that preserves RLS, strips response_text from ca_result.results, preserves result order, and adds __has_response for frontend error semantics.';
+  'Authenticated dashboard run fetch that preserves RLS. From ca_result it strips response_text and search_trace from each result (keeping result order and adding __has_response for frontend error semantics) and leaves the per-platform result copies out of platform_results.';
 
 -- ---------------------------------------------------------------------------
 -- AI Visibility queue

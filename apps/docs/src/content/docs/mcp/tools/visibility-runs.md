@@ -16,7 +16,7 @@ One probe is one prompt sent to one platform for one target entity.
 | `list_sleepwalker_visibility_models` | List selectable AI models per platform, with prices. | `runs:read` |
 | `list_sleepwalker_visibility_runs` | List direct AI Visibility runs. | `runs:read` |
 | `get_sleepwalker_visibility_run_status` | Poll one run and optionally include results. | `runs:read` |
-| `get_sleepwalker_prompt_response` | Fetch one probe's full response and citations. | `runs:read` |
+| `get_sleepwalker_prompt_response` | Fetch one probe's full response, citations and search trace. | `runs:read` |
 
 ## create_sleepwalker_visibility_run
 
@@ -34,8 +34,8 @@ just prompt ideas.
 | `models` | object | No | Model per platform for matrix mode, for example `{"openai": "latest"}`. See [Model selection](#model-selection). |
 | `probes` | object[] | Conditional | Explicit probe rows. Each one can set `model`. |
 | `competitors` | string[] | No | Competitor names to detect. |
-| `language` | string | No | ISO 639-1 output language. Defaults to `en`. Use `et` for Estonian. |
-| `country` | string | No | ISO 3166-1 market. Defaults to `US`. Use `EE` for Estonia. |
+| `language` | string | No | ISO 639-1 output language. Defaults to `en`. Use `de` for German. |
+| `country` | string | No | ISO 3166-1 market. Defaults to `US`. Use `DE` for Germany. |
 | `idempotency_key` | string | No | Retry-safe key. |
 
 Send either:
@@ -100,7 +100,7 @@ quote a cost. Invalid selections fail before any credits are reserved.
 ```json
 {
   "visibility_run": {
-    "run_id": "6a75b22b-...",
+    "run_id": "22222222-...",
     "status": "queued",
     "estimated_credits": "20.00",
     "reserved_credits": "20.00",
@@ -115,7 +115,7 @@ quote a cost. Invalid selections fail before any credits are reserved.
     "type": "poll_status",
     "tool": "get_sleepwalker_visibility_run_status",
     "arguments": {
-      "run_id": "6a75b22b-...",
+      "run_id": "22222222-...",
       "include_probes": true,
       "include_results": false
     },
@@ -214,7 +214,7 @@ Create an AI Visibility run for Acme Outdoor with these prompts on every availab
 ```
 
 ```text
-Cancel visibility run 6a75b22b, I picked the wrong model.
+Cancel visibility run 22222222, I picked the wrong model.
 ```
 
 ```text

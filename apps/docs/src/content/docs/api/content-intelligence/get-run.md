@@ -43,7 +43,7 @@ full saved test report in the console.
 ## Example request
 
 ```bash
-curl -s "http://localhost:8000/v1/content-intelligence/runs/414cee1a-0000-0000-0000-000000000000?include_result=true" \
+curl -s "http://localhost:8000/v1/content-intelligence/runs/33333333-0000-0000-0000-000000000000?include_result=true" \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
@@ -57,7 +57,7 @@ import requests
 API = os.environ.get("SLEEPWALKER_API_BASE_URL", "http://localhost:8000")
 HEADERS = {"Authorization": f"Bearer {os.environ['SLEEPWALKER_API_KEY']}"}
 
-run_id = "414cee1a-0000-0000-0000-000000000000"
+run_id = "33333333-0000-0000-0000-000000000000"
 resp = requests.get(
     f"{API}/v1/content-intelligence/runs/{run_id}",
     headers=HEADERS,
@@ -69,7 +69,7 @@ print(resp.json())
 
 ```javascript title="JavaScript"
 const API = process.env.SLEEPWALKER_API_BASE_URL ?? "http://localhost:8000";
-const runId = "414cee1a-0000-0000-0000-000000000000";
+const runId = "33333333-0000-0000-0000-000000000000";
 const resp = await fetch(
   `${API}/v1/content-intelligence/runs/${runId}?include_result=true`,
   { headers: { Authorization: `Bearer ${process.env.SLEEPWALKER_API_KEY}` } },
@@ -82,7 +82,7 @@ console.log(data);
 
 ```json
 {
-  "run_id": "414cee1a-...",
+  "run_id": "33333333-...",
   "action_decision_id": "9c2d4e6f-...",
   "test_id": null,
   "status": "completed",

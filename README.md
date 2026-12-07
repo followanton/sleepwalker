@@ -85,7 +85,7 @@ MCP client ---stdio---> sleepwalker_mcp.py ---> AI providers, public pages
 
 | Part | Folder | What it is |
 |---|---|---|
-| Engine | [`apps/engine`](apps/engine) | FastAPI API, worker, scheduler endpoint and MCP server (Python 3.12 and uv) |
+| Engine | [`apps/engine`](apps/engine) | FastAPI API, worker, scheduler endpoint and MCP server. Python 3.11 or newer (tested on 3.12), with uv |
 | Console | [`apps/console`](apps/console) | Vue web app, served as static files |
 | Docs | [`apps/docs`](apps/docs) | Astro and Starlight docs site |
 | Database | [`supabase`](supabase) | Supabase settings, the schema migration and seed data |
@@ -94,14 +94,17 @@ MCP client ---stdio---> sleepwalker_mcp.py ---> AI providers, public pages
 | MCP | [`mcp`](mcp) | MCP server guide, registry entry and tool catalog |
 | Examples | [`examples`](examples) | API and MCP examples |
 
-The engine, worker and MCP server share one image
-(`ghcr.io/followanton/sleepwalker-engine`); the console has its own
-(`ghcr.io/followanton/sleepwalker-console`).
+The engine, worker and MCP server share one image, and the console has its
+own. The images are not published to a registry yet. Docker Compose builds
+them on your machine and tags them `ghcr.io/followanton/sleepwalker-engine`
+and `ghcr.io/followanton/sleepwalker-console`.
 
 ## Local mode quickstart
 
 You need Git, [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and API keys for OpenAI and Perplexity. Install the server once:
+and API keys for OpenAI and Perplexity. Local mode is tested on Apple silicon
+Macs and Linux. On an Intel Mac, uv has to build one dependency from source,
+which needs a Rust toolchain. Install the server once:
 
 ```bash
 git clone https://github.com/followanton/sleepwalker.git
@@ -119,16 +122,17 @@ claude mcp add sleepwalker --scope user \
 ```
 
 Ask your agent, for example: "Check whether ChatGPT and Perplexity mention Acme
-Outdoor when asked for the best waterproof hiking jackets." For Claude Desktop,
-Cursor, the settings and the limits, see
+Outdoor (https://www.example.com) when asked for the best waterproof hiking
+jackets." For Claude Desktop, Cursor, the settings and the limits, see
 [Local mode](apps/docs/src/content/docs/mcp/local.md).
 
 ## Full app quickstart
 
 This quickstart runs everything on your own computer, for you alone. You need
 Docker with Docker Compose v2, the
-[Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started),
-Git, openssl, and API keys for OpenAI and Perplexity. Run every command from
+[Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started)
+2.84 or newer, Git, openssl, and API keys for OpenAI and Perplexity. The setup
+step is a bash script, so you need macOS, Linux or WSL. Run every command from
 the root of the repository.
 
 ```bash
@@ -153,6 +157,14 @@ Then start Sleepwalker:
 ```bash
 docker compose -f deploy/compose/docker-compose.yml up --build
 ```
+
+To check that the engine is up, run this in a second terminal:
+
+```bash
+curl -s http://localhost:8000/health
+```
+
+A running engine answers with JSON in which `status` is `healthy`.
 
 Open http://localhost:3000 and create an account. Email confirmation is off
 on the local stack, and any email Supabase sends lands in the mail catcher at
@@ -228,6 +240,14 @@ curl -s http://localhost:8000/v1/visibility/runs \
   }'
 ```
 
+The response contains a `run_id`. Use it to read the run. Repeat the request
+until `status` is no longer `queued` or `running`:
+
+```bash
+curl -s "http://localhost:8000/v1/visibility/runs/<run_id>?include_results=true" \
+  -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
+```
+
 **MCP.** For local mode, see the
 [local mode quickstart](#local-mode-quickstart). In the full app, start the
 `mcp` profile, create a bearer token on the MCP page of the console, and
@@ -235,12 +255,11 @@ connect your client to `http://localhost:8002/mcp`. Hosted
 connectors that use OAuth need a public HTTPS address. See the
 [MCP server guide](mcp/README.md).
 
-**CLI.** Point the CLI at your engine with `SLEEPWALKER_API_BASE_URL` and use
-the same API key:
+**CLI.** CLI 0.5.0 or newer talks to `http://localhost:8000` by default. It
+uses the same API key:
 
 ```bash
 npm install -g @sleepwalkerai/cli
-export SLEEPWALKER_API_BASE_URL=http://localhost:8000
 sleepwalker doctor
 sleepwalker visibility run https://www.example.com \
   --brand "Acme Outdoor" \
@@ -249,8 +268,9 @@ sleepwalker visibility run https://www.example.com \
   --watch
 ```
 
-The CLI accepts plain `http://` addresses only for `localhost` and loopback
-addresses, so use `https://` for a remote engine. See the
+For an engine somewhere else, set `SLEEPWALKER_API_BASE_URL` to its address.
+The CLI accepts plain `http://` only for `localhost` and loopback addresses,
+so use `https://` for a remote engine. See the
 [CLI README](packages/cli/README.md) for every command.
 
 ### Free page export

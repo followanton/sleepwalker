@@ -69,7 +69,7 @@ Status and result tools return compact data by default.
 | Tool | Flag | Use when |
 |---|---|---|
 | `get_sleepwalker_visibility_run_status` | `include_probes` | You need the status of each probe. |
-| `get_sleepwalker_visibility_run_status` | `include_results` | You need the available probe results. |
+| `get_sleepwalker_visibility_run_status` | `include_results` | You need the available probe results, with their citations and search traces. |
 | `get_sleepwalker_content_run_status` | `include_result` | You need the full Content Intelligence result. |
 
 Use include flags on purpose. Large payloads are harder for MCP clients to
@@ -82,7 +82,8 @@ responses with `get_sleepwalker_prompt_response`.
 
 This is the preferred way to read a large run: one answer at a time instead of
 the full `include_results` payload. The response includes the model that
-answered, the full text (capped) and the citations.
+answered, the full text (capped), the citations and the
+[search trace](../../workflows/ai-visibility.md#search-traces).
 
 | Input | Type | Notes |
 |---|---|---|
@@ -92,6 +93,7 @@ answered, the full text (capped) and the citations.
 | `prompt_index` | integer | Fetch by prompt position. |
 | `max_chars` | integer | 1 to 25,000. |
 | `offset` | integer | Continue long text from an offset. |
+| `include_citations` | boolean | Defaults to true. When false, the citations and the pages in `search_trace` are left out, and only their counts are returned. |
 
 ## Example prompts
 

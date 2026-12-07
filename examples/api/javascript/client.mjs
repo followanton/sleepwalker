@@ -8,6 +8,9 @@
 // It handles auth, errors, run polling, and cursor pagination so your
 // own code does not have to.
 
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
 const TERMINAL = new Set(["completed", "partially_completed", "failed", "cancelled"]);
 
 export class SleepwalkerError extends Error {
@@ -97,8 +100,21 @@ export class SleepwalkerClient {
   }
 }
 
+// True when Node was started with this file (node client.mjs), not when
+// another file imports it. Comparing file URLs works for paths with spaces,
+// and the real path covers a path that goes through a symlink.
+function isMainModule() {
+  const script = process.argv[1];
+  if (!script) return false;
+  try {
+    return [script, realpathSync(script)].some((path) => pathToFileURL(path).href === import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
 // Example
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainModule()) {
   const sw = new SleepwalkerClient();
   const run = await sw.createVisibilityRun({
     url: "https://www.example.com",

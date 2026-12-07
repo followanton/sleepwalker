@@ -43,7 +43,7 @@ Large runs serialize to hundreds of kilobytes with `include_results`; page them 
 ## Example request
 
 ```bash
-curl -s "http://localhost:8000/v1/visibility/runs/6a75b22b-0000-0000-0000-000000000000?include_probes=true&include_results=true" \
+curl -s "http://localhost:8000/v1/visibility/runs/22222222-0000-0000-0000-000000000000?include_probes=true&include_results=true" \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
@@ -57,7 +57,7 @@ import requests
 API = os.environ.get("SLEEPWALKER_API_BASE_URL", "http://localhost:8000")
 HEADERS = {"Authorization": f"Bearer {os.environ['SLEEPWALKER_API_KEY']}"}
 
-run_id = "6a75b22b-0000-0000-0000-000000000000"
+run_id = "22222222-0000-0000-0000-000000000000"
 resp = requests.get(
     f"{API}/v1/visibility/runs/{run_id}",
     headers=HEADERS,
@@ -69,7 +69,7 @@ print(resp.json())
 
 ```javascript title="JavaScript"
 const API = process.env.SLEEPWALKER_API_BASE_URL ?? "http://localhost:8000";
-const runId = "6a75b22b-0000-0000-0000-000000000000";
+const runId = "22222222-0000-0000-0000-000000000000";
 const resp = await fetch(
   `${API}/v1/visibility/runs/${runId}?include_probes=true&include_results=true`,
   { headers: { Authorization: `Bearer ${process.env.SLEEPWALKER_API_KEY}` } },
@@ -82,7 +82,7 @@ console.log(data);
 
 ```json
 {
-  "run_id": "6a75b22b-...",
+  "run_id": "22222222-...",
   "action_decision_id": "9c2d4e6f-...",
   "status": "completed",
   "source": "api",
@@ -110,7 +110,40 @@ console.log(data);
     "citation_mentions": 1
   },
   "ca_result": {
-    "platforms": {}
+    "results": [
+      {
+        "prompt": "What are the best waterproof hiking jackets?",
+        "platform": "perplexity",
+        "model": "sonar",
+        "response_text": "Acme Outdoor's Ridge jacket is a frequent pick for wet hikes...",
+        "citations": ["https://www.example.com/jackets/ridge"],
+        "mentioned": true,
+        "error": null,
+        "search_trace": {
+          "version": 1,
+          "status": "reported",
+          "searches": [
+            {
+              "queries": ["best waterproof hiking jackets"],
+              "sources": [{ "url": "https://www.example.com/jackets/ridge", "title": "Ridge jacket" }]
+            }
+          ],
+          "opened_pages": [],
+          "search_count": 1,
+          "query_count": 1,
+          "source_count": 1,
+          "opened_page_count": 0,
+          "sources_reported": true,
+          "truncated": false
+        }
+      }
+    ],
+    "results_total": 4,
+    "results_offset": 0,
+    "results_returned": 4,
+    "platform_results": {
+      "perplexity": { "model": "sonar", "summary": { "mention_rate": 50 }, "results": [] }
+    }
   },
   "probes": [
     {
@@ -121,6 +154,10 @@ console.log(data);
   ]
 }
 ```
+
+The example is shortened: `ca_result.results` shows one of the four answers,
+and `platform_results` repeats each platform's answers in its own `results`
+list, which is left empty here.
 
 ## Summary counts
 
@@ -133,6 +170,16 @@ console.log(data);
 | `citation_mentions` | Number of successful probe responses where the target entity, URL, or domain appeared in cited sources. |
 
 Probe counters are reported separately so a zero-mention run can be distinguished from a run that failed to execute.
+
+## Search traces
+
+With `include_results=true`, each result in `ca_result.results` has a
+`search_trace`: the web searches the platform reported before it answered,
+with their queries and the pages they returned. The copies of the answers
+under `ca_result.platform_results` leave it out. A result has none when the
+call to the platform failed or the answer was recorded before Sleepwalker kept
+search traces. See
+[Search traces](../../workflows/ai-visibility.md#search-traces).
 
 ## Polling pattern
 

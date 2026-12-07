@@ -96,13 +96,16 @@ class TestModelCatalog:
         assert ac_query._get_grok_model() == default_model_for_platform("grok")
         assert ac_query._get_gemini_model() == default_model_for_platform("gemini")
 
-    def test_every_non_default_entry_has_tier_badge_and_explicit_price(self):
+    def test_every_non_default_entry_has_an_explicit_price_and_a_valid_badge(self):
         for platform, options in VISIBILITY_MODEL_CATALOG.items():
             for option in options:
                 if not option.default:
-                    assert option.tier in VISIBILITY_MODEL_TIERS, (
-                        f"{platform}:{option.id} needs a tier badge"
-                    )
+                    # A badge is optional (an entry without one is reported
+                    # as "standard"), but a badge that is set must be known.
+                    if option.tier is not None:
+                        assert option.tier in VISIBILITY_MODEL_TIERS, (
+                            f"{platform}:{option.id} has an unknown tier badge"
+                        )
                     assert option.credit_units is not None, (
                         f"{platform}:{option.id} needs an explicit credit_units price"
                     )
@@ -119,18 +122,19 @@ class TestModelCatalog:
     def test_first_tiered_entry_designates_the_role(self):
         """Tiers may be shared; catalog order picks the role target.
 
-        openai encodes the live case: gpt-5.6-terra and gpt-5.4-mini both
-        carry tier prior, and the keyword must resolve to Terra (first) while
-        gpt-5.4-mini stays selectable by id at its own price.
+        openai encodes the live case: gpt-6.1-sol, gpt-5.6-terra and
+        gpt-5.4-mini all carry tier prior, and the keyword must resolve to
+        gpt-6.1-sol (first) while the others stay selectable by id at their
+        own price.
         """
         prior_entries = [
             option.id
             for option in VISIBILITY_MODEL_CATALOG["openai"]
             if option.tier == "prior"
         ]
-        assert prior_entries == ["gpt-5.6-terra", "gpt-5.4-mini"]
-        assert role_models_for_platform("openai")["prior"] == "gpt-5.6-terra"
-        assert resolve_model_role("openai", "prior") == "gpt-5.6-terra"
+        assert prior_entries == ["gpt-6.1-sol", "gpt-5.6-terra", "gpt-5.4-mini"]
+        assert role_models_for_platform("openai")["prior"] == "gpt-6.1-sol"
+        assert resolve_model_role("openai", "prior") == "gpt-6.1-sol"
 
     def test_role_table_is_total_with_sharing_allowed(self):
         for platform in VISIBILITY_MODEL_CATALOG:
@@ -145,7 +149,7 @@ class TestModelCatalog:
             "default": "sonar", "latest": "sonar", "prior": "sonar",
         }
         assert role_models_for_platform("openai") == {
-            "default": "gpt-6-luna", "latest": "gpt-6.1-sol", "prior": "gpt-5.6-terra",
+            "default": "gpt-6-luna", "latest": "gpt-6.2-sol", "prior": "gpt-6.1-sol",
         }
         assert role_models_for_platform("grok") == {
             "default": "grok-4.3", "latest": "grok-4.7", "prior": "grok-4.3",
@@ -155,7 +159,7 @@ class TestModelCatalog:
         }
 
     def test_resolve_model_role(self):
-        assert resolve_model_role("openai", "latest") == "gpt-6.1-sol"
+        assert resolve_model_role("openai", "latest") == "gpt-6.2-sol"
         assert resolve_model_role("perplexity", "prior") == "sonar"
         assert resolve_model_role("gemini", "latest") == "gemini-4-argon"
         # Non-role values pass through untouched, valid or not, including
@@ -219,7 +223,7 @@ class TestModelCatalog:
                         else DEFAULT_ACTION_LIMITS.credit_units_per_visibility_probe
                     )
                 else:
-                    assert option["tier"] in VISIBILITY_MODEL_TIERS
+                    assert option["tier"] in VISIBILITY_MODEL_TIERS | {"standard"}
                     # The payload price must equal the catalog entry's
                     # explicit per-model price.
                     assert option["credits_per_probe"] == str(
@@ -257,7 +261,7 @@ class TestMatrixModelsExpansion:
         # Keywords resolve to concrete ids before storage; matching is
         # case-insensitive like platform names. Perplexity has no separate
         # latest model, so its keyword resolves to the default.
-        assert by_platform == {"perplexity": "sonar", "openai": "gpt-6.1-sol"}
+        assert by_platform == {"perplexity": "sonar", "openai": "gpt-6.2-sol"}
 
     def test_role_keyword_resolving_to_default_prices_flat(self):
         # "prior" on perplexity falls back to the default model, so the probe
@@ -581,7 +585,7 @@ class TestQueryCitationsModelOverride:
 
 
 class TestGeminiProviderMetadata:
-    def test_gemini_metadata_extracts_usage_and_search_queries(self):
+    def test_gemini_metadata_extracts_usage_and_search_counts(self):
         usage = SimpleNamespace(
             prompt_token_count=100,
             candidates_token_count=50,
@@ -607,8 +611,9 @@ class TestGeminiProviderMetadata:
             "thoughts_token_count": 25,
             "tool_use_prompt_token_count": 7,
         }
+        # Counts only: the query text belongs to the search trace, which
+        # GEMINI_SEARCH_TRACE controls.
         assert ac_query._gemini_grounding_metadata(candidates) == {
-            "web_search_queries": ["best ai visibility tools", "sleepwalker ai"],
             "web_search_query_count": 2,
             "grounding_chunk_count": 3,
         }
@@ -733,9 +738,9 @@ class TestEnginePlumbing:
             },
             "ai_citations",
         )
-        # 2 prompts x (perplexity default 1 + openai latest = gpt-6.1-sol 6)
+        # 2 prompts x (perplexity default 1 + openai latest = gpt-6.2-sol 6)
         assert tiered["estimated_credits"] == Decimal("14.00")
-        assert tiered["requested_work"]["models"] == {"openai": "gpt-6.1-sol"}
+        assert tiered["requested_work"]["models"] == {"openai": "gpt-6.2-sol"}
 
         flat = engine_service._managed_run_credit_plan(
             {
@@ -810,11 +815,19 @@ class TestEnginePlumbing:
             "credits_per_probe": "1.00",
         }]
         assert {
-            "id": "gpt-6.1-sol",
-            "label": "GPT-6.1 Sol",
+            "id": "gpt-6.2-sol",
+            "label": "GPT-6.2 Sol",
             "default": False,
             "tier": "latest",
             "credits_per_probe": "6.00",
+        } in platforms["openai"]
+        # A model without a badge is reported as "standard" at its own weight.
+        assert {
+            "id": "gpt-6.1-terra",
+            "label": "GPT-6.1 Terra",
+            "default": False,
+            "tier": "standard",
+            "credits_per_probe": "3.00",
         } in platforms["openai"]
         roles = resp.json()["roles"]
         assert set(roles) == set(VISIBILITY_PLATFORMS)

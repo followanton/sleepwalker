@@ -36,12 +36,13 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from local_views import (
     _build_visibility_ca_result,
     _merge_visibility_result_probe_metadata,
 )
+from sleepwalker.storable import storable_text
 
 try:  # POSIX
     import fcntl
@@ -256,6 +257,28 @@ def utc_now() -> str:
     """Current time as an ISO 8601 UTC string. All timestamps use this format, so they sort as text."""
 
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _storable_parameters(parameters: Any) -> Any:
+    if isinstance(parameters, Mapping):
+        return {key: storable_text(value) if isinstance(value, str) else value for key, value in parameters.items()}
+    if isinstance(parameters, (list, tuple)):
+        return [storable_text(value) if isinstance(value, str) else value for value in parameters]
+    return parameters
+
+
+class _StorableConnection(sqlite3.Connection):
+    """SQLite connection that makes every text parameter storable.
+
+    A lone surrogate cannot be encoded as UTF-8, so binding one would fail
+    and the write would be lost (see sleepwalker/storable.py).
+    """
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return super().execute(sql, _storable_parameters(parameters))
+
+    def executemany(self, sql: str, seq_of_parameters: Any, /) -> sqlite3.Cursor:
+        return super().executemany(sql, (_storable_parameters(item) for item in seq_of_parameters))
 
 
 def _dumps(value: Any) -> str:
@@ -526,6 +549,7 @@ class LocalStore:
             timeout=BUSY_TIMEOUT_SECONDS,
             isolation_level=None,
             check_same_thread=False,
+            factory=_StorableConnection,
         )
         conn.row_factory = sqlite3.Row
         return conn

@@ -38,7 +38,7 @@ The same scope that can queue a run can stop one. Read-only keys cannot cancel.
 ## Example request
 
 ```bash
-curl -s -X POST http://localhost:8000/v1/visibility/runs/6a75b22b-.../cancel \
+curl -s -X POST http://localhost:8000/v1/visibility/runs/22222222-.../cancel \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
@@ -46,7 +46,7 @@ curl -s -X POST http://localhost:8000/v1/visibility/runs/6a75b22b-.../cancel \
 
 ```json
 {
-  "run_id": "6a75b22b-...",
+  "run_id": "22222222-...",
   "status": "partially_completed",
   "already_terminal": false,
   "cancelled_now": 31,

@@ -544,6 +544,7 @@
                                 <li v-for="(cit, ci) in r.citations" :key="ci" v-html="highlightMentions(truncateCitation(cit), activeAcCaResult?.brand_name || '', activeAcCaResult?.url || '', activeAcCaResult?.domain || '', true)"></li>
                               </ul>
                             </div>
+                            <SearchTracePanel v-if="!acIsErrored(r)" :trace="r.search_trace" :platform-label="acPlatformLabel(r)" :tracked-url="activeAcCaResult?.url || ''" :tracked-domain="activeAcCaResult?.domain || ''" />
                           </div>
                           </div>
                         </div>
@@ -597,6 +598,7 @@
                                 <li v-for="(cit, ci) in r.citations" :key="ci" v-html="highlightMentions(truncateCitation(cit), activeAcCaResult?.brand_name || '', activeAcCaResult?.url || '', activeAcCaResult?.domain || '', true)"></li>
                               </ul>
                             </div>
+                            <SearchTracePanel v-if="!acIsErrored(r)" :trace="r.search_trace" :platform-label="acPlatformLabel(r)" :tracked-url="activeAcCaResult?.url || ''" :tracked-domain="activeAcCaResult?.domain || ''" />
                           </div>
                           </div>
                         </div>
@@ -651,6 +653,7 @@
                                 <li v-for="(cit, ci) in r.citations" :key="ci" v-html="highlightMentions(truncateCitation(cit), activeAcCaResult?.brand_name || '', activeAcCaResult?.url || '', activeAcCaResult?.domain || '', true)"></li>
                               </ul>
                             </div>
+                            <SearchTracePanel v-if="!acIsErrored(r)" :trace="r.search_trace" :platform-label="acPlatformLabel(r)" :tracked-url="activeAcCaResult?.url || ''" :tracked-domain="activeAcCaResult?.domain || ''" />
                           </div>
                           </div>
                         </div>
@@ -704,6 +707,7 @@
                                 <li v-for="(cit, ci) in r.citations" :key="ci" v-html="highlightMentions(truncateCitation(cit), activeAcCaResult?.brand_name || '', activeAcCaResult?.url || '', activeAcCaResult?.domain || '', true)"></li>
                               </ul>
                             </div>
+                            <SearchTracePanel v-if="!acIsErrored(r)" :trace="r.search_trace" :platform-label="acPlatformLabel(r)" :tracked-url="activeAcCaResult?.url || ''" :tracked-domain="activeAcCaResult?.domain || ''" />
                           </div>
                           </div>
                         </div>
@@ -768,6 +772,7 @@
                               <li v-for="(cit, ci) in r.citations" :key="ci" v-html="highlightMentions(truncateCitation(cit), activeAcCaResult?.brand_name || '', activeAcCaResult?.url || '', activeAcCaResult?.domain || '', true)"></li>
                             </ul>
                           </div>
+                          <SearchTracePanel v-if="!acIsErrored(r)" :trace="r.search_trace" :platform-label="acPlatformLabel(r)" :tracked-url="activeAcCaResult?.url || ''" :tracked-domain="activeAcCaResult?.domain || ''" />
                         </div>
                         </div>
                       </div>
@@ -1214,6 +1219,7 @@ import WelcomeScreen from '@/components/WelcomeScreen.vue'
 import InfrastructureOnboarding from '@/components/onboarding/InfrastructureOnboarding.vue'
 import CreateForm from '@/components/CreateForm.vue'
 import AnimatedNumber from '@/components/AnimatedNumber.vue'
+import SearchTracePanel from '@/components/SearchTracePanel.vue'
 import ActivityLogs from '@/components/console/ActivityLogs.vue'
 import UsagePanel from '@/components/console/UsagePanel.vue'
 import McpAccessPanel from '@/components/access/McpAccessPanel.vue'
@@ -1534,8 +1540,8 @@ const MAX_ACTIVE_USER_RUNS = 3
 const ACTIVE_RUN_LIMIT_MESSAGE = 'Please wait for one of your runs to finish.'
 // Single shared timer so rapidly-stacked toasts don't hide each other early.
 // Every call to setNotification() cancels the previous hide before scheduling
-// a new one: prevents the race where a 2s "Starting run..." toast hides the
-// 5s "Monthly run limit reached..." error that replaced it mid-flight.
+// a new one: prevents the race where a 2s "Starting run..." toast hides a
+// 5s error message that replaced it mid-flight.
 let toastTimerId: ReturnType<typeof setTimeout> | null = null
 function setNotification(message: string, durationMs = 3000) {
   if (toastTimerId !== null) clearTimeout(toastTimerId)

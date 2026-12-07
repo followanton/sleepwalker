@@ -14,6 +14,9 @@ export function createApiClient({ env = process.env, fetchImpl = globalThis.fetc
     throw new Error("This Node.js runtime does not expose fetch. Use Node 18.17 or newer.");
   }
   const config = readConfig(env);
+  // getApiBaseUrl validates the address and throws for a refused one, such
+  // as plain http to another machine. No client exists for an unchecked
+  // address, so no request and no API key can go to it.
   const baseUrl = getApiBaseUrl(env, config);
   const apiKey = getApiKey(env, config);
   const apiKeySource = getApiKeySource(env, config).source;

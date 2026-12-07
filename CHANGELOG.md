@@ -33,6 +33,15 @@ The first release of Sleepwalker as a self-hosted app.
 - Email alerts for saved tests through any SMTP server.
 - HS256 verification of Supabase access tokens, for the local stack and for
   projects without asymmetric signing keys.
+- Local mode: the MCP server runs on your computer over stdio with your own
+  provider keys and a SQLite file, without Docker, a database or an account.
+- Search traces: AI Visibility answers keep the web searches the platform
+  reported, with their queries and the pages they returned, for ChatGPT,
+  Perplexity and Grok, and for Gemini with `GEMINI_SEARCH_TRACE=true`. The
+  API, MCP tools, local mode and console show them.
+- Two OpenAI models: GPT-6.2 Sol is the new `latest` model (6 credits per
+  probe) and GPT-6.1 Terra is selectable at 3 credits. GPT-6.1 Sol moves to
+  `prior`.
 
 #### Security
 
@@ -57,6 +66,12 @@ The first release of Sleepwalker as a self-hosted app.
   limits sign-in attempts per account and client address, and fetches client
   metadata documents only from public addresses on port 443.
 - An API key without scopes is read-only.
+- Text that cannot be stored, a NUL character or half of an emoji pair, is
+  cleaned before it is saved or returned, so one such character in an AI
+  answer cannot make a probe run again or lose a saved-test run.
+- Page addresses in search traces lose any user name or password, and the MCP
+  tools describe search queries and page titles as untrusted text from the
+  web.
 - CI pins every action to a commit, verifies the gitleaks download against its
   release checksums, and checks commit authors and messages.
 
@@ -64,7 +79,18 @@ The first release of Sleepwalker as a self-hosted app.
 
 Changes to `@sleepwalkerai/cli` and the earlier developer docs, by date.
 
-### Unreleased
+### 0.5.0 (unreleased)
+
+#### Changed
+- The CLI talks to an engine at `http://localhost:8000` when no address is
+  set, instead of the former hosted API. Set `SLEEPWALKER_API_BASE_URL` or run
+  `sleepwalker config set api-base-url <url>` for an engine on another machine.
+- Every engine address is checked the same way, whether it comes from
+  `config set`, the environment variable or the config file: only `https://`,
+  or plain `http://` for localhost and loopback addresses. A refused address
+  stops the command before any request is sent.
+- Help, `init` and the README describe a self-hosted engine and your own
+  console.
 
 #### Added
 - The npm package now includes the MIT `LICENSE` file.

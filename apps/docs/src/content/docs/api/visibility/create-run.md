@@ -63,7 +63,7 @@ Every platform runs its default model unless you select another one. List the se
 
 Model values accept a catalog model id or one of the role keywords `default`, `latest`, `prior` (case-insensitive). Keywords resolve to the platform's current model for that role at creation time: `"models": {"openai": "latest"}` always means the newest OpenAI model in the catalog, and the probe records the concrete model it ran on. The price follows the resolved model, including when a keyword resolves to the platform default.
 
-Every model has its own per-probe price based on what it costs to run (platform defaults range from 1 to 6 credits): a premium flagship costs more than a budget model, and two models in the same tier can differ. [List visibility models](list-models.md) returns the exact `credits_per_probe` for every option; always price a run from that endpoint rather than assuming a fixed tier rate. Requests fail with `400` before any credits are reserved when the selection is invalid:
+Every model has its own per-probe weight in credits (platform defaults range from 1 to 6 credits): a heavy flagship uses more credits than a light model, and two models in the same tier can differ. [List visibility models](list-models.md) returns the exact `credits_per_probe` for every option; always price a run from that endpoint rather than assuming a fixed tier rate. Requests fail with `400` before any credits are reserved when the selection is invalid:
 
 | Error | Meaning |
 |---|---|
@@ -198,7 +198,7 @@ curl -s http://localhost:8000/v1/visibility/runs \
 ```json
 {
   "action_decision_id": "9c2d4e6f-...",
-  "run_id": "6a75b22b-...",
+  "run_id": "22222222-...",
   "status": "queued",
   "estimated_credits": "4.00",
   "reserved_credits": "4.00",

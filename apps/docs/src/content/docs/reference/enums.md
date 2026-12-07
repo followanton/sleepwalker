@@ -87,10 +87,10 @@ Use ISO-style codes:
 
 | Field | Format | Example |
 |---|---|---|
-| `language` | ISO 639-1 language code, lower-case preferred | `en`, `nl`, `de`, `et` |
-| `country` | ISO 3166-1 alpha-2 country code, upper-case preferred | `US`, `NL`, `DE`, `EE` |
+| `language` | ISO 639-1 language code, lower-case preferred | `en`, `nl`, `de` |
+| `country` | ISO 3166-1 alpha-2 country code, upper-case preferred | `US`, `NL`, `DE` |
 
 AI Visibility and persisted Content Intelligence run creation normalize these
 values. One-off endpoints can echo the supplied value, so integrations should
-send canonical casing instead of relying on normalization. Use `et` with `EE`
-for Estonian-language checks focused on the Estonian market.
+send canonical casing instead of relying on normalization. Use `de` with `DE`
+for German-language checks focused on the German market.

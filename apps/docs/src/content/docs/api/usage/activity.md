@@ -73,9 +73,9 @@ console.log(data);
 {
   "items": [
     {
-      "activity_id": "visibility_run:6a75b22b-...",
+      "activity_id": "visibility_run:22222222-...",
       "kind": "visibility_run",
-      "run_id": "6a75b22b-...",
+      "run_id": "22222222-...",
       "status": "completed",
       "source": "api",
       "created_at": "2026-06-10T12:30:00Z",
@@ -94,8 +94,8 @@ console.log(data);
         "overall_band": "Good",
         "settled_credits": "4.00"
       },
-      "detail_endpoint": "/v1/visibility/runs/6a75b22b-...",
-      "result_endpoint": "/v1/visibility/runs/6a75b22b-...?include_probes=true&include_results=true"
+      "detail_endpoint": "/v1/visibility/runs/22222222-...",
+      "result_endpoint": "/v1/visibility/runs/22222222-...?include_probes=true&include_results=true"
     }
   ],
   "limit": 10,

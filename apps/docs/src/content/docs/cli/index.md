@@ -29,28 +29,44 @@ The CLI needs Node.js 18.17 or newer.
 
 ## Point the CLI at your instance
 
-Set the API base URL to your engine. The CLI's built-in default is the former
-hosted API, which no longer runs, so always set it.
+With no setting, the CLI talks to `http://localhost:8000`, the engine address
+of a default install. On the machine that runs the engine, you have nothing to
+set.
 
-For a shell or a CI job:
+For an engine on another machine, set its address. For a shell or a CI job:
 
 ```bash
-export SLEEPWALKER_API_BASE_URL=http://localhost:8000
+export SLEEPWALKER_API_BASE_URL=https://engine.example.com
 ```
 
 Or store it in the local CLI config:
 
 ```bash
-sleepwalker config set api-base-url http://localhost:8000
+sleepwalker config set api-base-url https://engine.example.com
 sleepwalker config show
 ```
 
-`config set` only accepts `http://` for `localhost` and loopback addresses. Use
-`https://` for a remote engine. The environment variable wins over the stored
-value. Remove the stored value with `sleepwalker config clear api-base-url`.
+The environment variable wins over the stored value. `config show` prints the
+address in use and where it comes from. Remove the stored value with
+`sleepwalker config clear api-base-url`.
 
-Some help texts inside the CLI still mention the former hosted service. Your
-console takes its place.
+The CLI checks every address the same way, whether it comes from `config set`,
+from the environment variable or from the config file:
+
+- The address must start with `https://` or `http://`.
+- Plain `http://` works only for `localhost` and loopback addresses, such as
+  `127.0.0.1` and `[::1]`. Use `https://` for a remote engine, so the API key
+  never crosses a network unencrypted.
+- If the address breaks the rule, the CLI stops with an error and sends no
+  request. `sleepwalker doctor` reports it as a failed check.
+
+Give the address without a path. The CLI calls `/v1/...` at the root of that
+host.
+
+Version 0.5.0 changed the default address to `http://localhost:8000`. An
+address that an earlier version stored still wins over the default. To check
+it, run `sleepwalker config show`. To remove it, run
+`sleepwalker config clear api-base-url`.
 
 ## Authentication
 
@@ -78,7 +94,7 @@ output. Never commit it.
 
 | Variable | Purpose |
 |---|---|
-| `SLEEPWALKER_API_BASE_URL` | Engine address, for example `http://localhost:8000`. |
+| `SLEEPWALKER_API_BASE_URL` | Engine address. Defaults to `http://localhost:8000`. Plain `http://` works only for `localhost` and loopback addresses. |
 | `SLEEPWALKER_API_KEY` | API key for authenticated requests. |
 | `SLEEPWALKER_CONFIG_DIR` | Local config directory. Defaults to `~/.sleepwalker`. Useful for tests and isolated environments. |
 | `NO_COLOR` | Turn off ANSI colors. |
@@ -159,8 +175,9 @@ Pick a model with `--model`. It takes a model ID from `visibility models` or
 one of the keywords `latest`, `prior` and `default`. With several platforms,
 scope each value, for example `--model openai=latest`.
 
-Set the language and market of the prompts with `--language` and `--country`,
-for example `--language et --country EE` for Estonian prompts in Estonia.
+Set the answer language and the market with `--language` and `--country`, for
+example `--language de --country DE` for German answers focused on the German
+market.
 
 For retryable scripts, pass your own idempotency key:
 
@@ -172,7 +189,8 @@ sleepwalker visibility run https://www.example.com \
   --idempotency-key acme-weekly-check-1
 ```
 
-Read prompts from a file, one per line:
+Read prompts from a file, one per line. A comma inside `--prompt` splits it
+into several prompts, so use a file for prompts that contain commas:
 
 ```bash
 sleepwalker visibility run https://www.example.com \
@@ -188,12 +206,15 @@ sleepwalker visibility status <run_id> --results
 sleepwalker visibility list --limit 20
 ```
 
+`status` prints a summary of the run. Add `--json` to get the answers and
+citations.
+
 ## Content Intelligence
 
 Score a page directly:
 
 ```bash
-sleepwalker ci score https://www.example.com --language et --country EE
+sleepwalker ci score https://www.example.com --language de --country DE
 ```
 
 Create a saved Content Intelligence run:
@@ -216,6 +237,8 @@ Check the status later, and list recent runs:
 sleepwalker ci status <run_id> --result
 sleepwalker ci list --limit 20
 ```
+
+`status` prints a summary of the run. Add `--json` to get the full result.
 
 ## Watch mode
 

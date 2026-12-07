@@ -139,7 +139,7 @@ test("buildBundle degrades gracefully on empty/garbage HTML", () => {
 });
 
 test("defaultOutDir derives a clean directory name", () => {
-  assert.equal(defaultOutDir("https://www.sleepwalker.ai/pricing"), "./sleepwalker.ai-okf");
+  assert.equal(defaultOutDir("https://www.example.com/pricing"), "./example.com-okf");
 });
 
 // Control chars (except tab/newline/CR), DEL/C1, and bidi + isolate format

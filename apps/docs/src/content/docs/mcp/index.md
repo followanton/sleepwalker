@@ -23,8 +23,8 @@ The rest of this page describes the full app.
 
 The MCP server is optional. Start it with the compose `mcp` profile (see
 [Self-hosting](../self-hosting/index.md#6-start-sleepwalker)) or with
-`uvicorn mcp_server_cloud:app --port 8002` from `apps/engine`. Its endpoint on
-a local instance is:
+`uv run uvicorn mcp_server_cloud:app --port 8002` from `apps/engine`. Its
+endpoint on a local instance is:
 
 ```text
 http://localhost:8002/mcp

@@ -28,7 +28,7 @@ async function main() {
 
   if (!process.env.SLEEPWALKER_API_KEY) {
     process.stdout.write("\nNo SLEEPWALKER_API_KEY set. Live read smoke skipped.\n");
-    process.stdout.write("Set SLEEPWALKER_API_KEY to smoke-test the hosted API without spending credits.\n");
+    process.stdout.write("Set SLEEPWALKER_API_KEY to smoke-test your engine without spending credits.\n");
     return;
   }
 
@@ -38,10 +38,10 @@ async function main() {
   await run(["activity", "list", "--limit", "1", "--json"]);
 
   if (process.env.SLEEPWALKER_CLI_SMOKE_WRITE === "1") {
-    const url = process.env.SLEEPWALKER_CLI_SMOKE_WRITE_URL || "https://www.sleepwalker.ai";
+    const url = process.env.SLEEPWALKER_CLI_SMOKE_WRITE_URL || "https://www.example.com";
     await run(["page", "serialize", url, "--max-chars", "1000", "--json"]);
   } else {
-    process.stdout.write("\nWrite smoke skipped. Set SLEEPWALKER_CLI_SMOKE_WRITE=1 to include a billable action.\n");
+    process.stdout.write("\nWrite smoke skipped. Set SLEEPWALKER_CLI_SMOKE_WRITE=1 to include one action that uses credits.\n");
   }
 }
 

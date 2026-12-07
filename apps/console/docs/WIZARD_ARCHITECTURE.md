@@ -91,10 +91,10 @@ When transitioning from Step 1 → Step 2:
 
 When a URL is entered, the system auto-detects locale from:
 
-1. **Language subdomain** (e.g., `et.example.com` → Estonian/Estonia)
-2. **Language-country path** (e.g., `/et-ee/` → Estonian/Estonia)
-3. **Language path** (e.g., `/et/` → Estonian/Estonia)
-4. **Country-code TLD** (e.g., `.ee` → Estonian/Estonia)
+1. **Language subdomain** (e.g., `de.example.com` → German/Germany)
+2. **Language-country path** (e.g., `/de-de/` → German/Germany)
+3. **Language path** (e.g., `/de/` → German/Germany)
+4. **Country-code TLD** (e.g., `.de` → German/Germany)
 
 Implementation: `src/lib/localeDetection.ts`
 

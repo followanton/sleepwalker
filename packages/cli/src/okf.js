@@ -6,8 +6,9 @@
 // the page and calls buildBundle(); nothing here touches the Sleepwalker API,
 // so `okf export` costs zero credits and needs no account.
 //
-// Fidelity is intentionally "good enough" for a free tier. A future upgrade can
-// swap the local extractor for readability/turndown behind the same interface.
+// The extractor is a small HTML to markdown pass with no dependencies. It
+// keeps headings, paragraphs, list items and links, and turns everything else
+// into plain text.
 
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -34,9 +35,8 @@ function sanitizeText(value) {
 
 export const OKF_VERSION = "0.1";
 
-// The exporter identifies itself honestly to the sites it fetches. Carrying
-// the CLI version means adoption per release is visible in the logs of sites
-// people export, including our own.
+// The exporter identifies itself to the sites it fetches: the user agent
+// carries the CLI version and a link to the repository.
 export function okfUserAgent(cliVersion) {
   return `SleepwalkerCLI-OKF/${cliVersion || OKF_VERSION} (+https://github.com/followanton/sleepwalker)`;
 }

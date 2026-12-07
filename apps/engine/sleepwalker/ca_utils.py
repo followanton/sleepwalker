@@ -304,7 +304,7 @@ def parse_json_response(raw: str) -> Optional[Dict[str, Any]]:
 
 # Max additional attempts after the first failure (so 1 + MAX_RETRIES total).
 # Provider 5xx errors are often per-request rather than a sustained outage:
-# Gemini's 504 DEADLINE_EXCEEDED at prefill interleaves failures with
+# in our runs, Gemini's 504 DEADLINE_EXCEEDED errors came interleaved with
 # successes minute by minute, which is exactly what one retry rescues. During
 # a sustained outage the retry costs one extra call and a few seconds per
 # already-failed probe, which the parallel fan-out absorbs. Per-call timeouts
@@ -314,9 +314,8 @@ def parse_json_response(raw: str) -> Optional[Dict[str, Any]]:
 MAX_RETRIES = 1
 
 # Base delay in seconds (doubled each retry, plus jitter). 3s rather than 1s
-# so the retry lands outside the congestion spike that failed the first
-# attempt: Google's prefill 504s are queue overflow, and re-entering the
-# same queue a second later mostly re-fails.
+# so the retry lands outside the short spike that failed the first attempt:
+# a retry one second later mostly failed again in our runs.
 _BASE_DELAY = 3.0
 
 

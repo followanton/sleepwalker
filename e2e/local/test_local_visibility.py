@@ -207,12 +207,18 @@ async def test_visibility_runs_on_every_platform_then_series_and_reports(local_s
     assert first_answer["model"] == results[0]["model"]
     assert first_answer["response_text"] == results[0]["response_text"][:12000]
     assert first_answer["citations"] == results[0]["citations"]
+    assert first_answer["search_trace"] == results[0]["search_trace"]
     assert isinstance(first_answer["mention_types"], list)
     assert first_answer["mentioned"] is bool(results[0]["mentioned"] or first_answer["mention_types"])
     assert by_platform["platform"] == last_platform
     assert by_platform["response_text"] == results[-1]["response_text"][:12000]
     assert len(paged["response_text"]) <= 40
     assert "citations" not in paged and paged["citation_count"] == len(results[0]["citations"])
+    # Without citation lists, the trace keeps its queries and counts but not its pages.
+    slim_trace, full_trace = paged["search_trace"], results[0]["search_trace"]
+    assert [search["queries"] for search in slim_trace["searches"]] == [search["queries"] for search in full_trace["searches"]]
+    assert all(set(search) == {"queries"} for search in slim_trace["searches"]) and slim_trace["opened_pages"] == []
+    assert slim_trace["source_count"] == full_trace["source_count"]
     if paged["response_text_chars"] > 40:
         assert paged["response_text_truncated"] is True and paged["next_offset"] == 40
         assert rest["response_text_offset"] == 40

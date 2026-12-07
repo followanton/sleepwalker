@@ -29,8 +29,8 @@ Use this when the user only wants market context.
 |---|---|---:|---|
 | `url` | string | Yes | Page URL. |
 | `extraction_mode` | string | No | Optional extraction profile. Omit it unless instructed otherwise. |
-| `language` | string | No | Defaults to `en`. Use `et` for Estonian. |
-| `country` | string | No | Defaults to `US`. Use `EE` for Estonia. |
+| `language` | string | No | Defaults to `en`. Use `de` for German. |
+| `country` | string | No | Defaults to `US`. Use `DE` for Germany. |
 
 The output includes compact industry, trend and citation data.
 
@@ -47,8 +47,8 @@ run.
 | `extraction_mode` | string | No | Optional extraction profile. Omit it unless instructed otherwise. |
 | `industry` | string | No | Optional industry label. |
 | `trends` | object[] | No | Optional trend set from trend discovery. |
-| `language` | string | No | Defaults to `en`. Use `et` for Estonian. |
-| `country` | string | No | Defaults to `US`. Use `EE` for Estonia. |
+| `language` | string | No | Defaults to `en`. Use `de` for German. |
+| `country` | string | No | Defaults to `US`. Use `DE` for Germany. |
 
 If the agent already called `discover_sleepwalker_content_trends`, it should
 pass the returned compact trends to `score_sleepwalker_content`.
@@ -67,8 +67,8 @@ Use this when the result should be saved and retrievable later.
 | `url` | string | Conditional | New direct URL run. Send exactly one of `url` or `test_id`. |
 | `test_id` | string | Conditional | Rerun an existing saved Content Intelligence test. |
 | `analysis_depth` | string | No | `score` or `full`. Defaults to `full`. |
-| `language` | string | No | Output language of a direct URL run. Defaults to `en`. Use `et` for Estonian. |
-| `country` | string | No | Market of a direct URL run. Defaults to `US`. Use `EE` for Estonia. |
+| `language` | string | No | Output language of a direct URL run. Defaults to `en`. Use `de` for German. |
+| `country` | string | No | Market of a direct URL run. Defaults to `US`. Use `DE` for Germany. |
 | `idempotency_key` | string | No | Retry-safe key. |
 
 Use `url` when the user wants to analyze a new page. Use `test_id` only when

@@ -410,6 +410,46 @@ describe('console navigation and session integration', () => {
     expect(mocks.engine).toHaveBeenCalledWith('/v1/visibility/models')
   })
 
+  it('shows the web searches under each AI Visibility answer that did not fail', async () => {
+    const trace = {
+      version: 1, status: 'reported', opened_pages: [], search_count: 1, query_count: 1, source_count: 2, sources_reported: true, truncated: false,
+      searches: [{ queries: ['uptime monitors'], sources: [{ url: 'https://www.example.test/uptime', title: 'Uptime' }, { url: 'https://shop.example.test/' }] }],
+    }
+    const answer = (platform: string, extra: Record<string, unknown> = {}) => ({
+      platform, prompt: `${platform} prompt`, response_text: 'An answer.', citations: ['https://example.test/'], mentioned: false, search_trace: trace, ...extra,
+    })
+    const run = { ...result, ca_result: {
+      brand_name: 'Example', url: 'https://example.test', domain: 'example.test',
+      summary: { mention_rate: 0, mentioned_count: 0, total_prompts: 4 },
+      results: [
+        answer('perplexity', { search_trace: { version: 1, status: 'no_searches' } }),
+        answer('openai'),
+        answer('grok', { search_trace: { version: 1, status: 'not_reported' } }),
+        answer('gemini', { search_trace: { version: 1, status: 'off' } }),
+        answer('gemini', { response_text: '', error: 'Upstream error' }),
+      ],
+    } }
+    const s = await mount('/activity')
+    mocks.engine.mockResolvedValueOnce(run)
+    await s.selectInfrastructureRun(infrastructure)
+    await nextTick()
+    const panels = () => [...document.querySelectorAll('.ac-result-body .search-trace')]
+    // One panel per platform section; the failed Gemini answer has none.
+    expect(panels().map(panel => panel.textContent?.replace('▾', '').replace(/\s+/g, ' ').trim())).toEqual([
+      'No web search for this answer.',
+      'Searches: 1 search, 1 query, 2 pages',
+      'Grok searched the web but did not report its searches.',
+      "Gemini search details are off. To record them, read Google's Gemini API terms, then set GEMINI_SEARCH_TRACE=true for the engine.",
+    ])
+    expect(document.querySelectorAll('.ac-result-body .ac-error-card')).toHaveLength(1)
+    document.querySelector<HTMLButtonElement>('.search-trace-toggle')?.click()
+    await nextTick()
+    expect([...document.querySelectorAll('.search-trace mark.ac-highlight')].map(mark => mark.textContent)).toEqual(['Uptime'])
+    s.acPlatformView = 'openai'
+    await nextTick()
+    expect(panels().map(panel => panel.querySelector('.search-trace-summary')?.textContent)).toEqual(['1 search, 1 query, 2 pages'])
+  })
+
   it('keeps every platform visible when the model catalog cannot be loaded', async () => {
     mocks.engine.mockImplementation(async (path: string) => {
       if (path.startsWith('/v1/usage')) return { credits: { available_credit_units: 100 }, recent_usage_events: [] }

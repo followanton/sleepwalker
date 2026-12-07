@@ -71,17 +71,44 @@ Sleepwalker on a server.
    `db push` applies the migrations. `--include-seed` also loads
    `supabase/seed.sql`.
 
-3. In the project's API settings, copy the project URL, the anon (publishable)
-   key and the service role (secret) key. Use them for `SUPABASE_URL`,
-   `VITE_SUPABASE_URL`, `SUPABASE_ANON_KEY`, `VITE_SUPABASE_ANON_KEY` and
-   `SUPABASE_SERVICE_ROLE_KEY`.
-4. Choose how the engine verifies sign-in tokens. See
+3. Create `deploy/compose/.env`. `scripts/setup-local-env.sh` only fills it in
+   for the local stack, so copy the template yourself. The file holds secrets,
+   so let only your user read it:
+
+   ```bash
+   cp deploy/compose/.env.example deploy/compose/.env
+   chmod 600 deploy/compose/.env
+   ```
+
+4. In the project's API settings, copy the project URL, the anon (publishable)
+   key and the service role (secret) key. Put them in the file:
+
+   | Setting | Value |
+   |---|---|
+   | `SUPABASE_URL` and `VITE_SUPABASE_URL` | The project URL, for example `https://<project-ref>.supabase.co`. It replaces the local addresses in the template. |
+   | `SUPABASE_ANON_KEY` and `VITE_SUPABASE_ANON_KEY` | The anon (publishable) key. |
+   | `SUPABASE_SERVICE_ROLE_KEY` | The service role (secret) key. |
+
+5. Generate the shared secrets the way the setup script does. Run this command
+   three times and use one result each for `ENGINE_INTERNAL_MCP_SECRET`,
+   `VISIBILITY_WORKER_SECRET` and `SCHEDULER_SECRET`:
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+6. Choose how the engine verifies sign-in tokens. For a project with JWT
+   signing keys, leave `SUPABASE_JWT_SECRET` empty. For a project that still
+   signs with the legacy JWT secret, set it to that secret. See
    [JWT verification](#jwt-verification).
-5. In the Auth URL settings, set the site URL to your console address, for
+7. In the Auth URL settings, set the site URL to your console address, for
    example `https://sleepwalker.example.com`, and add the same address to the
    allowed redirect URLs. Sign-up confirmation and password reset links
    return there.
-6. Set up SMTP for auth emails. See [Auth emails](#auth-emails).
+8. Set up SMTP for auth emails. See [Auth emails](#auth-emails).
+
+Then continue with the [quickstart](index.md) from step 5: add your AI
+provider keys and start Sleepwalker.
 
 When a new release adds migrations, run `supabase db push` again.
 
@@ -131,6 +158,7 @@ Everything Sleepwalker stores lives in this database: accounts, saved tests,
 runs, results, API keys and MCP tokens (stored as hashes), the credit ledger
 and audit events. Back it up like any Postgres database, for example with
 `pg_dump` and the database URL from `supabase status`, or with your hosting
-provider's backups.
+provider's backups. The local stack runs Postgres 17 (`major_version` in
+`supabase/config.toml`), so `pg_dump` must be version 17 or newer.
 
 Audit events are pruned after `AUDIT_RETENTION_DAYS` (90 days by default).

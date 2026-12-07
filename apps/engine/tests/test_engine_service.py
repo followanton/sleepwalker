@@ -4695,7 +4695,7 @@ def test_v1_responses_are_not_cacheable():
     assert response.headers["pragma"] == "no-cache"
 
 
-_CANCEL_RUN_ID = "9df3b562-0d3b-4b5e-9d3a-3a9d1c2b4f60"
+_CANCEL_RUN_ID = "33333333-3333-4333-8333-333333333333"
 
 
 class _CancelRpcClient:

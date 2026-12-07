@@ -1,5 +1,4 @@
 import readline from "node:readline";
-import net from "node:net";
 import { readFileSync } from "node:fs";
 import {
   configPath,
@@ -7,6 +6,7 @@ import {
   getApiKeySource,
   maskApiKey,
   readConfig,
+  validateApiBaseUrl,
   writeConfig,
 } from "./config.js";
 import { createApiClient, SleepwalkerApiError } from "./http.js";
@@ -36,6 +36,10 @@ function resolveCliVersion() {
 }
 const DEFAULT_POLL_INTERVAL_MS = 5000;
 const DEFAULT_MAX_WAIT_SECONDS = 900;
+// The console address of a default install, where API keys are created, and
+// a neutral page for the example commands in setup hints.
+const DEFAULT_CONSOLE_URL = "http://localhost:3000";
+const EXAMPLE_PAGE_URL = "https://www.example.com";
 const TERMINAL_RUN_STATUSES = new Set([
   "completed",
   "partially_completed",
@@ -124,17 +128,6 @@ function shellQuote(value) {
   return `'${text.replace(/'/g, "'\\''")}'`;
 }
 
-function isLoopbackHost(hostname) {
-  const value = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
-  if (value === "localhost" || value === "::1") {
-    return true;
-  }
-  if (net.isIP(value) === 4) {
-    return value.split(".")[0] === "127";
-  }
-  return false;
-}
-
 function firstDefined(...values) {
   return values.find((value) => value !== undefined && value !== null && value !== "");
 }
@@ -172,10 +165,12 @@ function readSetupState(io) {
       configError: "",
     };
   } catch (error) {
+    // The config file is unreadable or the API base URL was refused. No
+    // request is sent in that state, so no address is reported either.
     return {
       hasApiKey: false,
       apiKeySource: "missing",
-      apiBaseUrl: "https://api.sleepwalker.ai",
+      apiBaseUrl: null,
       configPath: configPath(io.env),
       configError: error && error.message ? error.message : String(error),
     };
@@ -301,23 +296,11 @@ function selectOption(io, title, options) {
 }
 
 function normalizeApiBaseUrl(value) {
-  const raw = String(value || "").trim();
-  if (!raw) {
+  if (typeof value !== "string" || !value.trim()) {
     throw makeError("Usage: sleepwalker config set api-base-url <url>");
   }
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw makeError(`Invalid API base URL: ${raw}`);
-  }
-  if (!["https:", "http:"].includes(parsed.protocol)) {
-    throw makeError("API base URL must start with https:// or http://.");
-  }
-  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
-    throw makeError("HTTP API base URLs are only allowed for localhost or loopback addresses. Use https:// for remote API hosts.");
-  }
-  return parsed.toString().replace(/\/+$/, "");
+  // Same check as for SLEEPWALKER_API_BASE_URL and the stored config value.
+  return validateApiBaseUrl(value);
 }
 
 async function sleep(ms, io) {
@@ -449,13 +432,13 @@ async function handleInit(flags, io) {
     next_commands: state.hasApiKey
       ? [
         "sleepwalker doctor",
-        "sleepwalker reports by-url https://www.sleepwalker.ai",
+        `sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`,
         "sleepwalker commands",
       ]
       : [
         "sleepwalker auth key set sw_api_live_...",
         "sleepwalker doctor",
-        "sleepwalker reports by-url https://www.sleepwalker.ai",
+        `sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`,
       ],
   };
 
@@ -463,7 +446,7 @@ async function handleInit(flags, io) {
     io.stdout.write(`${theme.accent("Sleepwalker CLI setup")}\n\n`);
     printKeyValue(io.stdout, [
       ["Config file", theme.id(data.config_path)],
-      ["API base", theme.info(data.api_base_url)],
+      ["API base", data.api_base_url ? theme.info(data.api_base_url) : ""],
       ["API key", data.configured ? `${theme.accent("configured")} ${theme.muted(`(${data.api_key_source})`)}` : theme.warning("not configured")],
     ], theme);
 
@@ -473,15 +456,15 @@ async function handleInit(flags, io) {
 
     io.stdout.write(`\n${theme.accent("Next steps")}\n`);
     if (data.configured) {
-      io.stdout.write(`  1. ${theme.command("sleepwalker doctor")} ${theme.muted("checks the live API connection and credits.")}\n`);
-      io.stdout.write(`  2. ${theme.command("sleepwalker reports by-url https://www.sleepwalker.ai")} ${theme.muted("runs a safe read-only check.")}\n`);
+      io.stdout.write(`  1. ${theme.command("sleepwalker doctor")} ${theme.muted("checks the connection to your engine and your credits.")}\n`);
+      io.stdout.write(`  2. ${theme.command(`sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`)} ${theme.muted("runs a safe read-only check.")}\n`);
       io.stdout.write(`  3. ${theme.command("sleepwalker commands")} ${theme.muted("shows the full command reference.")}\n`);
     } else {
-      io.stdout.write(`  1. Open ${theme.info("https://app.sleepwalker.ai")} and go to ${theme.accent("API")}.\n`);
+      io.stdout.write(`  1. Open your Sleepwalker console (${theme.info(DEFAULT_CONSOLE_URL)} by default) and go to ${theme.accent("API")}.\n`);
       io.stdout.write(`  2. Generate a new API key.\n`);
       io.stdout.write(`  3. ${theme.command("sleepwalker auth key set sw_api_live_...")}\n`);
       io.stdout.write(`  4. ${theme.command("sleepwalker doctor")}\n`);
-      io.stdout.write(`  5. ${theme.command("sleepwalker reports by-url https://www.sleepwalker.ai")} ${theme.muted("runs a safe read-only check.")}\n`);
+      io.stdout.write(`  5. ${theme.command(`sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`)} ${theme.muted("runs a safe read-only check.")}\n`);
     }
   });
 }
@@ -594,7 +577,7 @@ async function handleInteractiveMenu(flags, io) {
           return;
         }
         const watch = await askConfirm(io, "Watch until the run finishes?");
-        const confirmed = await askConfirm(io, "Queue this run now? It can use prepaid credits.");
+        const confirmed = await askConfirm(io, "Queue this run now? It can use credits.");
         if (!confirmed) {
           io.stdout.write(`${io.theme.warning("Cancelled.")}\n`);
           return;
@@ -617,7 +600,7 @@ async function handleInteractiveMenu(flags, io) {
     if (selected.value === "ci_score") {
       await runMenuAction("Content score", io, async () => {
         const url = await askRequired(io, "URL: ");
-        const confirmed = await askConfirm(io, "Score this page now? It can use prepaid credits.");
+        const confirmed = await askConfirm(io, "Score this page now? It can use credits.");
         if (!confirmed) {
           io.stdout.write(`${io.theme.warning("Cancelled.")}\n`);
           return;
@@ -639,7 +622,7 @@ async function handleInteractiveMenu(flags, io) {
           return;
         }
         const watch = await askConfirm(io, "Watch until the run finishes?");
-        const confirmed = await askConfirm(io, "Queue this run now? It can use prepaid credits.");
+        const confirmed = await askConfirm(io, "Queue this run now? It can use credits.");
         if (!confirmed) {
           io.stdout.write(`${io.theme.warning("Cancelled.")}\n`);
           return;
@@ -666,13 +649,23 @@ async function handleDoctor(flags, io) {
   const theme = io.theme;
   const config = readConfig(io.env);
   const keyInfo = getApiKeySource(io.env, config);
-  const baseInfo = getApiBaseUrlSource(io.env, config);
-  const client = createApiClient({ env: io.env, fetchImpl: io.fetch });
+  // A refused API base URL is reported as a failed check. No client is
+  // created for it, so the connection check sends nothing.
+  let baseInfo;
+  try {
+    baseInfo = { ...getApiBaseUrlSource(io.env, config), error: "" };
+  } catch (error) {
+    if (!error || error.code !== "invalid_api_base_url") {
+      throw error;
+    }
+    baseInfo = { source: error.source, value: null, error: error.message };
+  }
+  const client = baseInfo.error ? null : createApiClient({ env: io.env, fetchImpl: io.fetch });
   const checks = [
     {
       name: "API base",
-      status: "ok",
-      detail: `${baseInfo.value} (${baseInfo.source})`,
+      status: baseInfo.error ? "error" : "ok",
+      detail: baseInfo.error || `${baseInfo.value} (${baseInfo.source})`,
     },
     {
       name: "API key",
@@ -682,7 +675,7 @@ async function handleDoctor(flags, io) {
   ];
   let usage = null;
 
-  if (keyInfo.key) {
+  if (client && keyInfo.key) {
     try {
       usage = await client.get("/v1/usage", { query: { recent_limit: 1 } });
       checks.push({
@@ -726,7 +719,7 @@ async function handleDoctor(flags, io) {
     }
     if (data.ready) {
       printNextCommands(io.stdout, [
-        "sleepwalker reports by-url https://www.sleepwalker.ai",
+        `sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`,
         "sleepwalker commands",
       ], theme);
       io.stdout.write(`\n${theme.muted("If an action fails with a scope error, generate a new key in Console > API.")}\n`);
@@ -769,7 +762,7 @@ async function handleAuth(args, flags, io) {
     return;
   }
   if (subcommand === "login") {
-    io.stdout.write("Create an API key in the Sleepwalker Console, then run:\n\n");
+    io.stdout.write(`Create an API key on the API screen of your Sleepwalker console (${DEFAULT_CONSOLE_URL} by default), then run:\n\n`);
     io.stdout.write(`  ${theme.command("sleepwalker auth key set sw_api_live_...")}\n\n`);
     io.stdout.write(`${theme.muted("OAuth/device login is not part of this first CLI scaffold.")}\n`);
     return;
@@ -936,7 +929,9 @@ async function handleVisibility(args, flags, io) {
       language: flagString(flags, "language", undefined),
       country: flagString(flags, "country", undefined),
     });
-    output(io.stdout, flags, payload, (data) => {
+    output(io.stdout, flags, payload, (response) => {
+      // The engine wraps the result in `prompt_suggestion`.
+      const data = response.prompt_suggestion || response;
       const prompts = data.prompts || [];
       printList(io.stdout, prompts, (prompt) => `${theme.accent("-")} ${sanitizeTerminalText(prompt)}`);
       if (prompts.length) {
@@ -1082,7 +1077,9 @@ async function handleCi(args, flags, io) {
       language: flagString(flags, "language", undefined),
       country: flagString(flags, "country", undefined),
     });
-    output(io.stdout, flags, payload, (data) => {
+    output(io.stdout, flags, payload, (response) => {
+      // The engine wraps the result in `content_score`.
+      const data = response.content_score || response;
       if (data.content_score_issue || data.blocked || data.site_error) {
         io.stdout.write(`${sanitizeTerminalText(data.issue_message || data.blocked_message || data.site_error_message || "Content could not be scored.")}\n`);
         return;
@@ -1370,7 +1367,7 @@ async function handleOkf(args, flags, io) {
       io.stdout,
       [
         `sleepwalker okf export ${shellQuote(data.url)} --json`,
-        `sleepwalker ci score ${shellQuote(data.url)}  # engine-grade analysis (account + credits)`,
+        `sleepwalker ci score ${shellQuote(data.url)}  # full analysis on your engine (API key, uses credits)`,
       ],
       theme,
     );

@@ -23,6 +23,9 @@ separate data.
 - An API key for at least one AI provider. With OpenAI and Perplexity keys,
   every local tool works.
 
+Local mode is tested on Apple silicon Macs and Linux. On an Intel Mac, uv has
+to build one dependency from source, which needs a Rust toolchain.
+
 ## Install
 
 Clone the repository and install the dependencies once:
@@ -108,7 +111,9 @@ A tool that needs a missing key fails with a message that names the key.
 `list_sleepwalker_visibility_models` shows the platforms you can use and the
 key that each other platform needs. The model and timeout settings in the
 [configuration reference](../self-hosting/configuration.md#model-and-timeout-overrides), such
-as `PERPLEXITY_MODEL`, work in local mode too.
+as `PERPLEXITY_MODEL`, work in local mode too. Gemini's
+[search traces](../workflows/ai-visibility.md#search-traces) are recorded only
+when you add `GEMINI_SEARCH_TRACE=true` to the same `env` block.
 
 The providers bill you directly for every call. Local mode has no credits, so
 set spending limits in the provider dashboards.
@@ -183,12 +188,14 @@ Local mode keeps everything in one SQLite database,
 your user account can read it. If the folder or database already exists with
 wider permissions, the server narrows them and logs a warning; if another user
 owns it, the server refuses to start. The database holds your runs: prompts,
-answers, citations and page results. It holds no keys: error messages are
+answers, citations, search traces and page results. It holds no keys: error messages are
 stored and shown without anything that looks like a key, and the server log
 masks keys too.
 
-- To back up your results, copy the folder while no client is running.
-- To start over, quit your clients and delete the folder.
+- To back up your results, copy the `sleepwalker.db*` files in that folder while no client is running. The folder can also hold the CLI's settings and API key, so don't share a copy of the whole folder.
+- To start over, quit your clients and delete only the database files,
+  `~/.sleepwalker/sleepwalker.db*`. Keep the folder: the Sleepwalker CLI
+  stores its config there too.
 
 The server only contacts the AI providers and the pages you ask it to read. It
 refuses addresses on private and local networks.

@@ -515,7 +515,13 @@ def test_auth_and_suspension_logs_name_user_ids_not_emails(monkeypatch, caplog):
 def test_engine_files_hold_no_hosted_service_defaults():
     # Built from parts so this guard does not itself contain the hosts.
     hosted = ("sleepwalker" + ".ai", "on" + "render" + ".com")
-    for name in ("engine_service.py", "notifications.py", "visibility_probe_worker.py", "api_security.py"):
-        text = (ENGINE_DIR / name).read_text()
+    skipped = {".venv", "tests", "__pycache__", "vendor"}
+    checked = 0
+    for path in sorted(ENGINE_DIR.rglob("*.py")):
+        if skipped & set(path.relative_to(ENGINE_DIR).parts):
+            continue
+        checked += 1
+        text = path.read_text(encoding="utf-8")
         for host in hosted:
-            assert host not in text, (name, host)
+            assert host not in text, (str(path.relative_to(ENGINE_DIR)), host)
+    assert checked > 20

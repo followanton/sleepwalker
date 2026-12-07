@@ -64,7 +64,7 @@ const tools = [
   {
     name: "get_sleepwalker_prompt_response",
     title: "Get Sleepwalker prompt response",
-    description: "Fetch one capped AI Visibility prompt response and optional citations.",
+    description: "Fetch one capped AI Visibility prompt response, its citations and the web searches the AI platform reported.",
     required_scope: "runs:read",
     category: "read",
     read_only: true,

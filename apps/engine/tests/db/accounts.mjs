@@ -52,9 +52,15 @@ export async function testAccounts(admin, pg) {
   const aliceTest = await asUser(admin, alice, async () => (await admin.query(
     `INSERT INTO tests (user_id, name, url, test_type) VALUES ($1, 'Acme Outdoor', 'https://example.test', 'ai_citations')
      RETURNING id`, [alice])).rows[0].id);
-  const insertRun = (testId, owner, results) => admin.query(`INSERT INTO runs (test_id, user_id, status, url, ca_result)
-    VALUES ($1, $2, 'good', 'https://example.test', $3)`, [testId, owner, { results }]);
-  await insertRun(aliceTest, alice, [{ prompt: 'Best tents', response_text: 'Acme Outdoor makes tents.' }, 'raw']);
+  const insertRun = (testId, owner, results, extra = {}) => admin.query(`INSERT INTO runs (test_id, user_id, status, url, ca_result)
+    VALUES ($1, $2, 'good', 'https://example.test', $3)`, [testId, owner, { results, ...extra }]);
+  const trace = { version: 1, status: 'reported', searches: [{ queries: ['best tents'], sources: [] }] };
+  await insertRun(aliceTest, alice, [{ prompt: 'Best tents', response_text: 'Acme Outdoor makes tents.', search_trace: trace }, 'raw'], {
+    platform_results: {
+      perplexity: { model: 'sonar', summary: { mention_rate: 100 }, results: [{ prompt: 'Best tents', response_text: 'Acme', search_trace: trace }] },
+      odd: 'kept',
+    },
+  });
   await insertRun(bobTest, bob, [{ prompt: 'Private', response_text: 'Not for Alice' }]);
 
   await asUser(admin, alice, async () => {
@@ -71,7 +77,10 @@ export async function testAccounts(admin, pg) {
     const dashboard = (await admin.query(`SELECT * FROM get_runs_dashboard($1, '2000-01-01T00:00:00Z')`, [[aliceTest, bobTest]])).rows;
     assert.deepEqual(dashboard.map(row => row.test_id), [aliceTest], 'The dashboard RPC returns only own runs');
     assert.deepEqual(dashboard[0].ca_result.results, [{ prompt: 'Best tents', __has_response: true }, 'raw'],
-      'Response text is stripped and result order kept');
+      'Response text and search traces are stripped and result order kept');
+    assert.deepEqual(dashboard[0].ca_result.platform_results,
+      { perplexity: { model: 'sonar', summary: { mention_rate: 100 } }, odd: 'kept' },
+      'Per-platform result copies are left out');
   });
   await asUser(admin, bob, async () => {
     assert.deepEqual((await admin.query('SELECT id FROM tests')).rows, [{ id: bobTest }]);

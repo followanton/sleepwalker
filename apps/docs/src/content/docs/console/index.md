@@ -19,7 +19,7 @@ It answers questions such as:
 | Screen | Path | What it is for |
 |---|---|---|
 | **Track AI Visibility** | | Quick run: send prompts about a brand to the AI platforms your instance offers. |
-| **Analyze Content** | | Quick run: score a page with Content Intelligence. |
+| **Analyze content** | | Quick run: score a page with Content Intelligence. |
 | **Console** | `/` | Saved tests and full results, with drilldowns into answers, citations, scores and recommendations. |
 | **Activity logs** | `/activity` | The request log: volume, credits, source and status. See [Activity](activity.md). |
 | **Usage** | `/usage` | Available and used credits. See [Credits](../self-hosting/credits.md). |
@@ -35,7 +35,8 @@ The console is for analysis and decorated results:
 - AI Visibility results and prompt performance;
 - Content Intelligence reports;
 - full saved runs, whether they started in the console, MCP or the API;
-- drilldowns into prompt responses, citations, recommendations and scores.
+- drilldowns into prompt responses, citations, the searches behind each
+  answer, recommendations and scores.
 
 ## What belongs in Activity
 

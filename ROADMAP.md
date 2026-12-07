@@ -16,19 +16,19 @@ maintained when time allows, so this list shows direction, not dates.
 
 - A setup command that creates the first user, grants credits and creates an
   API key and an MCP token in one step.
-- A CLI default that points at a local engine, so `SLEEPWALKER_API_BASE_URL`
-  is only needed for remote engines.
 - Deployment templates for common hosting platforms.
 - Higher-fidelity and multi-page OKF export (crawl and `okf validate`).
 
 ## Exploring
 
 - A mode without the credit ledger, if self-hosters ask for it.
-- Microsoft SkillOpt integration.
 - Technical Monitoring.
 
 ## Shipped
 
+- A CLI default that points at a local engine: CLI 0.5.0 and newer talk to
+  `http://localhost:8000`, so `SLEEPWALKER_API_BASE_URL` is only needed for an
+  engine somewhere else.
 - The full app is open source: engine, worker, scheduler, MCP server, console
   and docs, with a Docker Compose setup that runs on your own AI provider keys.
 - Page content serialization as part of the open-source engine.

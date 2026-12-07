@@ -116,7 +116,7 @@ console.log(data);
 ```json
 {
   "action_decision_id": "9c2d4e6f-...",
-  "run_id": "414cee1a-...",
+  "run_id": "33333333-...",
   "status": "queued",
   "estimated_credits": "3.00",
   "analysis_depth": "score"
@@ -128,7 +128,7 @@ console.log(data);
 Poll [Get content run](get-run.md) until the status is terminal.
 
 ```bash
-curl -s "http://localhost:8000/v1/content-intelligence/runs/414cee1a-0000-0000-0000-000000000000?include_result=true" \
+curl -s "http://localhost:8000/v1/content-intelligence/runs/33333333-0000-0000-0000-000000000000?include_result=true" \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 

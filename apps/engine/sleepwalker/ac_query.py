@@ -30,6 +30,16 @@ from sleepwalker.ac_models import (
     timeout_seconds_for_model,
 )
 from sleepwalker.ca_utils import call_llm_with_retry, build_i18n_system_prompt
+from sleepwalker.storable import storable_text
+from sleepwalker.search_trace import (
+    capture_off_trace,
+    gemini_search_trace_enabled,
+    gemini_trace,
+    perplexity_agent_trace,
+    responses_api_trace,
+    strip_provider_tracking,
+    without_search_trace,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -471,7 +481,7 @@ def _analyse_single_prompt_perplexity(
         "provider": "perplexity",
         "model": model,
         "usage": perplexity_agent.usage_metadata(response),
-        "search_queries": perplexity_agent.search_queries(response),
+        "search_query_count": len(perplexity_agent.search_queries(response)),
         "search_result_count": len(citations),
     }
     provider_metadata.update(_answered_model_metadata("perplexity", model, response.get("model")))
@@ -486,6 +496,7 @@ def _analyse_single_prompt_perplexity(
         tokens_used,
         elapsed,
         provider_metadata=provider_metadata,
+        search_trace=perplexity_agent_trace(response),
     )
 
 
@@ -496,8 +507,7 @@ def _sanitize_citation_url(url: str) -> str:
     (stripped defensively). Both break exact-match comparison in
     `_detect_mentions` / `_classify_citation_urls` if left in place.
     """
-    cleaned = re.sub(r"[?&]utm_source=(openai|xai)\b", "", url)
-    return cleaned.rstrip("?&")
+    return strip_provider_tracking(url).rstrip("?&")
 
 
 def _citation_dedup_key(url: str) -> str:
@@ -572,12 +582,15 @@ def _analyse_single_prompt_openai(
     messages.append({"role": "user", "content": prompt})
 
     try:
-        # Responses API with forced web_search
+        # Responses API with forced web_search. The include adds each search's
+        # pages to the search calls in the response; it does not change the
+        # search or the answer.
         response = call_llm_with_retry(
             lambda: client.responses.create(
                 model=model,
                 tools=[{"type": "web_search"}],
                 tool_choice={"type": "web_search"},
+                include=["web_search_call.action.sources"],
                 input=messages,
             ),
             label="OpenAI Web Search AC",
@@ -615,6 +628,7 @@ def _analyse_single_prompt_openai(
         tokens_used,
         elapsed,
         provider_metadata=_responses_api_metadata("openai", "openai", model, response),
+        search_trace=responses_api_trace(response),
     )
 
 
@@ -691,6 +705,7 @@ def _analyse_single_prompt_grok(
         tokens_used,
         elapsed,
         provider_metadata=_responses_api_metadata("xai", "grok", model, response),
+        search_trace=responses_api_trace(response),
     )
 
 
@@ -860,19 +875,21 @@ def _gemini_usage_metadata(usage: Any) -> Dict[str, int]:
 
 
 def _gemini_grounding_metadata(candidates: Any) -> Dict[str, Any]:
-    """Extract Gemini grounding/search counters used for margin decisions."""
-    web_search_queries: List[str] = []
+    """Count Gemini's search queries and grounding chunks for cost reviews.
+
+    Only the counts: the query text and pages go in the search trace, which
+    GEMINI_SEARCH_TRACE controls.
+    """
+    web_search_query_count = 0
     grounding_chunk_count = 0
     for cand in _iterable_items(candidates):
         gm = getattr(cand, "grounding_metadata", None)
         if not gm:
             continue
-        for query in _iterable_items(getattr(gm, "web_search_queries", None)):
-            web_search_queries.append(str(query))
+        web_search_query_count += len(_iterable_items(getattr(gm, "web_search_queries", None)))
         grounding_chunk_count += len(_iterable_items(getattr(gm, "grounding_chunks", None)))
     return {
-        "web_search_queries": web_search_queries,
-        "web_search_query_count": len(web_search_queries),
+        "web_search_query_count": web_search_query_count,
         "grounding_chunk_count": grounding_chunk_count,
     }
 
@@ -936,6 +953,13 @@ def _analyse_single_prompt_gemini(
                 raw_citations.append(uri)
 
     citations = _resolve_citation_urls(raw_citations)
+    if gemini_search_trace_enabled():
+        search_trace = gemini_trace(
+            getattr(response, "candidates", None),
+            dict(zip(raw_citations, citations)),
+        )
+    else:
+        search_trace = capture_off_trace()
 
     usage = getattr(response, "usage_metadata", None)
     tokens_used = getattr(usage, "total_token_count", 0) if usage else 0
@@ -961,13 +985,14 @@ def _analyse_single_prompt_gemini(
         tokens_used,
         elapsed,
         provider_metadata=provider_metadata,
+        search_trace=search_trace,
     )
 
 
 def _error_prompt_result(prompt: str, error: str) -> Dict[str, Any]:
     """Return error result for a failed prompt query."""
     return {
-        "prompt": prompt,
+        "prompt": storable_text(prompt),
         "response_text": "",
         "citations": [],
         "body_mentions": {"brand_mentioned": False, "url_mentioned": False, "domain_mentioned": False},
@@ -975,14 +1000,14 @@ def _error_prompt_result(prompt: str, error: str) -> Dict[str, Any]:
         "mentioned": False,
         "tokens_used": 0,
         "elapsed_seconds": 0,
-        "error": error,
+        "error": storable_text(error),
     }
 
 
 def _is_errored_result(r: Dict[str, Any]) -> bool:
     """Detect an upstream-failed prompt result.
 
-    Mirrors the frontend `acIsErrored()` (sleepwalker-tester/src/App.vue) so the
+    Mirrors the console's `acIsErrored()` (apps/console/src/App.vue) so the
     backend summary, frontend display, exports and alerts all agree on which
     prompts to exclude from rate math. A prompt is errored when either:
       - `error` is a non-empty string (set by `_error_prompt_result`), or
@@ -1007,8 +1032,20 @@ def _build_prompt_result(
     tokens_used: int,
     elapsed: float,
     provider_metadata: Optional[Dict[str, Any]] = None,
+    search_trace: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build a standardized prompt result with mention analysis."""
+    """Build a standardized prompt result with mention analysis.
+
+    ``search_trace`` is the web search the platform reported for this answer
+    (see search_trace.py). Mention analysis uses only the answer text and its
+    citations, never the trace.
+    """
+    # Answers and citations come from the provider: drop the characters that
+    # cannot be saved before anything reads them (see storable.py).
+    prompt = storable_text(prompt)
+    raw_text = storable_text(raw_text)
+    citations = [storable_text(citation) for citation in citations if isinstance(citation, str)]
+
     # Deduplicate citations up-front. Models sometimes footnote the same URL
     # multiple times for one prompt; collapsing here ensures the per-prompt
     # citation list shown to users is unique. Aggregate metrics
@@ -1059,6 +1096,8 @@ def _build_prompt_result(
     }
     if provider_metadata:
         result["provider_metadata"] = provider_metadata
+    if search_trace is not None:
+        result["search_trace"] = search_trace
     return result
 
 
@@ -1318,7 +1357,12 @@ def _merge_platform_results(
         "elapsed_seconds": elapsed,
         "analysis_date": datetime.now(timezone.utc).isoformat(),
         "error": "; ".join(errors) if errors else None,
-        "platform_results": dict(results_by_platform),
+        # Each platform's block repeats its answers. The search trace is kept
+        # once, on the answer in ``results`` above.
+        "platform_results": {
+            name: {**block, "results": [without_search_trace(item) for item in block.get("results") or []]}
+            for name, block in results_by_platform.items()
+        },
     }
 
 

@@ -105,6 +105,53 @@ def check_visibility_result(item: Mapping[str, Any], *, prompt: str, platforms: 
     assert isinstance(item.get("elapsed_seconds"), (int, float)) and item["elapsed_seconds"] >= 0, f"{where}: elapsed_seconds"
     if body.get("brand_mentioned"):
         assert item["mentioned"] is True, f"{where}: brand in the answer but mentioned is false"
+    check_search_trace(item.get("search_trace"), platform=platform)
+
+
+SEARCH_TRACE_STATUSES = {"reported", "no_searches", "not_reported", "off"}
+# Sleepwalker makes these platforms search before they answer, so their
+# answers always report searches. Grok decides on its own, and Gemini's trace
+# is off unless GEMINI_SEARCH_TRACE is set.
+PLATFORMS_THAT_ALWAYS_SEARCH = {"openai", "perplexity"}
+
+
+def check_search_trace(trace: Any, *, platform: str) -> None:
+    """The web searches the platform reported: shape, limits and safe addresses."""
+
+    where = f"search_trace for {platform}"
+    assert isinstance(trace, Mapping), f"{where}: missing"
+    assert trace.get("version") == 1, f"{where}: version {trace.get('version')!r}"
+    status = trace.get("status")
+    assert status in SEARCH_TRACE_STATUSES, f"{where}: status {status!r}"
+    if platform in PLATFORMS_THAT_ALWAYS_SEARCH:
+        assert status == "reported", f"{where}: status {status!r}"
+    if platform == "grok":
+        assert status in {"reported", "no_searches"}, f"{where}: status {status!r}"
+    searches = trace.get("searches")
+    assert isinstance(searches, list) and len(searches) <= 20, f"{where}: searches"
+    if status == "reported":
+        assert searches or trace.get("opened_pages"), f"{where}: reported without searches"
+    else:
+        assert not searches, f"{where}: {status} with searches"
+    queries = [query for search in searches for query in search.get("queries") or []]
+    urls = [source.get("url") for search in searches for source in search.get("sources") or []]
+    assert all(isinstance(query, str) and query.strip() and len(query) <= 400 for query in queries), f"{where}: queries"
+    assert len(queries) <= 50 and len(urls) <= 100, f"{where}: lists over the limits"
+    bad = [url for url in urls + list(trace.get("opened_pages") or []) if not is_http_url(url)]
+    assert not bad, f"{where}: addresses that are not http(s) URLs: {bad[:3]}"
+    assert isinstance(trace.get("search_count"), int) and trace["search_count"] >= len(searches), f"{where}: search_count"
+    assert isinstance(trace.get("query_count"), int) and trace["query_count"] >= len(queries), f"{where}: query_count"
+    # Pages are distinct within a search, so the count of distinct pages is at
+    # least the longest search's list.
+    longest = max((len(search.get("sources") or []) for search in searches), default=0)
+    assert isinstance(trace.get("source_count"), int) and trace["source_count"] >= longest, f"{where}: source_count"
+    opened = trace.get("opened_pages") or []
+    assert len(opened) <= 20, f"{where}: opened pages over the limit"
+    assert isinstance(trace.get("opened_page_count"), int) and trace["opened_page_count"] >= len(opened), f"{where}: opened_page_count"
+    assert isinstance(trace.get("sources_reported"), bool) and isinstance(trace.get("truncated"), bool), f"{where}: flags"
+    if platform in PLATFORMS_THAT_ALWAYS_SEARCH:
+        # Sleepwalker asks OpenAI for each search's pages, and Perplexity always sends them.
+        assert trace["sources_reported"] is True and urls, f"{where}: no pages reported"
 
 
 def check_visibility_summary(summary: Mapping[str, Any], *, attempted: int, what: str) -> None:

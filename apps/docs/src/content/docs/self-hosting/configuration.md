@@ -8,8 +8,8 @@ local setup or are empty. Nothing defaults to a hosted service.
 
 | Where you run it | Where the settings live |
 |---|---|
-| Docker Compose | `deploy/compose/.env`, created by `scripts/setup-local-env.sh`. The engine reads the whole file except the MCP OAuth client secret. The worker, scheduler, MCP server and console containers get only the variables their service in `deploy/compose/docker-compose.yml` lists, so a setting for one of them that is not listed there needs a line there too. |
-| Engine, worker or MCP server on your machine | `apps/engine/.env`. The engine and MCP server load it on start. Export it for the worker. |
+| Docker Compose | `deploy/compose/.env`. With the local Supabase stack, `scripts/setup-local-env.sh` creates it. With your own Supabase project, copy `deploy/compose/.env.example` and fill it in as [Supabase](supabase.md#your-own-supabase-project) explains. The engine reads the whole file except the MCP OAuth client secret. The worker, scheduler, MCP server and console containers get only the variables their service in `deploy/compose/docker-compose.yml` lists, so a setting for one of them that is not listed there needs a line there too. |
+| Engine, worker or MCP server on your machine | `apps/engine/.env`. The engine, the worker and the MCP server load it on start. |
 | Console development server | `apps/console/.env.local`. |
 | Any other host | The host's environment or secret manager. |
 
@@ -65,6 +65,16 @@ You rarely need these. AI Visibility probes record the model they ran on, and
 | `GEMINI_TIMEOUT_MS` | `45000` | Timeout for Gemini calls in milliseconds, 5,000 to 120,000. |
 | `GEMINI_MAX_WORKERS` | `2` | Parallel Gemini calls per run, 1 to 5. |
 
+### Search traces
+
+AI Visibility answers keep the web searches the platform reported. See
+[Search traces](../workflows/ai-visibility.md#search-traces). ChatGPT,
+Perplexity and Grok searches are always recorded.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GEMINI_SEARCH_TRACE` | `false` | Set it to `true` to record Gemini's search queries and pages with each answer. Read Google's [Gemini API terms](https://ai.google.dev/gemini-api/terms) first. |
+
 ### Browser and network
 
 | Variable | Default | Meaning |
@@ -119,7 +129,7 @@ account's sign-up email when the user has email alerts turned on. When
 | `SMTP_PORT` | `587` | SMTP server port. |
 | `SMTP_USERNAME` | empty | SMTP user name. |
 | `SMTP_PASSWORD` | empty | Secret. SMTP password. |
-| `SMTP_FROM` | required when `SMTP_HOST` is set | Sender address, for example `Sleepwalker <alerts@example.com>`. |
+| `SMTP_FROM` | required when `SMTP_HOST` is set | Sender address, for example `Sleepwalker <alerts@example.com>`. In an `.env` file, put a value like this in double quotes: `SMTP_FROM="Sleepwalker <alerts@example.com>"`. Without the quotes, a shell that runs `source .env` fails at that line. |
 | `SMTP_STARTTLS` | `true` | Upgrade the connection with STARTTLS. |
 | `SMTP_SSL` | `false` | Connect with TLS from the start, usually on port 465. |
 
@@ -297,19 +307,5 @@ The [CLI](../cli/index.md) and the scripts in `examples/` read:
 
 | Variable | Meaning |
 |---|---|
-| `SLEEPWALKER_API_BASE_URL` | Engine address, for example `http://localhost:8000`. The examples default to it. |
+| `SLEEPWALKER_API_BASE_URL` | Engine address, for example `http://localhost:8000`. The examples and CLI 0.5.0 or newer default to it. |
 | `SLEEPWALKER_API_KEY` | Secret. An API key from the console. |
-
-## Removed settings
-
-Settings from the former hosted service no longer exist. Delete them from old
-environment files: `RESEND_API_KEY`, `RESEND_FROM_EMAIL`,
-`RESEND_WEBHOOK_SECRET`, `SLEEPWALKER_BLOCKED_USER_IDS`,
-`SLEEPWALKER_BLOCKED_USER_EMAILS`, `ENGINE_ALLOW_LEGACY_TOKEN`, `ENGINE_TOKEN`,
-`ENGINE_REQUIRE_AUTH` (the engine always requires sign-in now),
-`SLEEPWALKER_REFERRER` (use `SLEEPWALKER_REFERER`), `ENABLE_DIRECT_RUN_ENDPOINTS`, `ENABLE_MCP_TOOLBOX_ACTION_ENDPOINTS`,
-`PLAYWRIGHT_BROWSERS_PATH`, `MAX_CONCURRENT_BROWSERS`,
-`BROWSER_ACQUIRE_TIMEOUT`, `SLEEPWALKER_USER_URL`, and the console's
-`VITE_ENABLE_CREDIT_TOPUPS`, `VITE_STRIPE_CREDIT_CURRENCY`,
-`VITE_SLEEPWALKER_*_CENTS` and `VITE_BRIDGE_API_URL`. To send email through
-Resend, use its SMTP relay with the `SMTP_*` settings.

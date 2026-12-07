@@ -98,12 +98,17 @@ Fetches one AI Visibility prompt response chunk.
 | `result_index` | integer | No | Flattened result index. |
 | `platform` | string | No | Platform filter. |
 | `prompt_index` | integer | No | Prompt index. Defaults to 0. |
-| `include_citations` | boolean | No | Defaults to true. |
+| `include_citations` | boolean | No | Defaults to true. When false, the citations and the pages in `search_trace` are left out, and only their counts are returned. |
 | `max_chars` | integer | No | 1 to 25,000. |
 | `offset` | integer | No | Use for long responses. |
 
 Use this when the user wants the actual answer text, the citations or one
 specific prompt and platform response.
+
+The response also has `search_trace`: the web searches the platform reported
+before it answered, with their queries and the pages they returned. It is
+`null` when none was recorded. See
+[Search traces](../../workflows/ai-visibility.md#search-traces).
 
 ## get_sleepwalker_consistent_recommendations
 

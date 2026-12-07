@@ -34,7 +34,7 @@ tests:read
 ## Example request
 
 ```bash
-curl -s "http://localhost:8000/v1/tests/47d0f0e2-0000-0000-0000-000000000000" \
+curl -s "http://localhost:8000/v1/tests/11111111-0000-0000-0000-000000000000" \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
@@ -49,7 +49,7 @@ API = os.environ.get("SLEEPWALKER_API_BASE_URL", "http://localhost:8000")
 HEADERS = {"Authorization": f"Bearer {os.environ['SLEEPWALKER_API_KEY']}"}
 
 resp = requests.get(
-    f"{API}/v1/tests/47d0f0e2-0000-0000-0000-000000000000",
+    f"{API}/v1/tests/11111111-0000-0000-0000-000000000000",
     headers=HEADERS,
 )
 resp.raise_for_status()
@@ -59,7 +59,7 @@ print(resp.json())
 ```javascript title="JavaScript"
 const API = process.env.SLEEPWALKER_API_BASE_URL ?? "http://localhost:8000";
 const resp = await fetch(
-  `${API}/v1/tests/47d0f0e2-0000-0000-0000-000000000000`,
+  `${API}/v1/tests/11111111-0000-0000-0000-000000000000`,
   { headers: { Authorization: `Bearer ${process.env.SLEEPWALKER_API_KEY}` } },
 );
 const data = await resp.json();
@@ -71,7 +71,7 @@ console.log(data);
 ```json
 {
   "test": {
-    "id": "47d0f0e2-...",
+    "id": "11111111-...",
     "name": "Homepage",
     "brand_name": "Acme Outdoor",
     "test_type": "ai_citations",

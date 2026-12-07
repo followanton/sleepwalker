@@ -30,8 +30,9 @@ one target.
 ```
 
 A run with 3 prompts on 4 platforms has 12 probes. For each probe, Sleepwalker
-keeps the full answer, the citations and where the target appeared: in the
-answer text, in a cited URL or in a cited domain. Being cited is a stronger
+keeps the full answer, the citations, the web searches the platform reported
+and where the target appeared: in the answer text, in a cited URL or in a
+cited domain. Being cited is a stronger
 signal than a passing mention.
 
 ## Target

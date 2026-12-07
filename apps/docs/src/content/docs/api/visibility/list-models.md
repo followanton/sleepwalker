@@ -74,7 +74,9 @@ console.log(data);
     ],
     "openai": [
       { "id": "gpt-6-luna", "label": "GPT-6 Luna", "default": true, "tier": "standard", "credits_per_probe": "1.00" },
-      { "id": "gpt-6.1-sol", "label": "GPT-6.1 Sol", "default": false, "tier": "latest", "credits_per_probe": "6.00" },
+      { "id": "gpt-6.2-sol", "label": "GPT-6.2 Sol", "default": false, "tier": "latest", "credits_per_probe": "6.00" },
+      { "id": "gpt-6.1-sol", "label": "GPT-6.1 Sol", "default": false, "tier": "prior", "credits_per_probe": "6.00" },
+      { "id": "gpt-6.1-terra", "label": "GPT-6.1 Terra", "default": false, "tier": "standard", "credits_per_probe": "3.00" },
       { "id": "gpt-5.6-terra", "label": "GPT-5.6 Terra", "default": false, "tier": "prior", "credits_per_probe": "6.00" },
       { "id": "gpt-5.4-mini", "label": "GPT-5.4 mini", "default": false, "tier": "prior", "credits_per_probe": "1.00" }
     ],
@@ -91,7 +93,7 @@ console.log(data);
   },
   "roles": {
     "perplexity": { "default": "sonar", "latest": "sonar", "prior": "sonar" },
-    "openai": { "default": "gpt-6-luna", "latest": "gpt-6.1-sol", "prior": "gpt-5.6-terra" },
+    "openai": { "default": "gpt-6-luna", "latest": "gpt-6.2-sol", "prior": "gpt-6.1-sol" },
     "grok": { "default": "grok-4.3", "latest": "grok-4.7", "prior": "grok-4.3" },
     "gemini": { "default": "gemini-3.8-flash", "latest": "gemini-4-argon", "prior": "gemini-3.6-flash" }
   }
@@ -100,9 +102,9 @@ console.log(data);
 
 This example shows an instance with all four provider keys. Treat the response from your own instance as the source of truth: platforms can gain or lose selectable models, and a platform can offer only its default.
 
-`credits_per_probe` is the price for that specific model. Always read it from the response rather than inferring price from tier. Each model is priced individually by what it costs to run, so two models in the same tier can cost different amounts (a flagship that writes long, reasoned answers costs more than a cheaper flagship on the same tier). Entries with `default: true` are what runs use when nothing is selected. Their `credits_per_probe` applies like any other model's: 1 credit for the Perplexity and ChatGPT defaults, 3 for Gemini and 6 for Grok.
+`credits_per_probe` is the weight of that specific model: the number of credits one probe on it uses. Heavier models use more credits per answer, roughly following what the provider charges for them. Always read the value from the response rather than inferring it from the tier: two models in the same tier can use different amounts. Entries with `default: true` are what runs use when nothing is selected. Their `credits_per_probe` applies like any other model's: 1 credit for the Perplexity and ChatGPT defaults, 3 for Gemini and 6 for Grok.
 
-`tier` is a generation badge for grouping and role keywords, not a price: `latest` (current flagship), `prior` (previous generation, useful as a comparable baseline when providers release new models), `lite` (budget models) or `standard` (baseline). A platform's default can carry a badge too: Grok's default is its `prior` model. Its price is its own `credits_per_probe` like any other entry. Lite models may skip web search on some prompts and return fewer or no citations. They are the economical choice, not the most consistent one.
+`tier` is a generation badge for grouping and role keywords, not a weight: `latest` (current flagship), `prior` (previous generation, useful as a comparable baseline when providers release new models), `lite` (budget models) or `standard` (baseline). A platform's default can carry a badge too: Grok's default is its `prior` model. Its weight is its own `credits_per_probe` like any other entry. Lite models may skip web search on some prompts and return fewer or no citations. They are the economical choice, not the most consistent one.
 
 ## Roles
 

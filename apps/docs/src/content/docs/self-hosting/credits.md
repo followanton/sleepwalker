@@ -86,11 +86,12 @@ later why it was made.
 These never use credits: reading tests, runs, results, usage and activity;
 status polling; and requests rejected before any work starts.
 
-### AI Visibility model prices
+### AI Visibility model weights
 
-Each AI Visibility model has its own price per probe, set by what the model
-costs to run. Each platform has one default model, used when a run does not
-name one. The catalog in this release:
+Each AI Visibility model has its own number of credits per probe. The number
+is a weight, not a price: heavier models use more credits per answer, roughly
+following what the provider charges for them. Each platform has one default
+model, used when a run does not name one. The catalog in this release:
 
 | Platform | Model | Tier | Credits per probe |
 |---|---|---|---:|
@@ -109,8 +110,8 @@ name one. The catalog in this release:
 A default probe on all four platforms costs 1 + 1 + 6 + 3 = 11 credits. Your
 instance only offers the platforms whose provider key is set.
 [List visibility models](../api/visibility/list-models.md) returns the exact
-`credits_per_probe` for every model your instance offers, so price runs from
-that endpoint.
+`credits_per_probe` for every model your instance offers, so estimate runs
+from that endpoint.
 
 ## Enforcement
 

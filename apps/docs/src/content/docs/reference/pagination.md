@@ -43,7 +43,7 @@ curl -s "http://localhost:8000/v1/visibility/runs?limit=20" \
 Next page:
 
 ```bash
-curl -s "http://localhost:8000/v1/visibility/runs?limit=20&starting_after=6a75b22b-..." \
+curl -s "http://localhost:8000/v1/visibility/runs?limit=20&starting_after=22222222-..." \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 

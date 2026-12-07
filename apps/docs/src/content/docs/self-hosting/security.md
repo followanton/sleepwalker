@@ -198,6 +198,22 @@ A slow or hostile page cannot tie the engine up for long:
   (`MAX_ACTIVE_PAGE_ACTIONS_PER_USER`, 3 by default), whether they come from
   the console, an API key or MCP.
 
+## Privacy
+
+Two things to know when other people use your instance:
+
+- **Site icons.** The console shows site icons by loading them from Google's
+  favicon service, `https://www.google.com/s2/favicons`. The browser of each
+  console user sends Google the domains of your saved tests and the domains
+  that AI answers cite, which can include your competitors' sites. Each
+  request also carries the console's address as its referrer. The console has
+  no setting to turn this off.
+- **Sign-up form.** The console's sign-up form tells the user when an email
+  address already has an account. While sign-up is open to others, anyone can
+  use the form to check whether an address is registered. If that matters on
+  your instance, turn off sign-ups once your accounts exist. See
+  [Accounts and sign-up](#accounts-and-sign-up).
+
 ## MCP OAuth
 
 MCP clients can connect in two ways:

@@ -1,3 +1,5 @@
+import { DEFAULT_API_BASE_URL } from "./config.js";
+
 const RESET = "\u001b[0m";
 
 const CODES = {
@@ -82,7 +84,7 @@ export function styleStatus(theme, status) {
 export function renderWelcome(theme, options = {}) {
   const hasApiKey = Boolean(options.hasApiKey);
   const apiKeySource = options.apiKeySource || "missing";
-  const apiBaseUrl = options.apiBaseUrl || "https://api.sleepwalker.ai";
+  const apiBaseUrl = options.apiBaseUrl || DEFAULT_API_BASE_URL;
   const configError = options.configError || "";
   const command = (value) => theme.command(value);
   const section = (value) => theme.accent(value);
@@ -96,7 +98,7 @@ ${configError ? `  ${theme.warning("Config needs attention:")} ${configError}\n`
     ? `  ${theme.accent("API key detected")} ${muted(`(${apiKeySource})`)}
   ${command("sleepwalker menu")}          Open the interactive command menu.
   ${command("sleepwalker doctor")}        Check account, API reachability, and credits.
-  ${command("sleepwalker credits")}       Show prepaid credits.
+  ${command("sleepwalker credits")}       Show credits.
 `
     : `  ${command("sleepwalker init")}          Follow the setup checklist.
   ${command("sleepwalker auth key set <api_key>")}
@@ -118,7 +120,7 @@ ${section("More")}
 ${hasApiKey ? `  ${command("sleepwalker commands")}      Show every command and option.\n` : ""}  ${command("sleepwalker config show")}   Show local configuration.
 
 ${section("API base")}
-  ${theme.info(apiBaseUrl)}
+  ${configError ? theme.warning("Not available until the config issue above is fixed.") : theme.info(apiBaseUrl)}
 `;
 }
 
@@ -158,7 +160,7 @@ ${section("Actions")}
   ${command("sleepwalker page serialize <url>")} ${muted("[--max-chars 4000] [--offset 0]")}
   ${command("sleepwalker visibility suggest-prompts <url>")} ${muted("--brand <brand>")}
   ${command("sleepwalker visibility models")} ${muted("list selectable AI models per platform with credit prices")}
-  ${command("sleepwalker visibility run <url>")} ${muted("--brand <brand> --prompt <prompt> --platform <platform> [--model <platform=model|latest|prior>] [--watch] [--idempotency-key <key>]")}
+  ${command("sleepwalker visibility run <url>")} ${muted("--brand <brand> --prompt <prompt> --platform <platform> [--model <platform=model|default|latest|prior>] [--watch] [--idempotency-key <key>]")}
   ${command("sleepwalker visibility status <run_id>")} ${muted("[--results]")}
   ${command("sleepwalker visibility list")} ${muted("[--limit 20] [--status queued|running|completed|failed]")}
   ${command("sleepwalker ci score <url>")}
@@ -172,8 +174,9 @@ ${section("Global options")}
   ${theme.info("--version")}       Show version.
 
 ${section("Environment")}
-  ${theme.info("SLEEPWALKER_API_KEY")}       API key from the Sleepwalker Console.
-  ${theme.info("SLEEPWALKER_API_BASE_URL")}  API base URL. Defaults to https://api.sleepwalker.ai.
+  ${theme.info("SLEEPWALKER_API_KEY")}       API key from your Sleepwalker console.
+  ${theme.info("SLEEPWALKER_API_BASE_URL")}  Address of your engine. Defaults to ${DEFAULT_API_BASE_URL}.
+                            Plain http:// works only for localhost and loopback addresses.
 `;
 }
 

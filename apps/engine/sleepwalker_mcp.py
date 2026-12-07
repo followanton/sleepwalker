@@ -194,8 +194,8 @@ LOCAL_TOOL_TEXT: dict[str, mcp_tools.ToolText] = {
         description=(
             "Fetch one capped AI Visibility prompt response from a run stored on this computer. Use "
             "result_index or prompt_index for the flattened result list (same order as the status "
-            "ca_result), or platform + prompt_index for the Nth prompt on a platform. Preferred over full "
-            "include_results for reading large runs."
+            "ca_result), or platform + prompt_index for the Nth prompt on a platform. "
+            f"{mcp_tools.SEARCH_TRACE_TOOL_TEXT} Preferred over full include_results for reading large runs."
         ),
     ),
     "get_sleepwalker_summaries": mcp_tools.ToolText(

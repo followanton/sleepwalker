@@ -26,7 +26,11 @@ from uuid import UUID, uuid4
 import jwt
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from pydantic import BaseModel, Field
 
 from sleepwalker.core import process_url
@@ -40,6 +44,8 @@ from sleepwalker.ca_compare import compare_ca_results
 from sleepwalker.ca_prompt_satisfaction import analyze_prompt_satisfaction
 from sleepwalker.ac_prompts import generate_prompts as generate_ac_prompts
 from sleepwalker.ac_query import query_citations, _is_errored_result, _build_summary, _parse_platforms
+from sleepwalker.search_trace import normalize_search_trace, without_search_trace, without_source_lists
+from sleepwalker.storable import storable_json
 from sleepwalker.actions import (
     ActionActor,
     ActionDecision,
@@ -354,14 +360,60 @@ async def _lifespan(_app):
     yield
 
 
+class _StorableJSONResponse(JSONResponse):
+    """JSON response that does not fail on a character it cannot encode.
+
+    A lone surrogate from a provider (see sleepwalker/storable.py) would make
+    encoding the response raise after the work, and any credits, already
+    happened. Only then is the body cleaned and encoded again.
+    """
+
+    def render(self, content: Any) -> bytes:
+        try:
+            return super().render(content)
+        except UnicodeEncodeError:
+            return super().render(storable_json(content))
+
+
 app = FastAPI(
     title="Sleepwalker Engine API",
+    default_response_class=_StorableJSONResponse,
     version="0.1.0",
     docs_url="/docs" if ENABLE_API_DOCS else None,
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
     lifespan=_lifespan,
 )
+
+
+
+@app.exception_handler(StarletteHTTPException)
+async def _storable_http_exception_handler(request: Request, exc: StarletteHTTPException):
+    """FastAPI's error response, cleaned when its text cannot be encoded.
+
+    Error details can quote provider or page text. A lone surrogate in it would
+    turn the intended error into a 500.
+    """
+
+    try:
+        return await http_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        return _StorableJSONResponse(
+            {"detail": exc.detail},
+            status_code=exc.status_code,
+            headers=getattr(exc, "headers", None),
+        )
+
+
+@app.exception_handler(RequestValidationError)
+async def _storable_validation_exception_handler(request: Request, exc: RequestValidationError):
+    """FastAPI's 422 response, cleaned when the rejected input cannot be encoded."""
+
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except UnicodeEncodeError:
+        return _StorableJSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
+
 
 # Added before CORS so CORS wraps it and 413 responses carry CORS headers.
 app.add_middleware(_RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
@@ -1405,6 +1457,9 @@ def _visibility_result_to_ac_result(row: Dict[str, Any]) -> Dict[str, Any]:
         result["model"] = row.get("model")
     if row.get("probe_id"):
         result["visibility_probe_id"] = row.get("probe_id")
+    search_trace = normalize_search_trace(_mcp_dict(row.get("provider_metadata")).get("search_trace"))
+    if search_trace is not None:
+        result["search_trace"] = search_trace
     return result
 
 
@@ -1477,10 +1532,16 @@ def _build_visibility_ca_result(
         if platform not in platforms:
             platforms.append(platform)
 
+    # Each platform's block repeats its answers. The search trace is kept once,
+    # on the answer in ``results``.
     platform_results = {
         platform: _visibility_platform_result(
             platform=platform,
-            results=[item for item in results if _mcp_text(item.get("platform") or "unknown") == platform],
+            results=[
+                without_search_trace(item)
+                for item in results
+                if _mcp_text(item.get("platform") or "unknown") == platform
+            ],
             run=run,
             competitors=competitors,
             analysis_date=analysis_date,
@@ -2122,7 +2183,7 @@ def _enforce_api_key_rate_limit(
 
 
 def _require_visibility_action_endpoints_enabled() -> None:
-    """Reject infrastructure action endpoints unless explicitly enabled."""
+    """Reject AI Visibility action endpoints when ENABLE_VISIBILITY_ACTION_ENDPOINTS is false."""
     if not ENABLE_VISIBILITY_ACTION_ENDPOINTS:
         raise HTTPException(
             status_code=403,
@@ -2135,7 +2196,7 @@ def _toolbox_action_endpoints_enabled() -> bool:
 
 
 def _require_toolbox_action_endpoints_enabled() -> None:
-    """Reject toolbox micro-actions unless explicitly enabled."""
+    """Reject toolbox micro-actions when ENABLE_TOOLBOX_ACTION_ENDPOINTS is false."""
     if not _toolbox_action_endpoints_enabled():
         raise HTTPException(
             status_code=403,
@@ -2144,7 +2205,7 @@ def _require_toolbox_action_endpoints_enabled() -> None:
 
 
 def _require_visibility_probe_worker_enabled() -> None:
-    """Reject visibility probe worker execution unless explicitly enabled."""
+    """Reject visibility probe worker calls when ENABLE_VISIBILITY_PROBE_WORKER is false."""
     if not ENABLE_VISIBILITY_PROBE_WORKER:
         raise HTTPException(
             status_code=403,
@@ -2153,7 +2214,7 @@ def _require_visibility_probe_worker_enabled() -> None:
 
 
 def _require_content_run_worker_enabled() -> None:
-    """Reject queued Content Intelligence worker execution unless explicitly enabled."""
+    """Reject queued Content Intelligence worker calls when ENABLE_VISIBILITY_PROBE_WORKER is false."""
     if not ENABLE_VISIBILITY_PROBE_WORKER:
         raise HTTPException(
             status_code=403,
@@ -3537,6 +3598,9 @@ def _execute_visibility_probe(probe: Dict[str, Any]) -> Dict[str, Any]:
     }
     if prompt_provider_metadata:
         provider_metadata["provider_response"] = prompt_provider_metadata
+    search_trace = normalize_search_trace(first_result.get("search_trace"))
+    if search_trace is not None:
+        provider_metadata["search_trace"] = search_trace
     result_row = {
         "user_id": probe.get("user_id"),
         "run_id": probe.get("run_id"),
@@ -4498,10 +4562,10 @@ def create_visibility_run(
     body: VisibilityRunCreateRequest,
     request: Request,
 ) -> VisibilityRunCreateResponse:
-    """Create a queued infrastructure AI Visibility run.
+    """Create a queued AI Visibility run.
 
-    This endpoint is intentionally disabled by default until the migration,
-    credit grants, and execution worker are deployed together.
+    The run is queued and the worker executes its probes in the background.
+    Set ENABLE_VISIBILITY_ACTION_ENDPOINTS=false to turn this endpoint off.
     """
 
     _require_visibility_action_endpoints_enabled()
@@ -8827,10 +8891,15 @@ def _prompt_response_payload(
     })
     if item.get("model"):
         response["model"] = item.get("model")
+    search_trace = normalize_search_trace(item.get("search_trace"))
     if payload.include_citations is not False:
         response["citations"] = _mcp_string_list(item.get("citations"))
     else:
         response["citation_count"] = len(_mcp_string_list(item.get("citations")))
+        search_trace = without_source_lists(search_trace)
+    # None means the answer has no recorded trace: it failed, or it was
+    # stored before Sleepwalker recorded searches.
+    response["search_trace"] = search_trace
     return response
 
 
@@ -9523,6 +9592,64 @@ class SchedulerTickResponse(BaseModel):
     results: List[Dict[str, Any]]
 
 
+def _storable_arguments(args: tuple, kwargs: Dict[str, Any], name: str) -> tuple:
+    """Make the payload argument storable, whether it is passed by position or by name."""
+
+    if args:
+        return (storable_json(args[0]),) + tuple(args[1:]), kwargs
+    if name in kwargs:
+        return args, {**kwargs, name: storable_json(kwargs[name])}
+    return args, kwargs
+
+
+class _StorableTable:
+    """Query builder whose insert, update and upsert payloads are made storable."""
+
+    def __init__(self, builder: Any) -> None:
+        self._builder = builder
+
+    def insert(self, *args: Any, **kwargs: Any) -> Any:
+        args, kwargs = _storable_arguments(args, kwargs, "json")
+        return self._builder.insert(*args, **kwargs)
+
+    def update(self, *args: Any, **kwargs: Any) -> Any:
+        args, kwargs = _storable_arguments(args, kwargs, "json")
+        return self._builder.update(*args, **kwargs)
+
+    def upsert(self, *args: Any, **kwargs: Any) -> Any:
+        args, kwargs = _storable_arguments(args, kwargs, "json")
+        return self._builder.upsert(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._builder, name)
+
+
+class _StorableSupabaseClient:
+    """Supabase client that makes every value it writes storable.
+
+    AI answers, citations and error messages come from outside. A NUL or a
+    lone surrogate in them makes Postgres or the request encoding fail, which
+    used to re-run a paid probe or lose a saved-test run (see
+    sleepwalker/storable.py). Reads and every other attribute pass through.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def table(self, *args: Any, **kwargs: Any) -> _StorableTable:
+        return _StorableTable(self._client.table(*args, **kwargs))
+
+    def from_(self, *args: Any, **kwargs: Any) -> _StorableTable:
+        return _StorableTable(self._client.from_(*args, **kwargs))
+
+    def rpc(self, fn: str, *args: Any, **kwargs: Any) -> Any:
+        args, kwargs = _storable_arguments(args, kwargs, "params")
+        return self._client.rpc(fn, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
 def _get_supabase_client():
     """Get Supabase client with service role key (bypasses RLS)."""
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
@@ -9533,7 +9660,7 @@ def _get_supabase_client():
 
     try:
         from supabase import create_client
-        return create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+        return _StorableSupabaseClient(create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY))
     except Exception as e:
         logger.exception("Failed to create Supabase client: %s", e)
         raise HTTPException(status_code=500, detail="Failed to connect to database")

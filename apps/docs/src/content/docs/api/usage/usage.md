@@ -73,7 +73,7 @@ console.log(data);
 ```json
 {
   "profile": {
-    "user_id": "af408459-..."
+    "user_id": "44444444-..."
   },
   "credits": {
     "available_credit_units": "999993.00",
@@ -121,7 +121,7 @@ console.log(data);
       "entry_type": "reservation",
       "credit_units": "-4.00",
       "status": "settled",
-      "run_id": "6a75b22b-...",
+      "run_id": "22222222-...",
       "reservation_id": "d2e3f4a5-..."
     },
   ],
@@ -133,7 +133,7 @@ console.log(data);
       "actor_type": "api_key",
       "action_name": "content_intelligence.runs.create",
       "resource_type": "content_run",
-      "resource_id": "414cee1a-...",
+      "resource_id": "33333333-...",
       "event_type": "reservation",
       "raw_units": 1,
       "credit_units": "3.00",
@@ -152,7 +152,7 @@ console.log(data);
       "actor_type": "api_key",
       "action_name": "visibility.runs.create",
       "resource_type": "visibility_run",
-      "resource_id": "6a75b22b-...",
+      "resource_id": "22222222-...",
       "event_type": "reservation",
       "raw_units": 4,
       "credit_units": "4.00",
