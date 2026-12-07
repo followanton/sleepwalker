@@ -1,6 +1,6 @@
 ---
 title: List visibility models
-description: List available AI Visibility models, default selections, and per-probe credit pricing by platform.
+description: List available AI Visibility models, default selections, and credits per probe by platform.
 ---
 
 Lists the AI models each visibility platform can run on your instance.
@@ -10,7 +10,7 @@ The response only includes platforms whose provider key is set on the engine:
 `grok` needs `XAI_API_KEY` and `gemini` needs `GEMINI_API_KEY`. A run that asks
 for a missing platform fails with `400` and the reason `platform_not_configured`.
 
-Every platform has one default model, marked with `"default": true`. Runs that do not select a model use the default at that model's own price. Use this endpoint to build model pickers instead of hardcoding model IDs: the selectable set can change between releases, and requests that name a model outside this list are rejected when the run is created.
+Every platform has one default model, marked with `"default": true`. Runs that do not select a model use the default at that model's own credits per probe. Use this endpoint to build model pickers instead of hardcoding model IDs: the selectable set can change between releases, and requests that name a model outside this list are rejected when the run is created.
 
 ## Endpoint
 
@@ -114,13 +114,13 @@ Roles may share a model: a platform with a single model (Perplexity) maps
 `default`, `latest` and `prior` to the same ID, and a badged default fills its
 own role (Grok's default is also its `prior`).
 
-Role names are also accepted directly as model values when creating a run: `"models": {"openai": "latest"}` resolves to that platform's current latest model at creation time. The probe stores the resolved model ID, and the price follows the resolved model, so a role that resolves to the default costs that default's own `credits_per_probe`.
+Role names are also accepted directly as model values when creating a run: `"models": {"openai": "latest"}` resolves to that platform's current latest model at creation time. The probe stores the resolved model ID, and the credits follow the resolved model, so a role that resolves to the default uses that default's own `credits_per_probe`.
 
 Several models can share a tier (for example a superseded flagship kept for cross-version studies); the roles table names the one a keyword resolves to. Role keywords track the platform's current model for that slot and can change when the catalog updates. Pin an exact model ID when a study depends on a specific version.
 
 ## Using a model in a run
 
-Pass a model per platform when creating a run. See [Create visibility run](create-run.md) for the `models` map (matrix mode), the probe `model` field (explicit probes), and how tier pricing interacts with partial funding.
+Pass a model per platform when creating a run. See [Create visibility run](create-run.md) for the `models` map (matrix mode), the probe `model` field (explicit probes), and how credits per model interact with partial funding.
 
 ## Errors
 

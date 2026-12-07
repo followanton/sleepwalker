@@ -737,7 +737,7 @@ class ACGeneratePromptsRequest(BaseModel):
     """Request to generate AI Citations prompts for a URL."""
     url: str = Field(..., max_length=MAX_URL_CHARS, description="Target URL to extract content from")
     brand_name: str = Field(..., max_length=MAX_NAME_CHARS, description="Brand/company name to track")
-    language: Optional[str] = Field(None, max_length=20, description="ISO 639-1 language code (e.g., 'nl', 'ja', 'et') for prompt language")
+    language: Optional[str] = Field(None, max_length=20, description="ISO 639-1 language code (e.g., 'nl', 'ja', 'de') for prompt language")
     country: Optional[str] = Field(None, max_length=20, description="ISO 3166-1 country code (e.g., 'NL', 'JP', 'EE') for market context")
 
 

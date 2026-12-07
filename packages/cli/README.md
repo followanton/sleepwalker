@@ -28,7 +28,7 @@ Or run one command without installing:
 npx -y @sleepwalkerai/cli okf export https://www.example.com
 ```
 
-The CLI needs Node.js 18.17 or newer.
+The CLI needs Node.js 20 or newer.
 
 ## Connect to your engine
 
@@ -64,8 +64,11 @@ environment variable or from the config file:
 - If the address breaks the rule, the CLI stops with an error and sends no
   request.
 
-Give the address without a path. The CLI calls `/v1/...` at the root of that
-host.
+An address can include a path, for an engine served under a prefix such as
+`https://example.com/sleepwalker`. The CLI adds `/v1/...` to it. The address
+must not include a user name, password, query string or fragment, and the
+CLI does not follow redirects, so requests and your API key only go to the
+address you set.
 
 ### API key
 
@@ -188,7 +191,7 @@ sleepwalker visibility models
 
 It lists every model ID per platform, marks the default, and shows the credits
 for one probe and the models behind `latest` and `prior`. `--model` also takes
-a model ID from that list. Each model has its own credit price. To see which
+a model ID from that list. Each model uses its own number of credits per probe. To see which
 model gave an answer, run
 `sleepwalker visibility status <run_id> --results --json`.
 

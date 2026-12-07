@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 
 import engine_service
 import local_store
@@ -167,6 +168,13 @@ class TestEngineDatabaseWrites:
         assert inner.calls == [("table", "runs"), ("insert", {"explanation": "x"}, {})]
 
 
+class _CountBody(BaseModel):
+    """Request body for the 422 test. Defined here, not in the test, so FastAPI
+    can resolve the annotation and reads it from the body."""
+
+    count: int
+
+
 class TestEngineResponses:
     def test_a_response_with_a_lone_half_is_sent_cleaned(self):
         path = "/test-storable-response"
@@ -197,21 +205,37 @@ class TestEngineResponses:
         assert response.json() == {"detail": f"Page extraction failed: {REPLACEMENT}"}
 
     def test_rejected_input_with_a_lone_half_is_still_a_422(self):
+        # The JSON escape \ud83d is valid JSON text, but it decodes to half of
+        # an emoji pair. FastAPI's own 422 response repeats the rejected input
+        # and would fail to encode it, which turns the 422 into a 500.
         path = "/test-storable-validation"
 
-        def needs_a_number(count: int):
-            return {"count": count}
+        def needs_a_number(body: _CountBody):
+            return {"count": body.count}
 
-        engine_service.app.add_api_route(path, needs_a_number, methods=["GET"])
+        engine_service.app.add_api_route(path, needs_a_number, methods=["POST"])
         try:
-            response = TestClient(engine_service.app, raise_server_exceptions=False).get(
-                path, params={"count": f"x{HIGH}".encode("utf-8", "surrogatepass")}
+            response = TestClient(engine_service.app, raise_server_exceptions=False).post(
+                path, content='{"count": "x\\ud83d"}', headers={"content-type": "application/json"}
             )
         finally:
             engine_service.app.router.routes[:] = [
                 route for route in engine_service.app.router.routes if getattr(route, "path", None) != path
             ]
         assert response.status_code == 422
+        assert response.json()["detail"][0]["input"] == f"x{REPLACEMENT}"
+
+    def test_without_the_handler_the_422_would_fail(self):
+        import asyncio
+
+        from fastapi.exception_handlers import request_validation_exception_handler
+        from fastapi.exceptions import RequestValidationError
+
+        error = RequestValidationError(
+            [{"type": "int_parsing", "loc": ("body", "count"), "msg": "Input should be an integer", "input": f"x{HIGH}"}]
+        )
+        with pytest.raises(UnicodeEncodeError):
+            asyncio.run(request_validation_exception_handler(None, error))
 
     def test_ordinary_errors_are_unchanged(self):
         path = "/test-storable-plain-error"

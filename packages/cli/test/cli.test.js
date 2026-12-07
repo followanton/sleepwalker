@@ -1235,3 +1235,95 @@ test("okf export recovers the URL when a mode flag is typed before it", async ()
   assert.equal(contentPayload.technical, false);
   assert.equal(contentPayload.url, "https://a.example/start");
 });
+
+// --- engine address and config file hardening ---
+
+test("refuses an API base URL with a user name or password and never repeats it", async () => {
+  for (const value of [
+    "https://user:s3cret-value@engine.example.com",
+    "https://s3cret-value@engine.example.com",
+    "http://user:s3cret-value@localhost:8000",
+  ]) {
+    const { io, requests } = memoryIo({
+      env: { SLEEPWALKER_API_KEY: "sw_api_live_test", SLEEPWALKER_API_BASE_URL: value },
+    });
+    await assert.rejects(
+      () => runCli(["credits"], io),
+      (error) => {
+        assert.match(error.message, /must not contain a user name or password/);
+        assert.doesNotMatch(error.message, /s3cret-value/);
+        return true;
+      },
+    );
+    assert.equal(requests.length, 0, value);
+
+    const shown = memoryIo({ env: { SLEEPWALKER_API_BASE_URL: value } });
+    await runCli(["config", "show"], shown.io).catch(() => {});
+    assert.doesNotMatch(shown.stdout() + shown.stderr(), /s3cret-value/, value);
+  }
+});
+
+test("refuses an API base URL with a query string or a fragment", async () => {
+  for (const value of ["https://engine.example.com/?token=1", "https://engine.example.com/#part"]) {
+    const { io, requests } = memoryIo({
+      env: { SLEEPWALKER_API_KEY: "sw_api_live_test", SLEEPWALKER_API_BASE_URL: value },
+    });
+    await assert.rejects(() => runCli(["credits"], io), /must not contain a query string/);
+    assert.equal(requests.length, 0, value);
+  }
+});
+
+test("keeps a path prefix in the API base URL", async () => {
+  const { io, requests } = memoryIo({
+    env: {
+      SLEEPWALKER_API_KEY: "sw_api_live_test",
+      SLEEPWALKER_API_BASE_URL: "https://engine.example.com/sleepwalker/",
+    },
+  });
+  await runCli(["credits"], io);
+  assert.equal(requests.length, 1);
+  const sent = new URL(requests[0].url);
+  assert.equal(`${sent.origin}${sent.pathname}`, "https://engine.example.com/sleepwalker/v1/usage");
+  assert.equal(validateApiBaseUrl("https://engine.example.com/sleepwalker/"), "https://engine.example.com/sleepwalker");
+});
+
+test("does not follow redirects from the engine", async () => {
+  const { io, requests } = memoryIo({
+    env: { SLEEPWALKER_API_KEY: "sw_api_live_test", SLEEPWALKER_API_BASE_URL: "https://engine.example.com" },
+    responses: [{ status: 307, headers: { location: "http://elsewhere.example/v1/usage" }, body: "" }],
+  });
+  await assert.rejects(() => runCli(["credits"], io), /answered with a redirect \(HTTP 307\)/);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].options.redirect, "manual");
+});
+
+test("a config file that is not valid JSON is reported without quoting it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleepwalker-cli-test-"));
+  fs.writeFileSync(path.join(dir, "config.json"), '{"apiKey": "sw_api_live_SECRETSECRET"', "utf8");
+  const { io, requests } = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: dir } });
+  await assert.rejects(
+    () => runCli(["credits"], io),
+    (error) => {
+      assert.match(error.message, /is not valid JSON/);
+      assert.doesNotMatch(error.message, /SECRET/);
+      return true;
+    },
+  );
+  assert.equal(requests.length, 0);
+});
+
+test("writing the config replaces a symbolic link instead of following it", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sleepwalker-cli-test-"));
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "sleepwalker-cli-outside-")), "target.json");
+  fs.writeFileSync(outside, "{}\n");
+  fs.symlinkSync(outside, path.join(dir, "config.json"));
+  const { io } = memoryIo({ env: { SLEEPWALKER_CONFIG_DIR: dir } });
+  await runCli(["config", "set", "api-base-url", "https://engine.example.com"], io);
+  assert.equal(fs.readFileSync(outside, "utf8"), "{}\n");
+  const stat = fs.lstatSync(path.join(dir, "config.json"));
+  assert.ok(stat.isFile());
+  assert.equal(stat.mode & 0o777, 0o600);
+  const stored = JSON.parse(fs.readFileSync(path.join(dir, "config.json"), "utf8"));
+  assert.equal(stored.apiBaseUrl, "https://engine.example.com");
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
+});

@@ -840,6 +840,21 @@ class TestAddressesWithUserNames:
         urls = [source["url"] for source in trace["searches"][0]["sources"]]
         assert urls == ["https://a.example/x?y=1#z", "https://evil.example/login"]
 
+    def test_an_address_with_a_backslash_is_left_out(self):
+        # A browser opens evil.example for this text; Python would read acme.example.
+        trace = perplexity_agent_trace(
+            {
+                "output": [
+                    {
+                        "type": "search_results",
+                        "queries": ["q"],
+                        "results": [{"url": "https://evil.example\\@acme.example/login"}, {"url": "https://acme.example/ok"}],
+                    }
+                ]
+            }
+        )
+        assert [source["url"] for source in trace["searches"][0]["sources"]] == ["https://acme.example/ok"]
+
     def test_an_address_with_nothing_after_the_user_name_is_left_out(self):
         trace = perplexity_agent_trace(
             {"output": [{"type": "search_results", "queries": ["q"], "results": [{"url": "https://user@"}]}]}

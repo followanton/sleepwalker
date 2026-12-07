@@ -150,6 +150,11 @@ def _clean_url(value: Any) -> str:
     url = value.strip()
     if not url or _UNSAFE_CHARS.search(url):
         return ""
+    # Browsers read a backslash as a slash, Python's URL parser does not, so
+    # "https://evil.example\\@acme.example/" would be stored under the wrong
+    # host. Such an address is left out.
+    if "\\" in url:
+        return ""
     url = strip_provider_tracking(url).rstrip("?&")
     try:
         parts = urlsplit(url)

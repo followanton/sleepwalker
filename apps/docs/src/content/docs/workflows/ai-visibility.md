@@ -48,7 +48,7 @@ instead of one large payload.
 
 ## Search traces
 
-Before an AI platform answers, it searches the web. The searches show how the
+Before an AI platform answers, it can search the web. The searches show how the
 platform read the prompt: what it looked for, in its own words, and which pages
 came back. Sleepwalker records them with each answer as `search_trace`.
 
@@ -122,10 +122,10 @@ a search returned but the answer did not cite is not a citation mention.
 1 probe = that model's credits_per_probe
 ```
 
-Each model has its own price per probe. The defaults are 1 credit for
-Perplexity and ChatGPT, 3 for Gemini and 6 for Grok. A run's cost is the sum
-of its probes' prices. [List visibility models](../api/visibility/list-models.md)
-returns the exact prices on your instance.
+Each model uses its own number of credits per probe. The defaults are 1 credit
+for Perplexity and ChatGPT, 3 for Gemini and 6 for Grok. A run uses the sum of
+its probes' credits. [List visibility models](../api/visibility/list-models.md)
+returns the exact numbers on your instance.
 
 ```text
 100 prompts x 4 platforms, all default models = 100 x (1 + 1 + 3 + 6) = 1,100 credits

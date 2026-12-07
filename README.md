@@ -278,11 +278,13 @@ connect your client to `http://localhost:8002/mcp`. Hosted
 connectors that use OAuth need a public HTTPS address. See the
 [MCP server guide](mcp/README.md).
 
-**CLI.** CLI 0.5.0 or newer talks to `http://localhost:8000` by default. It
-uses the same API key:
+**CLI.** CLI 0.5.0 or newer talks to `http://localhost:8000` by default. The
+`export` line below makes older versions do the same. The CLI uses the same API
+key:
 
 ```bash
 npm install -g @sleepwalkerai/cli
+export SLEEPWALKER_API_BASE_URL=http://localhost:8000
 sleepwalker doctor
 sleepwalker visibility run https://www.example.com \
   --brand "Acme Outdoor" \

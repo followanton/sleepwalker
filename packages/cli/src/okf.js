@@ -1,4 +1,4 @@
-// Open Knowledge Format (OKF v0.1) export — local, dependency-free.
+// Open Knowledge Format (OKF v0.1) export: local and dependency-free.
 //
 // This module holds the PURE transforms: HTML string -> OKF bundle files.
 // It performs no network and no filesystem I/O (except writeBundle, which is
@@ -26,7 +26,7 @@ import {
 } from "./okf-technical.js";
 
 // Bundles are "agent-ready markdown": hostile page bytes (control characters,
-// ANSI escapes, bidi overrides — raw or entity-encoded) must never reach the
+// ANSI escapes and bidi overrides, raw or entity-encoded) must never reach the
 // emitted files, both so strict YAML consumers can parse the frontmatter and
 // so cat-ing a bundle can't inject terminal escapes or Trojan-Source spoofing.
 function sanitizeText(value) {
@@ -287,7 +287,7 @@ function htmlToMarkdown(fragment, baseUrl) {
 
 // renderConcept re-adds the title as the top H1, so drop a leading body heading
 // that merely repeats it (avoids "# Title" appearing twice). A *different* first
-// heading is kept — it's real page structure.
+// heading is kept: it's real page structure.
 function stripLeadingDuplicateH1(body, title) {
   const m = /^#\s+(.+?)\s*\n+/.exec(body);
   if (!m) return body;
@@ -368,7 +368,7 @@ function humanizeFromUrl(url) {
   }
 }
 
-// Extract one page into an OKF concept (pure). No timestamp — caller adds it.
+// Extract one page into an OKF concept (pure). No timestamp: the caller adds it.
 export function extractConcept(html, url) {
   const source = String(html || "");
   const title =

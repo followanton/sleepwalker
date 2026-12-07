@@ -1,4 +1,4 @@
-// Technical snapshot for OKF bundles (okf export --technical) — local, dependency-free.
+// Technical snapshot for OKF bundles (okf export --technical): local and dependency-free.
 //
 // This module holds the PURE transforms: raw HTML + response metadata ->
 // markdown body for a "TechnicalSnapshot" concept. It reconstructs the page's

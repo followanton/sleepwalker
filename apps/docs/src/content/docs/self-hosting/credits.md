@@ -97,9 +97,11 @@ model, used when a run does not name one. The catalog in this release:
 |---|---|---|---:|
 | Perplexity | Sonar (default) | standard | 1 |
 | ChatGPT (`openai`) | GPT-6 Luna (default) | standard | 1 |
-| ChatGPT (`openai`) | GPT-5.4 mini | prior | 1 |
+| ChatGPT (`openai`) | GPT-6.2 Sol | latest | 6 |
+| ChatGPT (`openai`) | GPT-6.1 Sol | prior | 6 |
+| ChatGPT (`openai`) | GPT-6.1 Terra | standard | 3 |
 | ChatGPT (`openai`) | GPT-5.6 Terra | prior | 6 |
-| ChatGPT (`openai`) | GPT-6.1 Sol | latest | 6 |
+| ChatGPT (`openai`) | GPT-5.4 mini | prior | 1 |
 | Grok | Grok 4.3 (default) | prior | 6 |
 | Grok | Grok 4.7 | latest | 15 |
 | Gemini | Gemini 3.8 Flash (default) | standard | 3 |
@@ -120,7 +122,7 @@ the balance before any provider call.
 
 AI Visibility runs always use the credit ledger:
 
-- Creating a run reserves each probe's price.
+- Creating a run reserves each probe's credits.
 - A probe that returns a usable answer or citations settles its credits.
 - A probe that fails without a usable result releases them.
 - If the balance cannot fund every probe, the run queues the probes it can
@@ -129,8 +131,8 @@ AI Visibility runs always use the credit ledger:
 
 Serialization, prompt suggestions, trend discovery, content scoring, direct
 Content Intelligence runs and saved test runs (manual and scheduled) reserve
-their price before they start, settle it when they produce a result and
-release it when they do not. A request the balance cannot cover fails with
+their credits before they start, settle them when they produce a result and
+release them when they do not. A request the balance cannot cover fails with
 `402` before any work starts. A scheduled run the balance cannot cover is
 skipped and tried again on a later scheduler tick.
 

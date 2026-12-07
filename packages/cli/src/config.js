@@ -28,7 +28,12 @@ export function readConfig(env = process.env) {
     if (error && error.code === "ENOENT") {
       return {};
     }
-    throw new Error(`Could not read Sleepwalker config at ${file}: ${error.message}`);
+    // Never repeat the parser's message: it quotes part of the file, which
+    // can be part of the stored API key.
+    const reason = error instanceof SyntaxError
+      ? "the file is not valid JSON"
+      : `the file could not be read (${(error && error.code) || "unknown error"})`;
+    throw new Error(`Could not read Sleepwalker config at ${file}: ${reason}. Fix or delete the file.`);
   }
 }
 
@@ -37,10 +42,21 @@ export function writeConfig(config, env = process.env) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.chmodSync(dir, 0o700);
   const file = configPath(env);
-  fs.writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, {
+  // Write a new file and rename it over the old one: the file is never
+  // readable by others while it is written, and a symbolic link at the config
+  // path is replaced instead of followed.
+  const temporary = path.join(dir, `.config.json.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
+    flag: "wx",
   });
+  try {
+    fs.renameSync(temporary, file);
+  } catch (error) {
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
   fs.chmodSync(file, 0o600);
 }
 
@@ -89,7 +105,17 @@ export function validateApiBaseUrl(value) {
       "HTTP API base URLs are only allowed for localhost or loopback addresses. Use https:// for remote API hosts.",
     );
   }
-  return parsed.toString().replace(/\/+$/, "");
+  if (parsed.username || parsed.password) {
+    throw apiBaseUrlError(
+      "API base URL must not contain a user name or password. Put the API key in SLEEPWALKER_API_KEY or run `sleepwalker auth key set`.",
+    );
+  }
+  if (parsed.search || parsed.hash) {
+    throw apiBaseUrlError("API base URL must not contain a query string (?) or a fragment (#).");
+  }
+  // A path is kept, so an engine served under a prefix such as
+  // https://example.com/sleepwalker works.
+  return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
 }
 
 // Resolves the API base URL and where it came from. The environment variable

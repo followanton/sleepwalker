@@ -13,7 +13,7 @@ One probe is one prompt sent to one platform for one target entity.
 |---|---|---|
 | `create_sleepwalker_visibility_run` | Queue a saved AI Visibility run. | `visibility:runs:create` |
 | `cancel_sleepwalker_visibility_run` | Cancel a run's queued probes and release their credits. | `visibility:runs:create` |
-| `list_sleepwalker_visibility_models` | List selectable AI models per platform, with prices. | `runs:read` |
+| `list_sleepwalker_visibility_models` | List selectable AI models per platform, with their credits per probe. | `runs:read` |
 | `list_sleepwalker_visibility_runs` | List direct AI Visibility runs. | `runs:read` |
 | `get_sleepwalker_visibility_run_status` | Poll one run and optionally include results. | `runs:read` |
 | `get_sleepwalker_prompt_response` | Fetch one probe's full response, citations and search trace. | `runs:read` |
@@ -79,7 +79,7 @@ Each probe can include:
 ## Model selection
 
 Every platform runs its default model unless another one is chosen, and every
-model, defaults included, has its own price per probe. Choose a model in one of
+model, defaults included, has its own credits per probe. Choose a model in one of
 two ways:
 
 - Matrix mode: pass a `models` map, for example
@@ -91,7 +91,7 @@ keyword: `latest` (the current flagship), `prior` (the previous generation) or
 `default`. Keywords resolve to the platform's current model when the run is
 created. Pin an exact ID when a study depends on a specific version.
 
-Prices differ by model, not just by tier, so call
+Credits per probe differ by model, not just by tier, so call
 `list_sleepwalker_visibility_models` and add up `credits_per_probe` before you
 quote a cost. Invalid selections fail before any credits are reserved.
 
@@ -102,8 +102,8 @@ quote a cost. Invalid selections fail before any credits are reserved.
   "visibility_run": {
     "run_id": "22222222-...",
     "status": "queued",
-    "estimated_credits": "20.00",
-    "reserved_credits": "20.00",
+    "estimated_credits": "55.00",
+    "reserved_credits": "55.00",
     "probe_count": 20,
     "queued_probe_count": 20,
     "skipped_probe_count": 0,
@@ -175,13 +175,13 @@ client fetches the full answers and citations only when needed.
 
 A queued probe costs its model's `credits_per_probe` from
 `list_sleepwalker_visibility_models`. A run reserves the sum of its probes'
-prices.
+credits.
 
 | Request | Probes | Credits |
 |---|---:|---:|
 | 5 prompts x 4 platforms, all defaults (1 + 1 + 6 + 3 credits) | 20 | 55 |
 | 30 prompts x Perplexity, default | 30 | 30 |
-| 10 prompts, one platform pinned to a model priced at 6 credits | 10 | 60 |
+| 10 prompts, one platform pinned to a model that uses 6 credits | 10 | 60 |
 
 ## Cancelling a run
 

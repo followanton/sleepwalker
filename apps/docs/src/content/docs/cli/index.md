@@ -25,7 +25,7 @@ Or run one command without installing:
 npx -y @sleepwalkerai/cli doctor
 ```
 
-The CLI needs Node.js 18.17 or newer.
+The CLI needs Node.js 20 or newer.
 
 ## Point the CLI at your instance
 
@@ -60,8 +60,11 @@ from the environment variable or from the config file:
 - If the address breaks the rule, the CLI stops with an error and sends no
   request. `sleepwalker doctor` reports it as a failed check.
 
-Give the address without a path. The CLI calls `/v1/...` at the root of that
-host.
+An address can include a path, for an engine served under a prefix such as
+`https://example.com/sleepwalker`. The CLI adds `/v1/...` to it. The address
+must not include a user name, password, query string or fragment, and the
+CLI does not follow redirects, so requests and your API key only go to the
+address you set.
 
 Version 0.5.0 changed the default address to `http://localhost:8000`. An
 address that an earlier version stored still wins over the default. To check
@@ -154,7 +157,7 @@ Suggest prompts:
 sleepwalker visibility suggest-prompts https://www.example.com --brand "Acme Outdoor"
 ```
 
-List the models your instance offers, with their credit prices:
+List the models your instance offers, with their credits per probe:
 
 ```bash
 sleepwalker visibility models

@@ -69,9 +69,9 @@ The first release of Sleepwalker as a self-hosted app.
 - Text that cannot be stored, a NUL character or half of an emoji pair, is
   cleaned before it is saved or returned, so one such character in an AI
   answer cannot make a probe run again or lose a saved-test run.
-- Page addresses in search traces lose any user name or password, and the MCP
-  tools describe search queries and page titles as untrusted text from the
-  web.
+- Page addresses in search traces lose any user name or password, addresses
+  with a backslash are left out, and the MCP tools describe search queries and
+  page titles as untrusted text from the web.
 - CI pins every action to a commit, verifies the gitleaks download against its
   release checksums, and checks commit authors and messages.
 
@@ -91,6 +91,18 @@ Changes to `@sleepwalkerai/cli` and the earlier developer docs, by date.
   stops the command before any request is sent.
 - Help, `init` and the README describe a self-hosted engine and your own
   console.
+- An engine address can include a path, such as
+  `https://example.com/sleepwalker`. It must not include a user name, password,
+  query string or fragment.
+- The CLI does not follow redirects, so a request and its API key only go to
+  the address you set.
+- The config file is written to a new file and renamed into place, so it is
+  never readable by others while it is written and a link at its path is not
+  followed. An unreadable config file is reported without quoting it.
+- Needs Node.js 20 or newer.
+- If you used the former hosted service, remove its saved key with
+  `sleepwalker auth key clear`. Without a saved address, the CLI now sends a
+  saved key to the engine on your own machine.
 
 #### Added
 - The npm package now includes the MIT `LICENSE` file.
