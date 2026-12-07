@@ -17,7 +17,10 @@
 name: sleepwalker
 
 # One image runs the engine, the worker and the MCP server; only the command
-# differs. The engine service builds it and the others reuse it.
+# differs. The engine service builds it and the others reuse it. The images
+# are not published to a registry yet, so Compose builds them on this machine
+# (pull_policy: build) and the services that reuse the engine image never try
+# to download it (pull_policy: never).
 x-engine-service: &engine-service
   image: ghcr.io/followanton/sleepwalker-engine:0.1.0
   # The local Supabase stack runs on the host machine.
@@ -30,6 +33,7 @@ x-engine-service: &engine-service
 services:
   engine:
     <<: *engine-service
+    pull_policy: build
     build:
       context: ../../apps/engine
       dockerfile: Dockerfile
@@ -51,6 +55,7 @@ services:
 
   worker:
     <<: *engine-service
+    pull_policy: never
     command: ["python", "visibility_probe_worker.py"]
     init: true
     # The worker only calls the engine, so it gets no Supabase or provider keys.
@@ -110,6 +115,7 @@ services:
 
   mcp:
     <<: *engine-service
+    pull_policy: never
     profiles: ["mcp"]
     # Only the settings mcp_server_cloud.py reads. The MCP server never gets the
     # provider keys, the JWT secret, the worker and scheduler secrets or SMTP.
@@ -166,6 +172,7 @@ services:
       start_period: 30s
 
   console:
+    pull_policy: build
     build:
       context: ../../apps/console
       dockerfile: Dockerfile
