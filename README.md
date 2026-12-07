@@ -36,6 +36,10 @@ ways to run it:
 Sleepwalker is maintained when time allows. See [SUPPORT.md](SUPPORT.md) for
 where to ask questions and report bugs.
 
+<p align="center">
+  <img src="assets/screenshots/dashboard.png" alt="The Sleepwalker console: tracked pages, mention rate over the last week and results per AI platform" width="100%">
+</p>
+
 ## Features
 
 - AI Visibility runs across ChatGPT (OpenAI), Perplexity, Grok (xAI) and
@@ -57,6 +61,25 @@ where to ask questions and report bugs.
   and the results in a local SQLite file.
 - The [`@sleepwalkerai/cli`](packages/cli/README.md) command-line client,
   including a free `okf export` that runs entirely on your machine.
+
+## Screenshots
+
+An AI Visibility test: the mention rate over the last runs, per platform, and
+how the brand was mentioned.
+
+<img src="assets/screenshots/visibility-test.png" alt="An AI Visibility test with the mention rate of the last five runs, platform filters and counts of mention types" width="100%">
+
+One ChatGPT answer with its citations and the web searches ChatGPT ran before
+it answered. Pages on the tracked site are highlighted.
+
+<img src="assets/screenshots/visibility-answer.png" alt="A ChatGPT answer that names Acme Outdoor, with its citations and two web searches with their queries and pages" width="100%">
+
+A Content Intelligence result for one page: content score, depth, freshness
+and recommendations.
+
+<img src="assets/screenshots/content-result.png" alt="A Content Intelligence result with the content score over five runs, depth and freshness ratings and recommendations" width="100%">
+
+The screenshots use made-up example data.
 
 ## Architecture
 

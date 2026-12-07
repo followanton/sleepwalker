@@ -13,8 +13,8 @@
 
   <g font-size="15">
     <!-- command -->
-    <text x="36" y="90"><tspan fill="#22c55e">$</tspan> <tspan fill="#f5f3ef">sleepwalker visibility run https://yourbrand.com \</tspan></text>
-    <text x="36" y="116" fill="#f5f3ef">    --brand YourBrand \</text>
+    <text x="36" y="90"><tspan fill="#22c55e">$</tspan> <tspan fill="#f5f3ef">sleepwalker visibility run https://example.com \</tspan></text>
+    <text x="36" y="116" fill="#f5f3ef">    --brand &quot;Acme Outdoor&quot; \</text>
     <text x="36" y="142" fill="#f5f3ef">    --prompt "best ai visibility platform 2026" \</text>
     <text x="36" y="168" fill="#f5f3ef">    --platform perplexity,openai,grok,gemini --watch</text>
 
@@ -27,8 +27,8 @@
     <text x="36" y="304" fill="#22c55e" font-weight="700">AI Visibility</text>
     <text x="36" y="334"><tspan fill="#8a8a8a">Run ID    </tspan> <tspan fill="#22d3ee">vis_2f81c4</tspan></text>
     <text x="36" y="360"><tspan fill="#8a8a8a">Status    </tspan> <tspan fill="#22c55e">completed</tspan></text>
-    <text x="36" y="386"><tspan fill="#8a8a8a">URL       </tspan> <tspan fill="#60a5fa">https://yourbrand.com</tspan></text>
-    <text x="36" y="412"><tspan fill="#8a8a8a">Target    </tspan> <tspan fill="#f5f3ef">YourBrand</tspan></text>
+    <text x="36" y="386"><tspan fill="#8a8a8a">URL       </tspan> <tspan fill="#60a5fa">https://example.com</tspan></text>
+    <text x="36" y="412"><tspan fill="#8a8a8a">Target    </tspan> <tspan fill="#f5f3ef">Acme Outdoor</tspan></text>
     <text x="36" y="438"><tspan fill="#8a8a8a">Platforms </tspan> <tspan fill="#f5f3ef">perplexity, openai, grok, gemini</tspan></text>
     <text x="36" y="464"><tspan fill="#8a8a8a">Prompts   </tspan> <tspan fill="#f5f3ef">1</tspan></text>
     <text x="36" y="490"><tspan fill="#8a8a8a">Probes    </tspan> <tspan fill="#f5f3ef">4</tspan></text>
