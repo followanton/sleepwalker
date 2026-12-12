@@ -54,7 +54,7 @@ browser ---> console (3000) ---> engine API (8000) ---> AI providers, target pag
 - An OpenAI API key and a Perplexity API key. Together they cover Content
   Intelligence and AI Visibility on ChatGPT and Perplexity. Keys for Grok
   (xAI) and Gemini are optional and add those platforms.
-- Node.js 22.12 or newer, and below 25, only if you build the docs or run the
+- Node.js 22.22 or newer, and below 25, only if you build the docs or run the
   console outside Docker.
 
 ## Quickstart with Docker Compose
@@ -208,7 +208,7 @@ in Docker through the Supabase CLI.
    `ENGINE_INTERNAL_MCP_SECRET` (`openssl rand -hex 32`), and your provider
    keys. On your machine, `SUPABASE_URL` is `http://127.0.0.1:54321`. See
    [Configuration](configuration.md) for every setting.
-3. Start the engine. It needs Python 3.11 or newer (tested on 3.12) and
+3. Start the engine. It needs Python 3.12 or newer and
    [uv](https://docs.astral.sh/uv/):
 
    ```bash

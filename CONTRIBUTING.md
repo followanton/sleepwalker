@@ -13,7 +13,7 @@ or pull requests.
 
 | Folder | What it holds |
 |---|---|
-| `apps/engine` | FastAPI engine, worker, scheduler endpoint and MCP server (Python 3.11 or newer, tested on 3.12, with uv) |
+| `apps/engine` | FastAPI engine, worker, scheduler endpoint and MCP server (Python 3.12 or newer, with uv) |
 | `apps/engine/tests/db` | Database tests on an embedded Postgres (Node.js 22.12 or newer, below 25) |
 | `apps/console` | Vue console (Vite, Vitest) |
 | `apps/docs` | Astro and Starlight docs site |
@@ -26,8 +26,8 @@ or pull requests.
 
 ## Set up and test each part
 
-You need Python 3.11 or newer (CI uses 3.12) with [uv](https://docs.astral.sh/uv/),
-Node.js 22.12 or newer (below 25), and, for the full stack, Docker and the
+You need Python 3.12 or newer with [uv](https://docs.astral.sh/uv/),
+Node.js 22.22 or newer (below 25), and, for the full stack, Docker and the
 Supabase CLI 2.84 or newer. Every test suite runs offline:
 no test may call an AI provider, a hosted Supabase project or any other
 outside service.

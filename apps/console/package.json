@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.112.4",
-    "dompurify": "^3.4.18",
+    "dompurify": "^3.5.1",
     "echarts": "^6.1.0",
     "lucide-vue-next": "^0.435.0",
     "marked": "^17.0.5",

@@ -5,12 +5,11 @@ description = "Self-hostable AI Visibility and Content Intelligence engine: API,
 license = "MIT"
 authors = [{ name = "Sleepwalker contributors" }]
 keywords = ["ai-visibility", "content-intelligence", "geo", "seo", "mcp"]
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
 ]
@@ -20,7 +19,7 @@ dependencies = [
     "fastapi>=0.120.0,<1",
     "uvicorn>=0.38.0,<1",
     "pydantic>=2.11,<3",
-    "mcp==1.28.1",
+    "mcp==1.30.0",
     # The local MCP server uses anyio.lowlevel.current_token and from_thread token=.
     "anyio>=4.11,<5",
     "python-dotenv>=1.2.1,<2",
@@ -49,7 +48,7 @@ Issues = "https://github.com/followanton/sleepwalker/issues"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.4.2,<9",
+    "pytest>=9.0.3,<10",
 ]
 
 [tool.uv]

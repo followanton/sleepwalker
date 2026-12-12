@@ -5,6 +5,17 @@ server, console, docs and database schema) and the CLI have separate versions.
 
 ## Self-hosted app
 
+### Unreleased
+
+#### Security
+
+- Dependency updates with security fixes: the MCP Python SDK 1.30.0, Soup
+  Sieve 4.1.4, lxml-html-clean 0.4.7, DOMPurify 3.5.1 in the console, and the
+  docs site's build tools. pytest moves to 9.
+- The engine needs Python 3.12 or newer, because the fixed Soup Sieve release
+  needs it. The Docker image and CI already use 3.12. Building the docs site
+  needs Node.js 22.22 or newer.
+
 ### 0.1.0 (2026-12-12)
 
 The first release of Sleepwalker as a self-hosted app.

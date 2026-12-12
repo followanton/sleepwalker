@@ -108,7 +108,7 @@ MCP client ---stdio---> sleepwalker_mcp.py ---> AI providers, public pages
 
 | Part | Folder | What it is |
 |---|---|---|
-| Engine | [`apps/engine`](apps/engine) | FastAPI API, worker, scheduler endpoint and MCP server. Python 3.11 or newer (tested on 3.12), with uv |
+| Engine | [`apps/engine`](apps/engine) | FastAPI API, worker, scheduler endpoint and MCP server. Python 3.12 or newer, with uv |
 | Console | [`apps/console`](apps/console) | Vue web app, served as static files |
 | Docs | [`apps/docs`](apps/docs) | Astro and Starlight docs site |
 | Database | [`supabase`](supabase) | Supabase settings, the schema migration and seed data |

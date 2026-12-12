@@ -7,7 +7,7 @@ GitHub as well as on the built site.
 
 ## Run it locally
 
-Requires Node.js 22.12 or newer, below 25.
+Requires Node.js 22.22 or newer, below 25.
 
 ```bash
 cd apps/docs
