@@ -5,7 +5,7 @@ server, console, docs and database schema) and the CLI have separate versions.
 
 ## Self-hosted app
 
-### 0.1.0 (unreleased)
+### 0.1.0 (2026-12-12)
 
 The first release of Sleepwalker as a self-hosted app.
 
@@ -79,7 +79,7 @@ The first release of Sleepwalker as a self-hosted app.
 
 Changes to `@sleepwalkerai/cli` and the earlier developer docs, by date.
 
-### 0.5.0 (unreleased)
+### 0.5.0 (2026-12-12)
 
 #### Changed
 - The CLI talks to an engine at `http://localhost:8000` when no address is
