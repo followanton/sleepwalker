@@ -2,7 +2,7 @@
 name = "sleepwalker-engine"
 version = "0.1.0"
 description = "Self-hostable AI Visibility and Content Intelligence engine: API, queue worker and MCP server"
-license = "MIT"
+license = "AGPL-3.0-only"
 authors = [{ name = "Sleepwalker contributors" }]
 keywords = ["ai-visibility", "content-intelligence", "geo", "seo", "mcp"]
 requires-python = ">=3.12"

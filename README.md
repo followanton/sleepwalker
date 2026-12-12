@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/followanton/sleepwalker/actions/workflows/ci.yml"><img src="https://github.com/followanton/sleepwalker/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" alt="MIT license">
+  <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="AGPL-3.0 license">
   <img src="https://img.shields.io/npm/v/@sleepwalkerai/cli?color=a78bfa&label=cli&style=flat-square" alt="CLI npm version">
 </p>
 
@@ -321,8 +321,14 @@ Plans and history: [ROADMAP.md](ROADMAP.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-The code is released under the [MIT license](LICENSE). The license does not
-cover the Sleepwalker name and logo: forks and hosted offerings should use
-their own name and logo. AI provider names identify the platforms Sleepwalker
+The app is released under the
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only). If you run a
+modified version for other people over a network, you must offer them its
+source code. The CLI in [`packages/cli`](packages/cli) is released under the
+[MIT license](packages/cli/LICENSE). Release 0.1.0 and earlier stay available
+under the MIT license.
+
+The licenses do not cover the Sleepwalker name and logo: forks and hosted
+offerings should use their own name and logo. AI provider names identify the platforms Sleepwalker
 works with and belong to their owners. See [NOTICE.md](NOTICE.md) for the
 trademark note and third-party notices.

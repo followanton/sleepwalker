@@ -7,6 +7,12 @@ server, console, docs and database schema) and the CLI have separate versions.
 
 ### Unreleased
 
+#### Changed
+
+- The self-hosted app is now licensed under the GNU Affero General Public
+  License v3.0 only (AGPL-3.0-only). Release 0.1.0 and earlier stay available
+  under the MIT license. The CLI in `packages/cli` stays under the MIT license.
+
 #### Security
 
 - Dependency updates with security fixes: the MCP Python SDK 1.30.0, Soup

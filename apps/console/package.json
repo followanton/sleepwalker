@@ -2,7 +2,7 @@
   "name": "sleepwalker-console",
   "version": "0.1.0",
   "description": "Web console for self-hosted Sleepwalker: AI Visibility and Content Intelligence.",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/followanton/sleepwalker.git",

@@ -4,13 +4,18 @@
 
 Copyright (c) 2026 Sleepwalker AI.
 
-The code and documentation in this repository are released under the MIT
-license in [LICENSE](LICENSE). The npm package `@sleepwalkerai/cli` ships the
-same license in [packages/cli/LICENSE](packages/cli/LICENSE).
+The code and documentation in this repository are released under the GNU
+Affero General Public License version 3 only (AGPL-3.0-only), in
+[LICENSE](LICENSE), except the CLI in [packages/cli](packages/cli). The CLI is
+released under the MIT license in [packages/cli/LICENSE](packages/cli/LICENSE),
+and the npm package `@sleepwalkerai/cli` ships that license.
+
+Release 0.1.0 and everything published before it were released under the MIT
+license and stay available under it.
 
 ## Trademark
 
-The MIT license covers the code and the docs. It does not license the
+The licenses cover the code and the docs. They do not license the
 Sleepwalker name or logo, such as the marks in [assets/brand](assets/brand) and
 the favicons of the console and the docs site.
 

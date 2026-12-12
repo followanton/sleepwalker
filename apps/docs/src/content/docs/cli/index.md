@@ -346,4 +346,5 @@ in `log.md`.
 
 The CLI source is in `packages/cli` of the
 [Sleepwalker repository](https://github.com/followanton/sleepwalker), next to
-the engine, console, docs and examples. It is MIT licensed.
+the engine, console, docs and examples. The CLI is MIT licensed, and the rest
+of the repository is licensed under the AGPL-3.0.

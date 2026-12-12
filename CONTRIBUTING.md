@@ -162,6 +162,7 @@ requests. If an alert or a release needs an update sooner, open an issue.
 ## License
 
 There is no contributor license agreement and no sign-off requirement. When you
-submit a contribution, you agree that it is licensed under the
-[MIT license](LICENSE) of this repository, as the GitHub terms of service
-describe. Only submit work that you have the right to license this way.
+submit a contribution, you agree that it is licensed under the license of
+the part you change, as the GitHub terms of service describe: the
+[AGPL-3.0-only](LICENSE) for the app, and the [MIT license](packages/cli/LICENSE)
+for the CLI in `packages/cli`. Only submit work that you have the right to license this way.

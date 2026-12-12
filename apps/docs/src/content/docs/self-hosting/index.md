@@ -3,7 +3,8 @@ title: Self-hosting
 description: Run Sleepwalker on your own machine or server with Docker Compose, a local Supabase stack and your own AI provider keys.
 ---
 
-Sleepwalker is open source under the MIT license. You run it on your own
+Sleepwalker is open source under the GNU Affero General Public License v3.0
+(AGPL-3.0). You run it on your own
 machine or server and bring your own AI provider keys. The providers bill you
 directly for the model calls Sleepwalker makes. Sleepwalker itself charges
 nothing: it counts usage in credits so you can see what each run did.

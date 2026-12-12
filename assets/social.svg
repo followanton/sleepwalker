@@ -25,7 +25,7 @@
   <rect x="6" y="6" width="1268" height="628" rx="20" fill="none" stroke="#222222"/>
 
   <text x="64" y="88" fill="#8a8a8a" font-size="16" letter-spacing="4">DEVELOPER TOOLS</text>
-  <text x="1216" y="88" text-anchor="end" fill="#8a8a8a" font-size="16" letter-spacing="2">self-hosted · MIT</text>
+  <text x="1216" y="88" text-anchor="end" fill="#8a8a8a" font-size="16" letter-spacing="2">self-hosted · AGPL-3.0</text>
 
   <!-- real brand lockup, centered -->
   <g transform="translate(206,168) scale(0.42) translate(0,-843)">
