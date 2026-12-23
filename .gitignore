@@ -61,3 +61,6 @@ apps/engine/session_data/
 # CLI state and local okf export bundles
 .sleepwalker/
 *-okf/
+
+# Database backups: they hold every result and the addresses of the accounts.
+*.dump
