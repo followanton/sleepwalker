@@ -1,0 +1,186 @@
+{
+  "test": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "name": "Hiking jackets",
+    "url": "https://www.example.com/jackets",
+    "test_type": "ai_citations",
+    "schedule": "weekly",
+    "status": "completed",
+    "last_run": "2026-12-21T09:05:12.482113+00:00",
+    "brand_name": "Acme Outdoor",
+    "prompt_count": 2,
+    "platforms": [
+      "openai",
+      "perplexity"
+    ],
+    "models": {},
+    "competitors": [
+      "Northwind Outfitters"
+    ],
+    "tags": [],
+    "language": "en",
+    "country": "US",
+    "alert_threshold": 20,
+    "notify": true,
+    "created_at": "2026-12-14T08:58:40.552018+00:00",
+    "updated_at": "2026-12-21T09:05:12.482113+00:00",
+    "ai_platforms": "openai,perplexity"
+  },
+  "runs": [
+    {
+      "run_id": "55555555-5555-5555-5555-555555555555",
+      "test_id": "11111111-1111-1111-1111-111111111111",
+      "test_name": "Hiking jackets",
+      "test_type": "ai_citations",
+      "test_type_label": "AI Visibility",
+      "brand_name": "Acme Outdoor",
+      "ai_platforms": "openai,perplexity",
+      "competitors": [
+        "Northwind Outfitters"
+      ],
+      "language": "en",
+      "country": "US",
+      "url": "https://www.example.com/jackets",
+      "status": "completed",
+      "created_at": "2026-12-21T09:05:12.482113+00:00",
+      "previous_run_id": "66666666-6666-6666-6666-666666666666",
+      "has_full_result": true,
+      "meaningful_change": true,
+      "meaningful_change_reasons": [
+        "mention rate changed by -25 points"
+      ],
+      "mention_rate": 50,
+      "overall_score": 50,
+      "overall_band": "Good",
+      "platform_rates": {
+        "openai": 50,
+        "perplexity": 50
+      },
+      "errored_count": 0,
+      "attempted_count": 4,
+      "mentioned_count": 2,
+      "total_prompts": 4,
+      "brand_in_body_count": 2,
+      "brand_in_citations_count": 0,
+      "exact_url_in_citations_count": 1,
+      "domain_in_citations_count": 1,
+      "visibility_metrics": {
+        "mention_rate": 50,
+        "overall_score": 50,
+        "overall_band": "Good",
+        "mentioned_count": 2,
+        "total_prompts": 4,
+        "attempted_count": 4,
+        "errored_count": 0,
+        "brand_in_body_count": 2,
+        "brand_in_citations_count": 0,
+        "exact_url_in_citations_count": 1,
+        "domain_in_citations_count": 1
+      },
+      "top_competitor": "Northwind Outfitters",
+      "competitor_mentions_top_10": [
+        {
+          "name": "Northwind Outfitters",
+          "total_mentions": 3,
+          "in_body": 3,
+          "in_citations": 0
+        }
+      ],
+      "top_cited_domains": [
+        {
+          "domain": "example.org",
+          "count": 3
+        },
+        {
+          "domain": "example.com",
+          "count": 2
+        },
+        {
+          "domain": "example.net",
+          "count": 1
+        }
+      ],
+      "delta_mention_rate": -25,
+      "platform_deltas": {
+        "openai": 0,
+        "perplexity": -50
+      }
+    },
+    {
+      "run_id": "66666666-6666-6666-6666-666666666666",
+      "test_id": "11111111-1111-1111-1111-111111111111",
+      "test_name": "Hiking jackets",
+      "test_type": "ai_citations",
+      "test_type_label": "AI Visibility",
+      "brand_name": "Acme Outdoor",
+      "ai_platforms": "openai,perplexity",
+      "competitors": [
+        "Northwind Outfitters"
+      ],
+      "language": "en",
+      "country": "US",
+      "url": "https://www.example.com/jackets",
+      "status": "completed",
+      "created_at": "2026-12-14T09:04:02.118640+00:00",
+      "previous_run_id": null,
+      "has_full_result": true,
+      "meaningful_change": false,
+      "meaningful_change_reasons": [],
+      "mention_rate": 75,
+      "overall_score": 75,
+      "overall_band": "Strong",
+      "platform_rates": {
+        "openai": 50,
+        "perplexity": 100
+      },
+      "errored_count": 0,
+      "attempted_count": 4,
+      "mentioned_count": 3,
+      "total_prompts": 4,
+      "brand_in_body_count": 3,
+      "brand_in_citations_count": 0,
+      "exact_url_in_citations_count": 1,
+      "domain_in_citations_count": 1,
+      "visibility_metrics": {
+        "mention_rate": 75,
+        "overall_score": 75,
+        "overall_band": "Strong",
+        "mentioned_count": 3,
+        "total_prompts": 4,
+        "attempted_count": 4,
+        "errored_count": 0,
+        "brand_in_body_count": 3,
+        "brand_in_citations_count": 0,
+        "exact_url_in_citations_count": 1,
+        "domain_in_citations_count": 1
+      },
+      "top_competitor": "Northwind Outfitters",
+      "competitor_mentions_top_10": [
+        {
+          "name": "Northwind Outfitters",
+          "total_mentions": 4,
+          "in_body": 4,
+          "in_citations": 0
+        }
+      ],
+      "top_cited_domains": [
+        {
+          "domain": "example.org",
+          "count": 3
+        },
+        {
+          "domain": "example.com",
+          "count": 2
+        },
+        {
+          "domain": "example.net",
+          "count": 1
+        }
+      ],
+      "delta_mention_rate": null,
+      "platform_deltas": {}
+    }
+  ],
+  "has_more": false,
+  "next_starting_after": null
+}

@@ -1,79 +1,96 @@
 ---
 title: Cookbook
-description: Runnable Sleepwalker workflows with the CLI and API, from competitor comparisons to a CI check on AI visibility.
+description: Recipes for the CLI and the API, from a comparison with competitors to a build that fails when a mention rate drops.
 ---
 
-Each recipe uses the CLI and your own instance. Install the CLI and point it
-at your engine first:
+The recipes use the CLI with your own engine. Install it and store your API key.
+`manage.py setup` printed the key, and `keys create`
+[makes another one](../self-hosting/administration.md#api-keys):
 
 ```bash
 npm install -g @sleepwalkerai/cli
-export SLEEPWALKER_API_BASE_URL=http://localhost:8000
-export SLEEPWALKER_API_KEY=sw_api_live_...   # an API key from your console
+sleepwalker login
 ```
 
 The examples use the fictional brand Acme Outdoor at `https://www.example.com`
-and the fictional competitor Northwind Outfitters at `https://www.example.org`.
+and its fictional competitor Northwind Outfitters.
 
-## Track your brand against a competitor
+## Compare your brand with competitors
 
-Run the same prompts for two entities and compare which one AI answers talk
-about.
+One run looks for your brand and for up to 10 competitors in the same answers:
 
 ```bash
-# Your brand
 sleepwalker visibility run https://www.example.com \
   --brand "Acme Outdoor" \
+  --competitor "Northwind Outfitters" \
   --prompt "What are the best waterproof hiking jackets?" \
   --prompt "Which outdoor brands make durable tents?" \
   --platform perplexity,openai \
-  --watch --json > acme.json
-
-# A competitor, same prompts
-sleepwalker visibility run https://www.example.org \
-  --brand "Northwind Outfitters" \
-  --prompt "What are the best waterproof hiking jackets?" \
-  --prompt "Which outdoor brands make durable tents?" \
-  --platform perplexity,openai \
-  --watch --json > northwind.json
+  --watch --json > run.json
 ```
 
-Add `grok` and `gemini` to `--platform` if your instance has those keys. Both
-runs appear in the console with the full evidence: the answers, the citations
-and the mention type on each platform. The JSON files hold the raw numbers to
-compare or chart.
-
-## Find what a page is missing
-
-Serialize a page, score it against current demand and read the fixes.
+`summary.mention_rate` in the file is the result for your brand.
+`summary.competitor_stats` counts how many answers name each competitor or cite
+a page with its name in the address. This prints both:
 
 ```bash
-# 1. See what an AI engine reads on the page
-sleepwalker page serialize https://www.example.com/jackets
+node -e '
+  const { summary } = require("./run.json");
+  console.log(`Acme Outdoor: ${summary.mentioned_count} of ${summary.total_prompts} answers`);
+  for (const [name, stats] of Object.entries(summary.competitor_stats ?? {})) {
+    console.log(`${name}: ${stats.total_mentions} of ${summary.total_prompts} answers`);
+  }
+'
+```
 
-# 2. Score it and get ranked recommendations
+Add `grok` and `gemini` to `--platform` if your engine has their provider keys.
+
+## Find out what a page is missing
+
+Look at the text that Sleepwalker reads on the page, then score it:
+
+```bash
+sleepwalker page serialize https://www.example.com/jackets
 sleepwalker ci score https://www.example.com/jackets
 ```
 
-`ci score` returns an overall score and band, the page type it detected and
-the top recommendations. For a saved report you can open again, create a run:
+`ci score` prints an overall score, the type of the page and the most important
+recommendations. It does not store the result. For a report that you can read
+again later, create a run:
 
 ```bash
 sleepwalker ci run https://www.example.com/jackets --depth full --watch
 ```
 
-The serialized content is also a clean way to feed a page to your own model or
-pipeline: it drops the noise and keeps the structure.
+The serialized text is also a clean input for your own model or pipeline.
 
-## Fail a build when AI visibility drops
+## Watch a page and get an email
 
-Treat brand presence in AI answers like any other check. This GitHub Actions
-workflow runs a visibility check every Monday and fails when the mention rate
-falls below a threshold.
+Save a test that scores the page every day, and set the score below which you
+want an email:
 
-The runner must reach your engine, so this needs an instance with a public
-HTTPS address. Store the address and an API key as repository secrets named
-`SLEEPWALKER_API_BASE_URL` and `SLEEPWALKER_API_KEY`.
+```bash
+sleepwalker tests create \
+  --type content_intelligence \
+  --name "Jackets page" \
+  --url https://www.example.com/jackets \
+  --schedule daily \
+  --alert-threshold 60
+```
+
+Each run uses 3 credits.
+[Saved tests](../workflows/saved-tests.md#get-alerts-by-email) explains the
+email settings and how to stop the schedule.
+
+## Fail a build when the mention rate drops
+
+This GitHub Actions workflow checks the brand every Monday and fails when fewer
+than half of the answers mention it.
+
+The runner must reach your engine, so the engine needs a
+[public HTTPS address](../self-hosting/security.md#https). Store that address and
+an API key as repository secrets with the names `SLEEPWALKER_API_BASE_URL` and
+`SLEEPWALKER_API_KEY`.
 
 ```yaml
 # .github/workflows/ai-visibility.yml
@@ -92,7 +109,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run visibility check
+      - name: Run the check
         env:
           SLEEPWALKER_API_BASE_URL: ${{ secrets.SLEEPWALKER_API_BASE_URL }}
           SLEEPWALKER_API_KEY: ${{ secrets.SLEEPWALKER_API_KEY }}
@@ -100,33 +117,45 @@ jobs:
           npx -y @sleepwalkerai/cli visibility run https://www.example.com \
             --brand "Acme Outdoor" \
             --prompt "What are the best waterproof hiking jackets?" \
+            --prompt "Which outdoor brands make durable tents?" \
             --platform perplexity,openai \
             --watch --json > run.json
 
-      - name: Enforce threshold
+      - name: Compare with the threshold
         run: |
           node -e '
-            const run = require("./run.json");
-            const rate = Number(run.summary?.mention_rate ?? 0);
-            console.log(`mention rate: ${rate}%`);
-            if (rate < 50) {
-              console.error("AI visibility is below 50%.");
+            const { status, summary } = require("./run.json");
+            const rate = summary?.mention_rate;
+            if (!summary?.total_prompts) {
+              console.error(`No answers to count. The run ended as ${status}.`);
               process.exit(1);
             }
+            console.log(`mention rate: ${rate}%`);
+            process.exit(rate < 50 ? 1 : 0);
           '
 ```
 
 `--watch --json` prints the finished run as the API returns it.
-`summary.mention_rate` is the percentage of successful probes that mention the
-brand. Adjust the prompts, platforms and threshold to your category.
+[Get visibility run](../api/visibility/get-run.md#summary-fields) explains the
+fields of `summary`.
 
 ## Call the API from your own code
 
-The repository's `examples/api` folder has a small dependency-free client for
-JavaScript and Python. It handles authentication, errors, run polling and
-cursor pagination:
+The repository has a small client without dependencies for two languages. It
+handles authentication, errors, polling and lists with several pages:
 
 - [JavaScript client](https://github.com/followanton/sleepwalker/blob/main/examples/api/javascript/client.mjs)
 - [Python client](https://github.com/followanton/sleepwalker/blob/main/examples/api/python/client.py)
 
-Both read `SLEEPWALKER_API_BASE_URL` and `SLEEPWALKER_API_KEY`.
+Both read `SLEEPWALKER_API_KEY` and `SLEEPWALKER_API_BASE_URL`. This Python
+example prints the mention rate of every run of a saved AI Visibility test:
+
+```python title="Python"
+from client import SleepwalkerClient
+
+sleepwalker = SleepwalkerClient()
+test_id = "11111111-1111-1111-1111-111111111111"
+
+for run in sleepwalker.paginate(f"/v1/tests/{test_id}/runs"):
+    print(run["created_at"], run["status"], run.get("mention_rate"))
+```

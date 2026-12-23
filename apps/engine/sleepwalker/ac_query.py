@@ -20,7 +20,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 from sleepwalker import perplexity_agent
@@ -30,6 +30,14 @@ from sleepwalker.ac_models import (
     timeout_seconds_for_model,
 )
 from sleepwalker.ca_utils import call_llm_with_retry, build_i18n_system_prompt
+from sleepwalker.env_settings import env_int, env_text
+from sleepwalker.provider_clients import (
+    gemini_client,
+    openai_client,
+    perplexity_client,
+    xai_client,
+)
+from sleepwalker.redaction import provider_error_text
 from sleepwalker.storable import storable_text
 from sleepwalker.search_trace import (
     capture_off_trace,
@@ -44,14 +52,12 @@ from sleepwalker.search_trace import (
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Type definitions
+# Platforms
 # ---------------------------------------------------------------------------
 
-# Single-platform identifiers. The wire format ("platform" arg of
-# query_citations) accepts a single id, a CSV like "perplexity,grok", or the
-# legacy "all" keyword (kept as Perplexity+OpenAI so saved tests that use it
-# keep the same platforms).
-AIPlatform = Literal["perplexity", "openai", "grok", "gemini"]
+# The "platform" argument of query_citations is a single id, a CSV like
+# "perplexity,grok", or the legacy "all" keyword (kept as Perplexity+OpenAI so
+# saved tests that use it keep the same platforms).
 _VALID_PLATFORMS = frozenset(VISIBILITY_MODEL_CATALOG)
 _LEGACY_ALL_PLATFORMS = ["perplexity", "openai"]
 
@@ -63,7 +69,6 @@ _LEGACY_ALL_PLATFORMS = ["perplexity", "openai"]
 # to the Agent API (see perplexity_agent.py); catalog ids keep the legacy
 # Sonar names and are translated per call.
 PERPLEXITY_API_KEY_ENV = "PERPLEXITY_API_KEY"
-PERPLEXITY_BASE_URL = perplexity_agent.PERPLEXITY_AGENT_BASE_URL
 PERPLEXITY_MAX_TOKENS = 1500
 PERPLEXITY_MODEL_DEFAULT = default_model_for_platform("perplexity")
 
@@ -74,7 +79,6 @@ OPENAI_WEB_SEARCH_MODEL = default_model_for_platform("openai")
 
 # xAI Grok: OpenAI-SDK compatible; uses Responses API + web_search tool.
 XAI_API_KEY_ENV = "XAI_API_KEY"
-XAI_BASE_URL = "https://api.x.ai/v1"
 XAI_GROK_MODEL_DEFAULT = default_model_for_platform("grok")
 
 # Google Gemini: uses the native google-genai SDK (not OpenAI-compatible for
@@ -94,19 +98,19 @@ GEMINI_REDIRECT_MAX_HOPS = 3
 
 
 def _get_perplexity_model() -> str:
-    return os.getenv("PERPLEXITY_MODEL", PERPLEXITY_MODEL_DEFAULT)
+    return env_text("PERPLEXITY_MODEL", PERPLEXITY_MODEL_DEFAULT)
 
 
 def _get_openai_model() -> str:
-    return os.getenv("OPENAI_WEB_SEARCH_MODEL", OPENAI_WEB_SEARCH_MODEL)
+    return env_text("OPENAI_WEB_SEARCH_MODEL", OPENAI_WEB_SEARCH_MODEL)
 
 
 def _get_grok_model() -> str:
-    return os.getenv("XAI_GROK_MODEL", XAI_GROK_MODEL_DEFAULT)
+    return env_text("XAI_GROK_MODEL", XAI_GROK_MODEL_DEFAULT)
 
 
 def _get_gemini_model() -> str:
-    return os.getenv("GEMINI_MODEL", GEMINI_MODEL_DEFAULT)
+    return env_text("GEMINI_MODEL", GEMINI_MODEL_DEFAULT)
 
 
 def _get_gemini_timeout_ms() -> int:
@@ -132,7 +136,7 @@ def _get_gemini_max_workers() -> int:
 
 
 def _get_timeout() -> int:
-    return int(os.getenv("AC_TIMEOUT_SECONDS", "30"))
+    return env_int("AC_TIMEOUT_SECONDS", 30)
 
 
 def _parse_platforms(spec: str) -> List[str]:
@@ -264,9 +268,7 @@ def _detect_mentions(
     #             terminator) still passes because the dot has no alphanumeric
     #             after it.
     #
-    # Mirrors the frontend host-boundary regex in `aiMarkdown.ts` /
-    # `App.vue::highlightMentions` and the apex-only semantics of
-    # `_classify_citation_urls`.
+    # `_classify_citation_urls` follows the same rule for citations.
     domain_lower = domain.lower()
     domain_mentioned = False
     if domain_lower:
@@ -470,8 +472,9 @@ def _analyse_single_prompt_perplexity(
             label="Perplexity AC",
         )
     except Exception as exc:
-        logger.warning("Perplexity query failed for prompt '%s': %s", prompt[:60], exc)
-        return _error_prompt_result(prompt, str(exc))
+        error = provider_error_text(exc)
+        logger.warning("Perplexity query failed for prompt '%s': %s", prompt[:60], error)
+        return _error_prompt_result(prompt, error)
 
     elapsed = round(time.monotonic() - t0, 2)
     raw_text = perplexity_agent.response_text(response)
@@ -596,8 +599,9 @@ def _analyse_single_prompt_openai(
             label="OpenAI Web Search AC",
         )
     except Exception as exc:
-        logger.warning("OpenAI web search failed for prompt '%s': %s", prompt[:60], exc)
-        return _error_prompt_result(prompt, str(exc))
+        error = provider_error_text(exc)
+        logger.warning("OpenAI web search failed for prompt '%s': %s", prompt[:60], error)
+        return _error_prompt_result(prompt, error)
 
     elapsed = round(time.monotonic() - t0, 2)
 
@@ -675,8 +679,9 @@ def _analyse_single_prompt_grok(
             label="Grok Web Search AC",
         )
     except Exception as exc:
-        logger.warning("Grok web search failed for prompt '%s': %s", prompt[:60], exc)
-        return _error_prompt_result(prompt, str(exc))
+        error = provider_error_text(exc)
+        logger.warning("Grok web search failed for prompt '%s': %s", prompt[:60], error)
+        return _error_prompt_result(prompt, error)
 
     elapsed = round(time.monotonic() - t0, 2)
     raw_text = getattr(response, "output_text", "") or ""
@@ -933,8 +938,9 @@ def _analyse_single_prompt_gemini(
             label="Gemini Web Search AC",
         )
     except Exception as exc:
-        logger.warning("Gemini web search failed for prompt '%s': %s", prompt[:60], exc)
-        return _error_prompt_result(prompt, str(exc))
+        error = provider_error_text(exc)
+        logger.warning("Gemini web search failed for prompt '%s': %s", prompt[:60], error)
+        return _error_prompt_result(prompt, error)
 
     elapsed = round(time.monotonic() - t0, 2)
     raw_text = getattr(response, "text", "") or ""
@@ -1007,9 +1013,8 @@ def _error_prompt_result(prompt: str, error: str) -> Dict[str, Any]:
 def _is_errored_result(r: Dict[str, Any]) -> bool:
     """Detect an upstream-failed prompt result.
 
-    Mirrors the console's `acIsErrored()` (apps/console/src/App.vue) so the
-    backend summary, frontend display, exports and alerts all agree on which
-    prompts to exclude from rate math. A prompt is errored when either:
+    Everything that computes rates uses this, so summaries, comparisons and
+    alerts leave out the same prompts. A prompt is errored when either:
       - `error` is a non-empty string (set by `_error_prompt_result`), or
       - `response_text` is empty (defensive: catches any future code path that
         produces an empty response without populating `error`).
@@ -1141,11 +1146,6 @@ def query_citations(
     if not prompts:
         return _error_result("No prompts provided", platform)
 
-    try:
-        from openai import OpenAI
-    except ImportError:
-        return _error_result("openai package not installed", platform)
-
     competitors_list = [c.strip() for c in (competitors or []) if c.strip()]
 
     domain = _extract_domain(url)
@@ -1159,9 +1159,10 @@ def query_citations(
 
     if len(platforms) == 1:
         result = _query_platform(
-            OpenAI, prompts, brand_name, url, domain, platforms[0], language, country,
+            prompts, brand_name, url, domain, platforms[0], language, country,
             model_override=model_overrides.get(platforms[0]),
         )
+        _add_competitor_analysis(result["results"], competitors_list)
     else:
         # Dispatch each platform concurrently. Each _query_platform also fans
         # out per-prompt internally, so total in-flight = N_platforms * 5.
@@ -1169,7 +1170,7 @@ def query_citations(
         with ThreadPoolExecutor(max_workers=len(platforms)) as executor:
             futures = {
                 executor.submit(
-                    _query_platform, OpenAI, prompts, brand_name, url, domain, p,
+                    _query_platform, prompts, brand_name, url, domain, p,
                     language, country,
                     model_override=model_overrides.get(p),
                 ): p
@@ -1180,10 +1181,23 @@ def query_citations(
                 results_by_platform[p] = fut.result()
         # Preserve requested platform order in the merged output
         ordered = {p: results_by_platform[p] for p in platforms}
+        # A platform that could not be asked at all, for example because its key is
+        # gone, does not spoil the answers of the others: its questions failed.
+        if not all(block["error"] for block in ordered.values()):
+            for p, block in ordered.items():
+                if block["error"]:
+                    block["results"] = [
+                        {**_error_prompt_result(prompt, block["error"]), "platform": p, "model": block["model"],
+                         "competitor_mentions": {}}
+                        for prompt in prompts
+                    ]
+                    block["summary"] = _build_summary(block["results"])
+        # Before the merge, which copies the answers into each platform's block.
+        for block in ordered.values():
+            _add_competitor_analysis(block["results"], competitors_list)
         result = _merge_platform_results(ordered, brand_name, url, domain, t0, platform)
 
     if competitors_list and result.get("results"):
-        _add_competitor_analysis(result["results"], competitors_list)
         result["summary"] = _build_summary(result["results"], competitors_list)
         result["competitors"] = competitors_list
 
@@ -1191,7 +1205,6 @@ def query_citations(
 
 
 def _query_platform(
-    OpenAI,
     prompts: List[str],
     brand_name: str,
     url: str,
@@ -1209,59 +1222,35 @@ def _query_platform(
     platform default applies (AC_TIMEOUT_SECONDS / GEMINI_TIMEOUT_MS).
     """
     if platform == "perplexity":
-        api_key = os.getenv(PERPLEXITY_API_KEY_ENV, "").strip()
-        if not api_key:
-            return _error_result(f"Missing {PERPLEXITY_API_KEY_ENV}", platform)
-        model = model_override or _get_perplexity_model()
-        client = OpenAI(
-            api_key=api_key,
-            base_url=PERPLEXITY_BASE_URL,
-            timeout=timeout_seconds_for_model(platform, model) or _get_timeout(),
-        )
-        analyse_fn = _analyse_single_prompt_perplexity
+        key_name, model = PERPLEXITY_API_KEY_ENV, _get_perplexity_model()
+        build_client, analyse_fn = perplexity_client, _analyse_single_prompt_perplexity
     elif platform == "openai":
-        api_key = os.getenv(OPENAI_API_KEY_ENV, "").strip()
-        if not api_key:
-            return _error_result(f"Missing {OPENAI_API_KEY_ENV}", platform)
-        model = model_override or _get_openai_model()
-        client = OpenAI(
-            api_key=api_key,
-            timeout=timeout_seconds_for_model(platform, model) or _get_timeout(),
-        )
-        analyse_fn = _analyse_single_prompt_openai
+        key_name, model = OPENAI_API_KEY_ENV, _get_openai_model()
+        build_client, analyse_fn = openai_client, _analyse_single_prompt_openai
     elif platform == "grok":
-        api_key = os.getenv(XAI_API_KEY_ENV, "").strip()
-        if not api_key:
-            return _error_result(f"Missing {XAI_API_KEY_ENV}", platform)
-        model = model_override or _get_grok_model()
-        client = OpenAI(
-            api_key=api_key,
-            base_url=XAI_BASE_URL,
-            timeout=timeout_seconds_for_model(platform, model) or _get_timeout(),
-        )
-        analyse_fn = _analyse_single_prompt_grok
+        key_name, model = XAI_API_KEY_ENV, _get_grok_model()
+        build_client, analyse_fn = xai_client, _analyse_single_prompt_grok
     elif platform == "gemini":
-        api_key = os.getenv(GEMINI_API_KEY_ENV, "").strip()
-        if not api_key:
-            return _error_result(f"Missing {GEMINI_API_KEY_ENV}", platform)
-        try:
-            from google import genai as google_genai
-        except ImportError:
-            return _error_result("google-genai package not installed", platform)
-        model = model_override or _get_gemini_model()
-        # Grounded Gemini calls are heavier than plain generation. The timeout
-        # is configurable so we can tune model upgrades without code changes.
-        from google.genai import types as _genai_types
-        model_timeout_s = timeout_seconds_for_model(platform, model)
-        client = google_genai.Client(
-            api_key=api_key,
-            http_options=_genai_types.HttpOptions(
-                timeout=(model_timeout_s * 1000) if model_timeout_s else _get_gemini_timeout_ms()
-            ),
-        )
-        analyse_fn = _analyse_single_prompt_gemini
+        key_name, model = GEMINI_API_KEY_ENV, _get_gemini_model()
+        build_client, analyse_fn = gemini_client, _analyse_single_prompt_gemini
     else:
         return _error_result(f"Unknown platform: {platform}", platform)
+
+    model = model_override or model
+    api_key = os.getenv(key_name, "").strip()
+    if not api_key:
+        return {**_error_result(f"Missing {key_name}", platform), "model": model}
+
+    timeout = timeout_seconds_for_model(platform, model)
+    if platform == "gemini":
+        # Grounded Gemini calls are heavier than plain generation. The timeout
+        # is configurable so we can tune model upgrades without code changes.
+        timeout = timeout * 1000 if timeout else _get_gemini_timeout_ms()
+    try:
+        client = build_client(api_key, timeout or _get_timeout())
+    except ImportError:
+        package = "google-genai" if platform == "gemini" else "openai"
+        return _error_result(f"{package} package not installed", platform)
 
     t0 = time.monotonic()
 
@@ -1273,7 +1262,11 @@ def _query_platform(
 
     def process_prompt(idx: int, prompt: str) -> tuple[int, Dict[str, Any]]:
         result = analyse_fn(client, model, prompt, brand_name, url, domain, language, country)
+        # Every answer has these, also an error and also without competitors, so
+        # that saved tests and AI Visibility runs look the same.
         result["platform"] = platform
+        result["model"] = model
+        result.setdefault("competitor_mentions", {})
         return idx, result
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -1356,7 +1349,8 @@ def _merge_platform_results(
         "total_tokens": total_tokens,
         "elapsed_seconds": elapsed,
         "analysis_date": datetime.now(timezone.utc).isoformat(),
-        "error": "; ".join(errors) if errors else None,
+        # A run fails as a whole only when no platform could be asked.
+        "error": "; ".join(errors) if errors and not all_results else None,
         # Each platform's block repeats its answers. The search trace is kept
         # once, on the answer in ``results`` above.
         "platform_results": {
@@ -1433,7 +1427,7 @@ def _build_summary(results: List[Dict[str, Any]], competitors: List[str] | None 
     reflect platform reliability, not brand visibility. Without this exclusion,
     a single transient Grok 503 would depress the mention rate as if the brand
     failed to be cited. The raw count of errored prompts is exposed via
-    `errored_count` so consumers (UI, exports, alerts) can surface it.
+    `errored_count` so callers can report it.
 
     Schema:
       total_prompts:    successful prompts (denominator for mention_rate)
@@ -1443,9 +1437,8 @@ def _build_summary(results: List[Dict[str, Any]], competitors: List[str] | None 
       attempted_count:  total prompts the user actually requested
                         (== total_prompts + errored_count)
 
-    Mention rate uses `math.ceil` to match the frontend product rule
-    (`deriveAcRate` in App.vue): even 6.1% reads as 7% so a single mention
-    in many prompts isn't rounded down to 0%.
+    Mention rate is rounded up (6.1% reads as 7%), so a single mention in many
+    prompts never reads as 0%.
     """
     successful = [r for r in results if not _is_errored_result(r)]
     errored_count = len(results) - len(successful)

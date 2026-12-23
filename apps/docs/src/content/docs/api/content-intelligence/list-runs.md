@@ -1,11 +1,13 @@
 ---
 title: List content runs
-description: List persisted Content Intelligence runs for the authenticated account, with status filtering and cursor pagination.
+description: List the direct Content Intelligence runs of the authenticated account, with status filtering and cursor pagination.
 ---
 
-Lists direct Content Intelligence runs for the authenticated user.
+Lists the direct Content Intelligence runs of the authenticated account,
+whether they were created through the API, the CLI or an MCP client.
 
-It lists saved direct URL Content Intelligence runs created through the API, MCP or CLI.
+Runs of saved tests are not in this list. Read them with
+[Read results](../tests/runs.md) or [Reports by URL](../tests/reports-by-url.md).
 
 ## Endpoint
 
@@ -29,11 +31,11 @@ runs:read
 
 | Parameter | Type | Required | Description |
 |---|---|---:|---|
-| `status` | string | No | Filter by run status. |
+| `status` | string | No | Filter by [run status](../../reference/enums.md#content-intelligence-run-statuses). |
 | `limit` | integer | No | Number of runs to return. Clamped between 1 and 100. Defaults to 20. |
-| `starting_after` | string | No | Cursor run ID from the previous page. |
+| `starting_after` | string | No | ID of the last run of the previous page. |
 
-Results are sorted by `created_at` descending.
+The newest runs come first.
 
 ## Example request
 
@@ -76,13 +78,13 @@ console.log(data);
 {
   "runs": [
     {
-      "run_id": "33333333-...",
+      "run_id": "33333333-3333-3333-3333-333333333333",
       "status": "completed",
       "source": "api",
-      "created_at": "2026-06-10T12:30:00Z",
-      "started_at": "2026-06-10T12:30:04Z",
-      "completed_at": "2026-06-10T12:30:38Z",
-      "url": "https://www.example.com",
+      "created_at": "2026-12-21T12:39:55.310492+00:00",
+      "started_at": "2026-12-21T12:39:58.902114+00:00",
+      "completed_at": "2026-12-21T12:40:10.027731+00:00",
+      "url": "https://www.example.com/jackets",
       "language": "en",
       "country": "US",
       "analysis_depth": "score",
@@ -90,7 +92,7 @@ console.log(data);
       "overall_band": "Good",
       "estimated_credits": "3.00",
       "settled_credits": "3.00",
-      "explanation": "Run completed."
+      "explanation": "Content Intelligence score: 'Good'. The page compares materials and prices but does not explain care."
     }
   ],
   "limit": 20,
@@ -105,9 +107,9 @@ See [Pagination](../../reference/pagination.md) for cursor behavior.
 
 | Status | Meaning |
 |---|---|
+| `400` | `invalid_cursor`: `starting_after` does not match a run of the account. |
 | `401` | Missing or invalid API key. |
-| `400` | Invalid cursor. |
-| `403` | API key is missing `runs:read`, or this action is unavailable. |
-| `422` | `limit` has the wrong type. |
+| `403` | API key is missing `runs:read`, or Content Intelligence endpoints are turned off (`ENABLE_TOOLBOX_ACTION_ENDPOINTS=false`). |
+| `422` | `limit` has the wrong type, or `status` is not a run status. |
 
 API-key rate limits and temporary storage errors are documented in [Errors](../../reference/errors.md).

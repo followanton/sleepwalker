@@ -51,7 +51,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Annotated, Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, TypeVar
+from typing import Annotated, Any, Callable, Dict, List, Mapping, Optional, Tuple, TypeVar
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from pydantic import BaseModel, Field, ValidationError
@@ -81,9 +81,11 @@ from sleepwalker.ca_scoring import score_content
 from sleepwalker.ca_serializer import content_view_has_substance, serialize_for_content_analysis
 from sleepwalker.ca_trends import discover_trends
 from sleepwalker.core import process_url
+from sleepwalker.redaction import provider_key_values, redact_secrets
 from sleepwalker.url_safety import UnsafeURL, validate_public_http_url
 
 import local_views as views
+from request_fields import Country, IdempotencyKey, Language, RunStatusFilter
 from local_store import (
     CursorNotFound,
     InstanceLock,
@@ -105,8 +107,6 @@ __all__ = [
     "LocalBackendError",
     "SUPPORTED_PATHS",
     "UNSUPPORTED_PATH_REASONS",
-    "provider_key_values",
-    "redact_secrets",
 ]
 
 
@@ -151,13 +151,19 @@ _ROUTES: Tuple[Tuple[str, str], ...] = (
 SUPPORTED_PATHS: frozenset[str] = frozenset(template for template, _handler in _ROUTES)
 
 _SAVED_TESTS_REASON = (
-    "Saved tests are monitors created and scheduled in the web console, so local mode has none."
+    "Saved tests live on a self-hosted Sleepwalker server, which runs them on a schedule, so local mode has none."
 )
 UNSUPPORTED_PATH_REASONS: Mapping[str, str] = {
     "/v1/internal/mcp/tests/list": (
         f"{_SAVED_TESTS_REASON} List local runs with list_sleepwalker_visibility_runs "
         "and list_sleepwalker_content_runs instead."
     ),
+    "/v1/internal/mcp/tests/create": (
+        f"{_SAVED_TESTS_REASON} Start a run with create_sleepwalker_visibility_run "
+        "or create_sleepwalker_content_run instead."
+    ),
+    "/v1/internal/mcp/tests/{test_id}/update": _SAVED_TESTS_REASON,
+    "/v1/internal/mcp/tests/{test_id}/delete": _SAVED_TESTS_REASON,
     "/v1/internal/mcp/tests/{test_id}/results": (
         f"{_SAVED_TESTS_REASON} Use get_sleepwalker_reports_by_url or "
         "get_sleepwalker_summaries to compare local runs on the same URL."
@@ -224,12 +230,8 @@ RECOVERY_INTERVAL_SECONDS = 5.0
 # Waits between tries when the database cannot be written: locked for longer
 # than the busy timeout, full, or failing with an I/O error.
 STORAGE_RETRY_DELAYS: Tuple[float, ...] = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0)
-# Longest error text that is stored or returned.
-MAX_ERROR_CHARS = 1000
-
 ACTOR_SOURCE = "mcp"
 HOSTED_MCP_TEST_TYPES = {"content_intelligence", "ai_citations"}
-_EXCLUDED_TEST_TYPES = ["technical_monitoring"]
 
 PROCESS_STOPPED_CODE = "process_stopped"
 PROCESS_STOPPED_MESSAGE = (
@@ -275,40 +277,8 @@ _VISIBILITY_REQUEST_ERRORS: Mapping[str, str] = {
 }
 
 
-_REDACTED = "[redacted]"
-# Provider key formats (OpenAI, including project keys, Perplexity, xAI and
-# Google) and bearer tokens, wherever error text quotes them.
-_KEY_PATTERNS = (
-    re.compile(r"(?<![A-Za-z0-9])(?:sk|pplx|xai)-[A-Za-z0-9_\-]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{20,}"),
-)
-_BEARER_PATTERN = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=\-]+", re.IGNORECASE)
 # Response and result fields that can carry error text from providers or storage.
 _ERROR_TEXT_KEYS = frozenset({"error", "error_message", "issue_message", "explanation"})
-
-
-def redact_secrets(text: Any, secrets: Iterable[str] = (), *, max_chars: int = MAX_ERROR_CHARS) -> str:
-    """Error text that is safe to store or show: no key-like values, at most max_chars long.
-
-    secrets are exact values to remove, such as the provider keys this server
-    runs with. Anything shaped like a provider key or a bearer token goes too.
-    """
-
-    value = views._mcp_text(text)
-    for secret in sorted({item for item in secrets if item and len(item) >= 8}, key=len, reverse=True):
-        value = value.replace(secret, _REDACTED)
-    value = _BEARER_PATTERN.sub(lambda match: f"{match.group(1)} {_REDACTED}", value)
-    for pattern in _KEY_PATTERNS:
-        value = pattern.sub(_REDACTED, value)
-    if len(value) > max_chars:
-        value = value[: max_chars - 1].rstrip() + "…"
-    return value
-
-
-def provider_key_values(environ: Mapping[str, str]) -> List[str]:
-    """The provider keys set in environ, for redact_secrets."""
-
-    return [(environ.get(name) or "").strip() for name in PLATFORM_KEY_ENV.values()]
 
 
 class _RunStopped(Exception):
@@ -426,8 +396,8 @@ class _ProbeInput(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=2000)
     platform: str = Field(..., min_length=1, max_length=40)
     model: Optional[str] = Field(None, max_length=120)
-    language: Optional[str] = Field(None, max_length=20)
-    country: Optional[str] = Field(None, max_length=20)
+    language: Optional[Language] = None
+    country: Optional[Country] = None
     target_entity: Optional[str] = Field(None, max_length=200)
 
 
@@ -462,12 +432,12 @@ class _Request(BaseModel):
     results_offset: Optional[int] = None
     results_limit: Optional[int] = None
     competitors: List[_NameText] = Field(default_factory=list, max_length=50)
-    language: Optional[str] = Field(None, max_length=20)
-    country: Optional[str] = Field(None, max_length=20)
-    idempotency_key: Optional[str] = Field(None, max_length=160)
+    language: Optional[Language] = None
+    country: Optional[Country] = None
+    idempotency_key: Optional[IdempotencyKey] = None
     include_probes: Optional[bool] = None
     include_results: Optional[bool] = None
-    status: Optional[str] = Field(None, max_length=MAX_SHORT_TEXT_CHARS)
+    status: RunStatusFilter = None
 
 
 class _VisibilityRunCreateBody(BaseModel):
@@ -477,18 +447,18 @@ class _VisibilityRunCreateBody(BaseModel):
     platforms: List[_ShortText] = Field(default_factory=list, max_length=20)
     probes: List[_ProbeInput] = Field(default_factory=list, max_length=1000)
     competitors: List[_NameText] = Field(default_factory=list, max_length=50)
-    language: str = Field("en", max_length=20)
-    country: str = Field("US", max_length=20)
-    idempotency_key: Optional[str] = Field(None, max_length=160)
+    language: Language = "en"
+    country: Country = "US"
+    idempotency_key: Optional[IdempotencyKey] = None
     models: Optional[Dict[_ShortText, _ModelId]] = Field(None, max_length=20)
 
 
 class _ContentRunCreateBody(BaseModel):
     url: str = Field(..., max_length=MAX_URL_CHARS)
-    language: str = Field("en", max_length=20)
-    country: str = Field("US", max_length=20)
+    language: Language = "en"
+    country: Country = "US"
     analysis_depth: str = Field(views.CI_ANALYSIS_DEPTH_FULL, max_length=20)
-    idempotency_key: Optional[str] = Field(None, max_length=160)
+    idempotency_key: Optional[IdempotencyKey] = None
 
 
 # ---------------------------------------------------------------------------
@@ -644,6 +614,8 @@ def _run_ci_analysis_from_extraction(
         trends = discover_trends(content_view, url=url, language=language, country=country)
         _stop_if_requested(should_stop)
         scores = score_content(content_view, trends, url=url, prev_scores=prev_scores, language=language)
+        if scores.get("overall_score") is None:
+            raise ValueError(f"The page got no score. {scores.get('error') or ''}".strip())
 
         ca_result = {
             "analysis_depth": analysis_depth,
@@ -680,7 +652,7 @@ def _run_ci_analysis_from_extraction(
 
         overall_score = scores.get("overall_score")
         overall_band = scores.get("overall_band")
-        status = overall_band.lower() if overall_band else "completed"
+        status = overall_band.lower()
         explanation = views._format_ci_explanation(
             overall_band,
             overall_score,
@@ -894,7 +866,7 @@ class LocalBackend:
         """Serve one internal MCP path. Raises LocalBackendError for anything the user can fix.
 
         Error text in the response and in a LocalBackendError never carries
-        anything that looks like a key, and is at most MAX_ERROR_CHARS long.
+        anything that looks like a key, and is at most 1,000 characters long.
         """
 
         try:
@@ -1601,7 +1573,7 @@ class LocalBackend:
                 starting_after=views._mcp_text(request.starting_after).strip() or None,
             )
         except CursorNotFound:
-            raise LocalBackendError("starting_after does not match a visible run") from None
+            raise LocalBackendError("starting_after does not match an entry of this list") from None
         has_more = len(rows) > safe_limit
         visible_rows = rows[:safe_limit]
         next_starting_after = views._mcp_text(visible_rows[-1].get("id")) if has_more and visible_rows else None
@@ -1838,6 +1810,16 @@ class LocalBackend:
                 "blocked_reason": "bot_challenge" if challenge_detected else "blocked_http_status",
                 "blocked_message": blocked_message,
                 "challenge_vendor": extraction.get("challenge_vendor") if challenge_detected else None,
+                "payload_limits": payload_limits,
+            }}
+        if http_status and http_status >= 500:
+            return {"prompt_suggestion": {
+                "url": url,
+                "brand_name": brand_name,
+                "prompts": [],
+                "prompt_count": 0,
+                "site_error": True,
+                "site_error_message": f"The page returned HTTP {http_status}. Try again later, or write prompts yourself.",
                 "payload_limits": payload_limits,
             }}
 
@@ -2190,7 +2172,7 @@ class LocalBackend:
                 starting_after=views._mcp_text(request.starting_after).strip() or None,
             )
         except CursorNotFound:
-            raise LocalBackendError("starting_after does not match a visible run") from None
+            raise LocalBackendError("starting_after does not match an entry of this list") from None
         has_more = len(rows) > safe_limit
         visible_rows = rows[:safe_limit]
         next_starting_after = views._mcp_text(visible_rows[-1].get("id")) if has_more and visible_rows else None
@@ -2464,7 +2446,6 @@ class LocalBackend:
             "limit": safe_limit,
             "test_id": None,
             "summaries": self._summaries(visible, previous),
-            "excluded_test_types": list(_EXCLUDED_TEST_TYPES),
         }
 
     def _reports_by_url(self, request: _Request) -> Dict[str, Any]:
@@ -2518,5 +2499,4 @@ class LocalBackend:
             "limit": safe_limit,
             "match_count": len(matches),
             "matches": matches,
-            "excluded_test_types": list(_EXCLUDED_TEST_TYPES),
         }

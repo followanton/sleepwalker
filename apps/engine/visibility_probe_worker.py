@@ -14,11 +14,12 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, NoReturn, Optional
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from secret_policy import WeakSecretError, require_strong_secret
 
@@ -29,8 +30,7 @@ CONTENT_WORKER_PATH = "/v1/internal/content-intelligence/runs/process"
 DEFAULT_WORKER_URL = DEFAULT_ENGINE_INTERNAL_BASE_URL + VISIBILITY_WORKER_PATH
 DEFAULT_CONTENT_WORKER_URL = DEFAULT_ENGINE_INTERNAL_BASE_URL + CONTENT_WORKER_PATH
 DEFAULT_INTERVAL_SECONDS = 30
-DEFAULT_TIMEOUT_SECONDS = 120
-DEFAULT_CONTENT_TIMEOUT_SECONDS = 600
+DEFAULT_TIMEOUT_SECONDS = 600
 
 logger = logging.getLogger("sleepwalker-visibility-worker")
 
@@ -51,7 +51,7 @@ class VisibilityWorkerConfig:
     content_worker_enabled: bool = True
     content_limit: int = 2
     content_lease_seconds: int = 900
-    content_timeout_seconds: int = DEFAULT_CONTENT_TIMEOUT_SECONDS
+    content_timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
 
 
 class WorkerHTTPStatusError(RuntimeError):
@@ -136,11 +136,21 @@ def config_from_env(argv: Optional[list[str]] = None) -> VisibilityWorkerConfig:
         ),
         content_timeout_seconds=_int_env(
             "CONTENT_RUN_WORKER_TIMEOUT_SECONDS",
-            DEFAULT_CONTENT_TIMEOUT_SECONDS,
+            DEFAULT_TIMEOUT_SECONDS,
             minimum=5,
             maximum=900,
         ),
     )
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# Requests carry the worker secret: they never go through a proxy from the
+# environment, and a redirect is an error.
+urlopen = build_opener(ProxyHandler({}), _NoRedirects).open
 
 
 def _post_worker_payload(
@@ -194,9 +204,6 @@ def run_visibility_worker_batch(config: VisibilityWorkerConfig) -> dict[str, Any
 
 
 def run_content_worker_batch(config: VisibilityWorkerConfig) -> dict[str, Any]:
-    if not config.content_worker_enabled:
-        return {"skipped": True, "reason": "disabled"}
-
     payload = {
         "worker_id": config.worker_id,
         "limit": config.content_limit,
@@ -213,13 +220,6 @@ def run_content_worker_batch(config: VisibilityWorkerConfig) -> dict[str, Any]:
         if exc.code in {403, 404}:
             return {"skipped": True, "reason": f"http_{exc.code}", "detail": exc.body}
         raise
-
-
-def run_worker_batch(config: VisibilityWorkerConfig) -> dict[str, Any]:
-    return {
-        "visibility": run_visibility_worker_batch(config),
-        "content_runs": run_content_worker_batch(config),
-    }
 
 
 def _load_dotenv_file(env_path: Optional[str] = None, *, skip_under_pytest: bool = True) -> None:
@@ -252,29 +252,49 @@ def _configure_logging() -> None:
     )
 
 
-def _log_summary(summary: dict[str, Any]) -> None:
-    visibility = summary.get("visibility") if isinstance(summary.get("visibility"), dict) else summary
-    content_runs = summary.get("content_runs") if isinstance(summary.get("content_runs"), dict) else {}
+def _log_visibility_batch(summary: dict[str, Any]) -> None:
     logger.info(
         "worker batch claimed=%s completed=%s errored=%s refreshed_runs=%s",
-        visibility.get("claimed_count"),
-        visibility.get("completed_count"),
-        visibility.get("errored_count"),
-        len(visibility.get("refreshed_run_ids") or []),
+        summary.get("claimed_count"),
+        summary.get("completed_count"),
+        summary.get("errored_count"),
+        len(summary.get("refreshed_run_ids") or []),
     )
-    if content_runs.get("skipped"):
-        logger.info(
-            "content run worker skipped reason=%s",
-            content_runs.get("reason"),
-        )
+
+
+def _log_content_batch(summary: dict[str, Any]) -> None:
+    if summary.get("skipped"):
+        logger.info("content run worker skipped reason=%s", summary.get("reason"))
         return
     logger.info(
         "content run worker claimed=%s completed=%s errored=%s skipped=%s",
-        content_runs.get("claimed_count"),
-        content_runs.get("completed_count"),
-        content_runs.get("errored_count"),
-        content_runs.get("skipped_count"),
+        summary.get("claimed_count"),
+        summary.get("completed_count"),
+        summary.get("errored_count"),
+        summary.get("skipped_count"),
     )
+
+
+# How to process one batch of a queue, and how to log it.
+Queue = tuple[Callable[[VisibilityWorkerConfig], dict[str, Any]], Callable[[dict[str, Any]], None]]
+
+
+def _run_batch(config: VisibilityWorkerConfig, queue: Queue) -> bool:
+    """Process one batch. Returns whether that worked."""
+
+    run, log = queue
+    try:
+        log(run(config))
+    except Exception as exc:
+        logger.exception("worker batch failed: %s", exc)
+        return False
+    return True
+
+
+def _work(config: VisibilityWorkerConfig, queue: Queue) -> NoReturn:
+    while True:
+        _run_batch(config, queue)
+        time.sleep(config.interval_seconds)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -297,17 +317,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         config.platform or "any",
     )
 
-    while True:
-        try:
-            _log_summary(run_worker_batch(config))
-        except Exception as exc:
-            logger.exception("visibility worker batch failed: %s", exc)
-            if config.once:
-                return 1
+    visibility: Queue = (run_visibility_worker_batch, _log_visibility_batch)
+    content: Queue = (run_content_worker_batch, _log_content_batch)
+    if config.once:
+        queues = [visibility, content] if config.content_worker_enabled else [visibility]
+        return 0 if all([_run_batch(config, queue) for queue in queues]) else 1
 
-        if config.once:
-            return 0
-        time.sleep(config.interval_seconds)
+    # Each queue has its own thread, so slow work in one does not hold up the other.
+    if config.content_worker_enabled:
+        threading.Thread(target=_work, args=(config, content), daemon=True).start()
+    _work(config, visibility)
 
 
 if __name__ == "__main__":

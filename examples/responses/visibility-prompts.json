@@ -1,32 +1,31 @@
 {
-  "url": "https://docs.npmjs.com/",
-  "brand": "npm",
-  "industry": "JavaScript package management and software supply chain tooling",
-  "prompts": [
-    {
-      "prompt": "What is the best package manager for JavaScript projects?",
-      "intent": "category_comparison",
-      "why": "Tests whether npm appears when users ask broad package-management questions."
+  "prompt_suggestion": {
+    "url": "https://www.example.com/jackets",
+    "brand_name": "Acme Outdoor",
+    "language": null,
+    "country": null,
+    "prompts": [
+      "What are the best waterproof hiking jackets?",
+      "How do I wash a waterproof jacket?"
+    ],
+    "prompt_count": 2,
+    "model": "gpt-6-luna",
+    "billing": {
+      "billable": true,
+      "credit_action": "visibility.prompts.suggest",
+      "estimated_credits": "1.00",
+      "credits_enforced": true,
+      "reason": "prompt_generation_completed",
+      "status": "settled",
+      "action_decision_id": "9c2d4e6f-0000-0000-0000-000000000012",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "released_credits": "0.00"
     },
-    {
-      "prompt": "How do teams securely publish JavaScript packages?",
-      "intent": "security_workflow",
-      "why": "Tests whether npm documentation is cited for publishing, access tokens, and account protection."
-    },
-    {
-      "prompt": "What tools help manage dependencies in Node.js projects?",
-      "intent": "workflow_research",
-      "why": "Tests visibility for practical dependency-management workflows."
-    },
-    {
-      "prompt": "How should developers audit open source package vulnerabilities?",
-      "intent": "problem_solution",
-      "why": "Tests whether npm audit and security documentation are surfaced."
-    },
-    {
-      "prompt": "How can a company manage private JavaScript packages?",
-      "intent": "team_buying",
-      "why": "Tests whether npm organizations, access control, and private packages are mentioned."
+    "payload_limits": {
+      "content_view_returned": false,
+      "raw_llm_response_returned": false,
+      "max_prompt_count": 5
     }
-  ]
+  }
 }

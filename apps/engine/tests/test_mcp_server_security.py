@@ -1,8 +1,9 @@
 """Security hardening of the MCP server.
 
-Covers startup secret checks, constant-time comparisons, OAuth client binding,
-bounded audit rows, ID validation before engine calls, blocking work kept off
-the event loop, page security headers, local defaults and the sign-up flow.
+Covers startup checks, constant-time comparisons, OAuth client binding, bounded
+audit rows, ID validation before engine calls, how the engine is called, what
+clients are told when the database is away, blocking work kept off the event loop,
+page security headers and local defaults.
 """
 
 import asyncio
@@ -12,11 +13,18 @@ import importlib
 import json
 import os
 import re
+import threading
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
+from psycopg_pool import PoolTimeout
 
+import api_security
+import database
 import mcp_tools
 from mcp_security import (
     AUDIT_METADATA_MAX_BYTES,
@@ -25,7 +33,7 @@ from mcp_security import (
     sanitize_audit_metadata,
 )
 from secret_policy import WeakSecretError
-from tests.test_mcp_server import _FakeHttpResponse, _FakeMcpClient, _pkce_challenge
+from tests.test_mcp_server import _database_with_token, _FakeMcpClient, _pkce_challenge
 
 CLAUDE_REDIRECT_URI = "https://claude.ai/api/mcp/auth_callback"
 CIMD_CLIENT_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
@@ -73,9 +81,9 @@ def server(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_REDIRECT_URIS", [CLAUDE_REDIRECT_URI])
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", STRONG_CLIENT_SECRET)
     monkeypatch.setattr(mcp_server_cloud, "_oauth_authorization_codes", {})
-    # Sign-in attempt counts live in module memory; every test starts empty.
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_address_attempts", {})
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_account_failures", {})
+    # These counts live in module memory; every test starts empty.
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_approval_attempts", {})
+    monkeypatch.setattr(api_security, "_rejection_audited_at", {})
     with mcp_tools.use_runtime(mcp_server_cloud.mcp_app.tool_runtime):
         yield mcp_server_cloud
 
@@ -95,17 +103,14 @@ def _authorize_params(server, verifier="a" * 64, **overrides):
     return params
 
 
-def _issue_code(server, monkeypatch, client, verifier, user_id="user-1"):
-    fake_db = _FakeMcpClient(profiles=[{"id": user_id, "suspended_at": None}])
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
-    monkeypatch.setattr(
-        server,
-        "_authenticate_sleepwalker_user",
-        lambda email, password: server.OAuthUserRecord(user_id=user_id, email=email),
-    )
+def _issue_code(server, monkeypatch, client, verifier, **token):
+    """Approve the app with an MCP token; returns the code and the fake database."""
+
+    raw_token, fake_db = _database_with_token(**token)
+    monkeypatch.setattr(server, "get_database", lambda: fake_db)
     resp = client.post(
         "/oauth/authorize",
-        data={**_authorize_params(server, verifier), "email": "user@example.com", "password": "pw"},
+        data={**_authorize_params(server, verifier), "mcp_token": raw_token},
         follow_redirects=False,
     )
     assert resp.status_code == 302, resp.text
@@ -163,6 +168,15 @@ def test_mcp_server_refuses_weak_oauth_client_secret(reload_server):
 def test_mcp_server_accepts_strong_secrets(reload_server):
     module = reload_server(MCP_OAUTH_CLIENT_SECRET=STRONG_CLIENT_SECRET)
     assert module.MCP_OAUTH_CLIENT_SECRET == STRONG_CLIENT_SECRET
+
+
+def test_mcp_server_refuses_to_start_without_a_database(server, monkeypatch):
+    monkeypatch.setattr(database, "_database", None)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    with pytest.raises(database.DatabaseConfigError, match="DATABASE_URL is not set"):
+        with TestClient(server.app):
+            pass
 
 
 def test_client_secret_checks_use_constant_time_comparison(server, monkeypatch):
@@ -253,6 +267,45 @@ def test_another_authenticated_client_cannot_redeem_the_code(server, monkeypatch
     assert resp.json()["error"] == "invalid_grant"
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"redirect_uri": "https://claude.ai/another/callback"},
+        {"redirect_uri": None},
+        {"resource": "https://another-server.example/mcp"},
+    ],
+    ids=["another redirect", "no redirect", "another server"],
+)
+def test_a_code_is_bound_to_its_redirect_and_server(server, monkeypatch, overrides):
+    client = TestClient(server.app)
+    verifier = "v" * 64
+    code, fake_db = _issue_code(server, monkeypatch, client, verifier)
+
+    # The failed try uses the code up, so nobody can go on trying with it.
+    for form in (_token_form(server, code, verifier, **overrides), _token_form(server, code, verifier)):
+        resp = client.post("/oauth/token", data=form)
+        assert (resp.status_code, resp.json()) == (400, {"error": "invalid_grant"})
+    assert len(fake_db.mcp_tokens) == 1
+
+
+@pytest.mark.parametrize("store", ["database", "memory"])
+def test_a_code_works_once_and_not_for_long(server, monkeypatch, store):
+    monkeypatch.setattr(server, "MCP_OAUTH_CODE_STORE", store)
+    client = TestClient(server.app)
+    verifier = "v" * 64
+
+    code, fake_db = _issue_code(server, monkeypatch, client, verifier)
+    assert len(fake_db.oauth_codes) == (1 if store == "database" else 0)
+    statuses = [client.post("/oauth/token", data=_token_form(server, code, verifier)).status_code for _ in range(2)]
+    assert statuses == [200, 400]
+
+    monkeypatch.setattr(server, "MCP_OAUTH_CODE_TTL_SECONDS", -1)
+    expired, fake_db = _issue_code(server, monkeypatch, client, verifier)
+    resp = client.post("/oauth/token", data=_token_form(server, expired, verifier))
+    assert (resp.status_code, resp.json()) == (400, {"error": "invalid_grant"})
+    assert len(fake_db.mcp_tokens) == 1
+
+
 def test_authorize_requires_a_well_formed_s256_challenge(server):
     client = TestClient(server.app)
     for challenge in ("short", "x" * 44, "a" * 42 + "!"):
@@ -302,7 +355,7 @@ def test_oversized_audit_metadata_keeps_only_small_fields():
 
 def test_tool_call_audit_rows_store_capped_arguments(server, monkeypatch):
     fake_db = _FakeMcpClient()
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(server, "get_database", lambda: fake_db)
     monkeypatch.setattr(server, "_call_engine_internal", lambda path, payload: {"ok": True})
 
     async def call():
@@ -312,7 +365,7 @@ def test_tool_call_audit_rows_store_capped_arguments(server, monkeypatch):
             brand_name="B" * 50_000,
         )
 
-    assert asyncio.run(call()) == {"ok": True}
+    assert asyncio.run(call()) == {"text_notice": mcp_tools.OUTSIDE_TEXT_NOTICE, "ok": True}
     row = fake_db.audit_events[-1]
     assert row["tool_name"] == "suggest_sleepwalker_visibility_prompts"
     assert len(json.dumps(row["metadata"]).encode()) <= AUDIT_METADATA_MAX_BYTES
@@ -325,7 +378,7 @@ def test_tool_call_audit_rows_store_capped_arguments(server, monkeypatch):
 )
 def test_unauthenticated_mcp_requests_write_no_audit_rows(server, monkeypatch, headers):
     fake_db = _FakeMcpClient()
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(server, "get_database", lambda: fake_db)
 
     resp = TestClient(server.app).post(
         "/mcp",
@@ -335,6 +388,47 @@ def test_unauthenticated_mcp_requests_write_no_audit_rows(server, monkeypatch, h
 
     assert resp.status_code == 401
     assert fake_db.audit_events == []
+
+
+def test_repeated_rejections_write_one_audit_row_a_minute(server, monkeypatch):
+    fake_db = _FakeMcpClient()
+    monkeypatch.setattr(server, "get_database", lambda: fake_db)
+    monkeypatch.setattr(server, "_call_engine_internal", lambda path, payload: {"tests": []})
+    monkeypatch.setattr(server, "MCP_RATE_LIMIT_PER_HOUR", 1)
+
+    async def list_tests():
+        server._current_mcp_token.set(_token_ctx(server))
+        return await mcp_tools.list_sleepwalker_tests()
+
+    def rejected_calls(count):
+        for _ in range(count):
+            with pytest.raises(server.McpRateLimitError):
+                asyncio.run(list_tests())
+        return [row["error_code"] for row in fake_db.audit_events if not row["success"]]
+
+    assert asyncio.run(list_tests()) == {"tests": []}
+    # A client that keeps calling cannot fill the database with refusals.
+    assert rejected_calls(5) == ["McpRateLimitError"]
+    api_security._rejection_audited_at["token-1", "McpRateLimitError"] -= 61
+    assert rejected_calls(5) == ["McpRateLimitError"] * 2
+
+
+def test_calls_without_the_needed_access_are_written_down_once_a_minute(server, monkeypatch):
+    fake_db = _FakeMcpClient()
+    monkeypatch.setattr(server, "get_database", lambda: fake_db)
+    monkeypatch.setattr(server, "_call_engine_internal", lambda path, payload: {"tests": []})
+    monkeypatch.setattr(server, "MCP_RATE_LIMIT_PER_HOUR", 1)
+
+    async def call(tool, **arguments):
+        server._current_mcp_token.set(replace(_token_ctx(server), scopes=("tests:read",)))
+        return await getattr(mcp_tools, tool)(**arguments)
+
+    for _ in range(5):
+        with pytest.raises(server.McpScopeError):
+            asyncio.run(call("delete_sleepwalker_test", test_id=RUN_ID))
+    assert [row["error_code"] for row in fake_db.audit_events] == ["McpScopeError"]
+    # They do not count, so the token can still do what it may do.
+    assert asyncio.run(call("list_sleepwalker_tests")) == {"tests": []}
 
 
 # IDs in engine paths -------------------------------------------------------
@@ -352,6 +446,9 @@ def test_unauthenticated_mcp_requests_write_no_audit_rows(server, monkeypatch, h
         ("get_sleepwalker_consistent_recommendations", {"test_id": "not-a-uuid"}),
         ("get_sleepwalker_summaries", {"test_id": "x" * 500}),
         ("create_sleepwalker_content_run", {"test_id": "nope"}),
+        ("update_sleepwalker_test", {"test_id": f"{RUN_ID}/delete#", "name": "New name"}),
+        ("delete_sleepwalker_test", {"test_id": f"../runs/{RUN_ID}"}),
+        ("list_sleepwalker_tests", {"starting_after": "nope"}),
         ("list_sleepwalker_visibility_runs", {"starting_after": "nope"}),
         ("list_sleepwalker_content_runs", {"starting_after": "nope"}),
     ],
@@ -387,11 +484,195 @@ def test_engine_paths_use_canonical_ids(server, monkeypatch):
 
     asyncio.run(mcp_tools.get_sleepwalker_run_result(run_id="{" + RUN_ID.upper() + "}"))
     asyncio.run(mcp_tools.cancel_sleepwalker_visibility_run(run_id=RUN_ID.replace("-", "")))
+    asyncio.run(mcp_tools.delete_sleepwalker_test(test_id=f" {RUN_ID} "))
 
     assert engine_calls == [
         f"/v1/internal/mcp/runs/by-id/{RUN_ID}",
         f"/v1/internal/mcp/visibility/runs/{RUN_ID}/cancel",
+        f"/v1/internal/mcp/tests/{RUN_ID}/delete",
     ]
+
+
+# Calls to the engine --------------------------------------------------------
+
+
+@pytest.fixture
+def engine(server, monkeypatch):
+    """A loopback engine: it keeps the requests it gets and gives the answer the test sets."""
+
+    stub = SimpleNamespace(requests=[], status=200, headers={}, body=b'{"ok": true}')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            headers = {name.lower(): value for name, value in self.headers.items()}
+            stub.requests.append((self.path, headers, json.loads(body)))
+            self.send_response(stub.status)
+            for name, value in {**stub.headers, "Content-Length": str(len(stub.body))}.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(stub.body)
+
+        def do_GET(self):
+            stub.requests.append((self.path, {}, None))
+            self.send_error(500)
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+        threading.Thread(target=httpd.serve_forever, args=(0.01,), daemon=True).start()
+        stub.url = f"http://127.0.0.1:{httpd.server_port}"
+        monkeypatch.setattr(server, "ENGINE_INTERNAL_BASE_URL", stub.url)
+        yield stub
+        httpd.shutdown()
+
+
+def test_engine_calls_go_straight_to_the_engine(server, engine, monkeypatch, tmp_path):
+    netrc = tmp_path / "netrc"
+    netrc.write_text("machine 127.0.0.1 login someone password from-netrc\n")
+    monkeypatch.setenv("NETRC", str(netrc))
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        # Nothing listens there: a call through this proxy would fail.
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert server._call_engine_internal("/v1/internal/mcp/tests/list", {"user_id": "user-1"}) == {"ok": True}
+
+    [(path, headers, payload)] = engine.requests
+    assert (path, payload) == ("/v1/internal/mcp/tests/list", {"user_id": "user-1"})
+    assert headers["x-internal-mcp-secret"] == server.ENGINE_INTERNAL_MCP_SECRET
+    assert "authorization" not in headers
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_engine_redirects_are_errors_and_never_followed(server, engine, status):
+    engine.status, engine.body = status, b""
+    engine.headers = {"Location": f"{engine.url}/elsewhere"}
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+        server._call_engine_internal("/v1/internal/mcp/tests/list", {"user_id": "user-1"})
+
+    assert [path for path, _headers, _payload in engine.requests] == ["/v1/internal/mcp/tests/list"]
+
+
+@pytest.mark.parametrize(
+    "status,body,message",
+    [
+        (404, b'{"detail": "Saved test not found"}', "Saved test not found"),
+        # The reason and the field a client needs to correct its call arrive as JSON text.
+        (
+            400,
+            '{"detail": {"reason": "invalid_test", "field": "platforms", "message": "T\u00e4hele"}}'.encode(),
+            '{"reason": "invalid_test", "field": "platforms", "message": "T\u00e4hele"}',
+        ),
+        # A wrong value arrives as one sentence, without the value itself.
+        (
+            422,
+            b'{"detail": [{"type": "country_code", "loc": ["body", "country"], "msg": "use a two-letter code", "input": "USA"}]}',
+            "Invalid request: country: use a two-letter code",
+        ),
+        (502, b"Bad gateway", "Bad gateway"),
+        (500, b"", "Engine delegation failed with HTTP 500"),
+        (500, b'{"error": "no detail"}', "Engine delegation failed with HTTP 500"),
+        (200, b"not json", "Engine delegation returned invalid JSON"),
+        (200, b"[]", "Engine delegation returned unexpected payload"),
+    ],
+)
+def test_engine_errors_keep_their_details(server, engine, status, body, message):
+    engine.status, engine.body = status, body
+
+    with pytest.raises(RuntimeError) as excinfo:
+        server._call_engine_internal("/v1/internal/mcp/tests/list", {})
+
+    assert str(excinfo.value) == message
+
+
+def test_an_unreachable_engine_is_reported_without_its_address(server, monkeypatch):
+    monkeypatch.setattr(server, "ENGINE_INTERNAL_BASE_URL", "http://127.0.0.1:9")
+
+    with pytest.raises(RuntimeError) as excinfo:
+        server._call_engine_internal("/v1/internal/mcp/tests/list", {})
+
+    assert str(excinfo.value) == "Engine delegation request failed"
+
+
+# The database is away ---------------------------------------------------------
+
+
+class _DatabaseWithFaults(_FakeMcpClient):
+    """The fake database, but using one of its tables fails."""
+
+    def __init__(self, good, table, fault):
+        self.tables, self._table, self._fault = good.tables, table, fault
+
+    def table(self, name):
+        if name == self._table:
+            raise self._fault
+        return super().table(name)
+
+
+_OUTAGES = [
+    database.DatabaseUnavailable("connection to server at 10.1.2.3 failed"),
+    PoolTimeout("couldn't get a connection after 10.00 sec"),
+]
+
+
+@pytest.mark.parametrize("fault", _OUTAGES, ids=["connection lost", "no free connection"])
+@pytest.mark.parametrize("table", ["mcp_tokens", "profiles"])
+def test_a_database_outage_is_not_reported_as_a_bad_token(server, monkeypatch, table, fault):
+    raw_token, good = _database_with_token()
+    monkeypatch.setattr(server, "get_database", lambda: _DatabaseWithFaults(good, table, fault))
+
+    resp = TestClient(server.app).post("/mcp", json={}, headers={"Authorization": f"Bearer {raw_token}"})
+
+    assert resp.status_code == 503
+    assert resp.json() == {"error": "The database is not available. Try again in a moment."}
+    # This header would make a client drop its token and ask for a new approval.
+    assert "www-authenticate" not in resp.headers
+
+
+def test_an_unexpected_fault_is_not_reported_as_a_bad_token(server, monkeypatch):
+    raw_token, good = _database_with_token()
+    fault = RuntimeError("internal detail")
+    monkeypatch.setattr(server, "get_database", lambda: _DatabaseWithFaults(good, "mcp_tokens", fault))
+
+    resp = TestClient(server.app).post("/mcp", json={}, headers={"Authorization": f"Bearer {raw_token}"})
+
+    assert resp.status_code == 500
+    assert resp.json() == {"error": "MCP authentication failed"}
+    assert "www-authenticate" not in resp.headers
+
+
+def test_a_code_survives_a_database_outage_at_the_token_endpoint(server, monkeypatch):
+    client = TestClient(server.app)
+    verifier = "v" * 64
+    code, good = _issue_code(server, monkeypatch, client, verifier)
+    away = _DatabaseWithFaults(good, "mcp_oauth_authorization_codes", _OUTAGES[0])
+    monkeypatch.setattr(server, "get_database", lambda: away)
+
+    refused = client.post("/oauth/token", data=_token_form(server, code, verifier))
+    assert (refused.status_code, refused.json()) == (503, {"error": "temporarily_unavailable"})
+    assert refused.headers["cache-control"] == "no-store"
+
+    monkeypatch.setattr(server, "get_database", lambda: good)
+    assert client.post("/oauth/token", data=_token_form(server, code, verifier)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "fault,status,error",
+    [(_OUTAGES[0], 503, "temporarily_unavailable"), (RuntimeError("internal detail"), 500, "server_error")],
+)
+def test_token_endpoint_faults_name_no_internals(server, monkeypatch, fault, status, error):
+    client = TestClient(server.app)
+    verifier = "v" * 64
+    code, good = _issue_code(server, monkeypatch, client, verifier)
+    monkeypatch.setattr(server, "get_database", lambda: _DatabaseWithFaults(good, "mcp_tokens", fault))
+
+    resp = client.post("/oauth/token", data=_token_form(server, code, verifier))
+
+    assert (resp.status_code, resp.json()) == (status, {"error": error})
 
 
 # Blocking work stays off the event loop -----------------------------------
@@ -411,7 +692,7 @@ def test_tool_calls_run_blocking_work_off_the_event_loop(server, monkeypatch):
         seen.append("engine")
         return {"tests": []}
 
-    monkeypatch.setattr(server, "_get_supabase_client", get_client)
+    monkeypatch.setattr(server, "get_database", get_client)
     monkeypatch.setattr(server, "_call_engine_internal", engine)
 
     async def call():
@@ -431,7 +712,7 @@ def test_bearer_token_lookup_runs_off_the_event_loop(server, monkeypatch):
         calls.append(token)
         raise server.McpAuthError("Invalid MCP bearer token")
 
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: _FakeMcpClient())
+    monkeypatch.setattr(server, "get_database", lambda: _FakeMcpClient())
     monkeypatch.setattr(server, "validate_mcp_token", validate)
     token = "sw_mcp_live_" + "y" * 40
 
@@ -441,26 +722,28 @@ def test_bearer_token_lookup_runs_off_the_event_loop(server, monkeypatch):
     assert calls == [token]
 
 
-def test_oauth_login_runs_off_the_event_loop(server, monkeypatch):
-    fake_db = _FakeMcpClient(profiles=[{"id": "user-1", "suspended_at": None}])
-    calls = []
+def test_oauth_approval_and_token_exchange_run_off_the_event_loop(server, monkeypatch):
+    raw_token, fake_db = _database_with_token()
+    verifier = "v" * 64
+    lookups = []
 
-    def authenticate(email, password):
+    def get_client():
         _assert_off_event_loop()
-        calls.append(email)
-        return server.OAuthUserRecord(user_id="user-1", email=email)
+        lookups.append("database")
+        return fake_db
 
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
-    monkeypatch.setattr(server, "_authenticate_sleepwalker_user", authenticate)
+    monkeypatch.setattr(server, "get_database", get_client)
+    client = TestClient(server.app)
 
-    resp = TestClient(server.app).post(
+    approved = client.post(
         "/oauth/authorize",
-        data={**_authorize_params(server), "email": "user@example.com", "password": "pw"},
+        data={**_authorize_params(server, verifier), "mcp_token": raw_token},
         follow_redirects=False,
     )
-
-    assert resp.status_code == 302
-    assert calls == ["user@example.com"]
+    assert approved.status_code == 302
+    code = parse_qs(urlparse(approved.headers["location"]).query)["code"][0]
+    assert client.post("/oauth/token", data=_token_form(server, code, verifier)).status_code == 200
+    assert lookups == ["database", "database"]
 
 
 # Pages: security headers, no hosted links ---------------------------------
@@ -484,10 +767,8 @@ def _assert_html_security_headers(resp):
     return csp
 
 
-@pytest.mark.parametrize("mode", ["login", "signup", "verify"])
-def test_login_and_consent_pages_send_strict_security_headers(server, monkeypatch, mode):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
-    resp = TestClient(server.app).get("/oauth/authorize", params=_authorize_params(server, auth_mode=mode))
+def test_approval_page_sends_strict_security_headers(server):
+    resp = TestClient(server.app).get("/oauth/authorize", params=_authorize_params(server))
 
     assert resp.status_code == 200
     csp = _assert_html_security_headers(resp)
@@ -531,26 +812,22 @@ def test_error_and_token_responses_are_never_cached(server):
     assert authorize.headers["cache-control"] == "no-store"
 
 
-def test_pages_link_no_hosted_service_and_glama_claim_is_gone(server, monkeypatch):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
+def test_pages_link_no_hosted_service_and_glama_claim_is_gone(server):
     client = TestClient(server.app)
 
     assert client.get("/.well-known/glama.json").status_code == 404
-    login = client.get("/oauth/authorize", params=_authorize_params(server))
-    signup = client.get("/oauth/authorize", params=_authorize_params(server, auth_mode="signup"))
+    approval = client.get("/oauth/authorize", params=_authorize_params(server))
     root = client.get("/")
+    root_page = client.get("/", headers={"Accept": "text/html"})
     metadata = client.get("/.well-known/oauth-authorization-server")
-    for resp in (login, signup, root, metadata):
+    for resp in (approval, root, root_page, metadata):
         text = resp.text + json.dumps(dict(resp.headers))
         assert "sleepwalker.ai" not in text
         assert "onrender" not in text
-    for page in (login.text, signup.text):
-        lowered = page.lower()
-        assert "terms" not in lowered
-        assert "privacy" not in lowered
-        assert "pricing" not in lowered
-        assert "prepaid" not in lowered
-        assert '<img src="/favicon.svg"' in page
+    lowered = approval.text.lower()
+    for word in ("terms", "privacy", "pricing", "prepaid", "sign up", "sign in", "email"):
+        assert word not in lowered
+    assert '<img src="/favicon.svg"' in approval.text
 
 
 # Defaults --------------------------------------------------------------------
@@ -608,105 +885,3 @@ def test_client_metadata_documents_need_configured_hosts(reload_server, monkeypa
 def test_client_metadata_redirect_list_never_falls_back_to_server_list(server):
     assert server._redirect_uri_allowed(CLAUDE_REDIRECT_URI) is True
     assert server._redirect_uri_allowed(CLAUDE_REDIRECT_URI, []) is False
-
-
-# Sign-up from the login page ------------------------------------------------
-
-
-def _signup_form(server, verifier):
-    return {
-        **_authorize_params(server, verifier),
-        "intent": "signup_start",
-        "email": "new-user@example.com",
-        "password": "correct horse battery staple",
-    }
-
-
-@pytest.fixture
-def supabase_auth(server, monkeypatch):
-    monkeypatch.setattr(server, "SUPABASE_URL", "http://127.0.0.1:54321")
-    monkeypatch.setattr(server, "SUPABASE_ANON_KEY", "local-anon-key")
-    # Sign-up from the sign-in page is off unless MCP_OAUTH_ALLOW_SIGNUP is set.
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
-
-
-def test_signup_with_email_confirmation_off_continues_authorization(server, supabase_auth, monkeypatch):
-    fake_db = _FakeMcpClient(profiles=[{"id": "user-new", "suspended_at": None}])
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
-    auth_calls = []
-
-    def fake_post(url, **kwargs):
-        auth_calls.append(url.rsplit("/", 1)[-1])
-        assert url.endswith("/auth/v1/signup")
-        # Confirmation off: Supabase confirms the account and returns a session.
-        return _FakeHttpResponse({
-            "access_token": "supabase-session-access-token",
-            "token_type": "bearer",
-            "refresh_token": "supabase-session-refresh-token",
-            "user": {"id": "user-new", "email": "new-user@example.com", "identities": [{"id": "identity-1"}]},
-        })
-
-    monkeypatch.setattr(server.requests, "post", fake_post)
-    client = TestClient(server.app)
-    verifier = "v" * 64
-
-    resp = client.post("/oauth/authorize", data=_signup_form(server, verifier), follow_redirects=False)
-
-    assert resp.status_code == 302, resp.text
-    redirect = urlparse(resp.headers["location"])
-    params = parse_qs(redirect.query)
-    assert f"{redirect.scheme}://{redirect.netloc}{redirect.path}" == CLAUDE_REDIRECT_URI
-    assert params["state"] == ["state-1"]
-    assert auth_calls == ["signup"]
-
-    token = client.post("/oauth/token", data=_token_form(server, params["code"][0], verifier))
-    assert token.status_code == 200, token.text
-    issued = fake_db.mcp_tokens[-1]
-    assert issued["user_id"] == "user-new"
-    assert issued["name"] == "Connected app (new-user@example.com)"
-    stored = json.dumps([fake_db.mcp_tokens, fake_db.oauth_codes])
-    assert "supabase-session" not in stored
-    assert "supabase-session" not in token.text
-
-
-def test_signup_with_email_confirmation_on_asks_for_the_code(server, supabase_auth, monkeypatch):
-    fake_db = _FakeMcpClient()
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
-
-    def fake_post(url, **_kwargs):
-        assert url.endswith("/auth/v1/signup")
-        # Confirmation on: Supabase returns the unconfirmed user object itself.
-        return _FakeHttpResponse({
-            "id": "pending-user",
-            "email": "new-user@example.com",
-            "identities": [{"id": "identity-1"}],
-            "confirmation_sent_at": "2026-11-17T00:00:00Z",
-        })
-
-    monkeypatch.setattr(server.requests, "post", fake_post)
-
-    resp = TestClient(server.app).post("/oauth/authorize", data=_signup_form(server, "v" * 64))
-
-    assert resp.status_code == 200
-    assert 'id="authorize-title">Check your email</h1>' in resp.text
-    assert 'name="intent" value="signup_verify"' in resp.text
-    assert fake_db.oauth_codes == []
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        {"id": "obfuscated-user", "email": "new-user@example.com", "identities": []},
-        {"user": {"id": "obfuscated-user", "email": "new-user@example.com", "identities": []}},
-    ],
-)
-def test_signup_for_an_existing_address_is_refused(server, supabase_auth, monkeypatch, body):
-    fake_db = _FakeMcpClient()
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: fake_db)
-    monkeypatch.setattr(server.requests, "post", lambda url, **_kwargs: _FakeHttpResponse(body))
-
-    resp = TestClient(server.app).post("/oauth/authorize", data=_signup_form(server, "v" * 64))
-
-    assert resp.status_code == 200
-    assert "We could not create that account" in resp.text
-    assert fake_db.oauth_codes == []

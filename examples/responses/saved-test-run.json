@@ -1,0 +1,484 @@
+{
+  "test": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "name": "Hiking jackets",
+    "url": "https://www.example.com/jackets",
+    "test_type": "ai_citations",
+    "schedule": "weekly",
+    "status": "completed",
+    "last_run": "2026-12-21T09:05:12.482113+00:00",
+    "brand_name": "Acme Outdoor",
+    "prompt_count": 2,
+    "platforms": [
+      "openai",
+      "perplexity"
+    ],
+    "models": {},
+    "competitors": [
+      "Northwind Outfitters"
+    ],
+    "tags": [],
+    "language": "en",
+    "country": "US",
+    "alert_threshold": 20,
+    "notify": true,
+    "created_at": "2026-12-14T08:58:40.552018+00:00",
+    "updated_at": "2026-12-21T09:05:12.482113+00:00",
+    "ai_platforms": "openai,perplexity"
+  },
+  "run": {
+    "run_id": "55555555-5555-5555-5555-555555555555",
+    "test_id": "11111111-1111-1111-1111-111111111111",
+    "status": "completed",
+    "created_at": "2026-12-21T09:05:12.482113+00:00",
+    "url": "https://www.example.com/jackets",
+    "explanation": "Brand mentioned in 2/4 responses (50% mention rate) [OPENAI,PERPLEXITY]",
+    "overall_score": 50,
+    "overall_band": "Good",
+    "ca_result": {
+      "platform": "openai,perplexity",
+      "model": "multiple",
+      "elapsed_seconds": 14.3,
+      "error": null,
+      "url": "https://www.example.com/jackets",
+      "results": [
+        {
+          "prompt": "What are the best waterproof hiking jackets?",
+          "platform": "openai",
+          "model": "gpt-6-luna",
+          "mentioned": true,
+          "response_text": "Two jackets stand out for wet hikes: the Acme Outdoor Ridge jacket and the Northwind Outfitters Storm shell.",
+          "citations": [
+            "https://www.example.com/jackets/ridge",
+            "https://www.example.org/reviews/storm-shell"
+          ],
+          "body_mentions": {
+            "brand_mentioned": true,
+            "url_mentioned": false,
+            "domain_mentioned": false
+          },
+          "citation_mentions": {
+            "brand_mentioned": false,
+            "url_mentioned": false,
+            "domain_mentioned": true
+          },
+          "competitor_mentions": {
+            "mentioned": [
+              "Northwind Outfitters"
+            ],
+            "in_body": [
+              "Northwind Outfitters"
+            ],
+            "in_citations": []
+          },
+          "tokens_used": 1240,
+          "elapsed_seconds": 6.4,
+          "error": null,
+          "search_trace": {
+            "status": "reported",
+            "version": 1,
+            "searches": [
+              {
+                "queries": [
+                  "what are the best waterproof hiking jackets"
+                ],
+                "sources": [
+                  {
+                    "url": "https://www.example.com/jackets/ridge",
+                    "title": "Ridge jacket | Acme Outdoor"
+                  },
+                  {
+                    "url": "https://www.example.org/reviews/storm-shell",
+                    "title": "Storm shell review"
+                  }
+                ]
+              }
+            ],
+            "opened_pages": [],
+            "truncated": false,
+            "query_count": 1,
+            "search_count": 1,
+            "source_count": 2,
+            "sources_reported": true,
+            "opened_page_count": 0
+          }
+        },
+        {
+          "prompt": "Which brands make durable hiking jackets?",
+          "platform": "openai",
+          "model": "gpt-6-luna",
+          "mentioned": false,
+          "response_text": "Northwind Outfitters is known for shells that last for years.",
+          "citations": [
+            "https://www.example.org/reviews/storm-shell"
+          ],
+          "body_mentions": {
+            "brand_mentioned": false,
+            "url_mentioned": false,
+            "domain_mentioned": false
+          },
+          "citation_mentions": {
+            "brand_mentioned": false,
+            "url_mentioned": false,
+            "domain_mentioned": false
+          },
+          "competitor_mentions": {
+            "mentioned": [
+              "Northwind Outfitters"
+            ],
+            "in_body": [
+              "Northwind Outfitters"
+            ],
+            "in_citations": []
+          },
+          "tokens_used": 1240,
+          "elapsed_seconds": 6.4,
+          "error": null,
+          "search_trace": {
+            "status": "reported",
+            "version": 1,
+            "searches": [
+              {
+                "queries": [
+                  "which brands make durable hiking jackets"
+                ],
+                "sources": [
+                  {
+                    "url": "https://www.example.org/reviews/storm-shell",
+                    "title": "Storm shell review"
+                  }
+                ]
+              }
+            ],
+            "opened_pages": [],
+            "truncated": false,
+            "query_count": 1,
+            "search_count": 1,
+            "source_count": 1,
+            "sources_reported": true,
+            "opened_page_count": 0
+          }
+        },
+        {
+          "prompt": "What are the best waterproof hiking jackets?",
+          "platform": "perplexity",
+          "model": "sonar",
+          "mentioned": true,
+          "response_text": "Reviewers often pick the Northwind Outfitters Storm shell. A lighter option is described on the Acme Outdoor site.",
+          "citations": [
+            "https://www.example.com/jackets",
+            "https://www.example.org/reviews/storm-shell"
+          ],
+          "body_mentions": {
+            "brand_mentioned": true,
+            "url_mentioned": false,
+            "domain_mentioned": false
+          },
+          "citation_mentions": {
+            "brand_mentioned": false,
+            "url_mentioned": true,
+            "domain_mentioned": false
+          },
+          "competitor_mentions": {
+            "mentioned": [
+              "Northwind Outfitters"
+            ],
+            "in_body": [
+              "Northwind Outfitters"
+            ],
+            "in_citations": []
+          },
+          "tokens_used": 1240,
+          "elapsed_seconds": 6.4,
+          "error": null,
+          "search_trace": {
+            "status": "reported",
+            "version": 1,
+            "searches": [
+              {
+                "queries": [
+                  "what are the best waterproof hiking jackets"
+                ],
+                "sources": [
+                  {
+                    "url": "https://www.example.com/jackets",
+                    "title": "Hiking jackets | Acme Outdoor"
+                  },
+                  {
+                    "url": "https://www.example.org/reviews/storm-shell",
+                    "title": "Storm shell review"
+                  }
+                ]
+              }
+            ],
+            "opened_pages": [],
+            "truncated": false,
+            "query_count": 1,
+            "search_count": 1,
+            "source_count": 2,
+            "sources_reported": true,
+            "opened_page_count": 0
+          }
+        },
+        {
+          "prompt": "Which brands make durable hiking jackets?",
+          "platform": "perplexity",
+          "model": "sonar",
+          "mentioned": false,
+          "response_text": "Durable jackets have a three-layer fabric and taped seams.",
+          "citations": [
+            "https://www.example.net/guides/jacket-care"
+          ],
+          "body_mentions": {
+            "brand_mentioned": false,
+            "url_mentioned": false,
+            "domain_mentioned": false
+          },
+          "citation_mentions": {
+            "brand_mentioned": false,
+            "url_mentioned": false,
+            "domain_mentioned": false
+          },
+          "competitor_mentions": {
+            "mentioned": [],
+            "in_body": [],
+            "in_citations": []
+          },
+          "tokens_used": 1240,
+          "elapsed_seconds": 6.4,
+          "error": null,
+          "search_trace": {
+            "status": "reported",
+            "version": 1,
+            "searches": [
+              {
+                "queries": [
+                  "which brands make durable hiking jackets"
+                ],
+                "sources": [
+                  {
+                    "url": "https://www.example.net/guides/jacket-care",
+                    "title": "How to care for a jacket"
+                  }
+                ]
+              }
+            ],
+            "opened_pages": [],
+            "truncated": false,
+            "query_count": 1,
+            "search_count": 1,
+            "source_count": 1,
+            "sources_reported": true,
+            "opened_page_count": 0
+          }
+        }
+      ],
+      "summary": {
+        "attempted_count": 4,
+        "total_prompts": 4,
+        "errored_count": 0,
+        "mentioned_count": 2,
+        "mention_rate": 50,
+        "overall_score": 50,
+        "overall_band": "Good",
+        "competitor_stats": {
+          "Northwind Outfitters": {
+            "total_mentions": 3,
+            "in_body": 3,
+            "in_citations": 0
+          }
+        },
+        "brand_in_body_count": 2,
+        "competitors_tracked": [
+          "Northwind Outfitters"
+        ],
+        "url_in_citations_count": 1,
+        "brand_in_citations_count": 0,
+        "domain_in_citations_count": 1
+      },
+      "platform_results": {
+        "openai": {
+          "platform": "openai",
+          "model": "gpt-6-luna",
+          "elapsed_seconds": 7.2,
+          "error": null,
+          "url": "https://www.example.com/jackets",
+          "results": [
+            {
+              "prompt": "What are the best waterproof hiking jackets?",
+              "platform": "openai",
+              "model": "gpt-6-luna",
+              "mentioned": true,
+              "response_text": "Two jackets stand out for wet hikes: the Acme Outdoor Ridge jacket and the Northwind Outfitters Storm shell.",
+              "citations": [
+                "https://www.example.com/jackets/ridge",
+                "https://www.example.org/reviews/storm-shell"
+              ],
+              "body_mentions": {
+                "brand_mentioned": true,
+                "url_mentioned": false,
+                "domain_mentioned": false
+              },
+              "citation_mentions": {
+                "brand_mentioned": false,
+                "url_mentioned": false,
+                "domain_mentioned": true
+              },
+              "competitor_mentions": {
+                "mentioned": [
+                  "Northwind Outfitters"
+                ],
+                "in_body": [
+                  "Northwind Outfitters"
+                ],
+                "in_citations": []
+              },
+              "tokens_used": 1240,
+              "elapsed_seconds": 6.4,
+              "error": null
+            },
+            {
+              "prompt": "Which brands make durable hiking jackets?",
+              "platform": "openai",
+              "model": "gpt-6-luna",
+              "mentioned": false,
+              "response_text": "Northwind Outfitters is known for shells that last for years.",
+              "citations": [
+                "https://www.example.org/reviews/storm-shell"
+              ],
+              "body_mentions": {
+                "brand_mentioned": false,
+                "url_mentioned": false,
+                "domain_mentioned": false
+              },
+              "citation_mentions": {
+                "brand_mentioned": false,
+                "url_mentioned": false,
+                "domain_mentioned": false
+              },
+              "competitor_mentions": {
+                "mentioned": [
+                  "Northwind Outfitters"
+                ],
+                "in_body": [
+                  "Northwind Outfitters"
+                ],
+                "in_citations": []
+              },
+              "tokens_used": 1240,
+              "elapsed_seconds": 6.4,
+              "error": null
+            }
+          ],
+          "summary": {
+            "attempted_count": 2,
+            "total_prompts": 2,
+            "errored_count": 0,
+            "mentioned_count": 1,
+            "mention_rate": 50,
+            "brand_in_body_count": 1,
+            "url_in_citations_count": 0,
+            "brand_in_citations_count": 0,
+            "domain_in_citations_count": 1
+          },
+          "domain": "example.com",
+          "brand_name": "Acme Outdoor",
+          "total_tokens": 2480,
+          "analysis_date": "2026-12-21T09:05:26.914005+00:00"
+        },
+        "perplexity": {
+          "platform": "perplexity",
+          "model": "sonar",
+          "elapsed_seconds": 7.2,
+          "error": null,
+          "url": "https://www.example.com/jackets",
+          "results": [
+            {
+              "prompt": "What are the best waterproof hiking jackets?",
+              "platform": "perplexity",
+              "model": "sonar",
+              "mentioned": true,
+              "response_text": "Reviewers often pick the Northwind Outfitters Storm shell. A lighter option is described on the Acme Outdoor site.",
+              "citations": [
+                "https://www.example.com/jackets",
+                "https://www.example.org/reviews/storm-shell"
+              ],
+              "body_mentions": {
+                "brand_mentioned": true,
+                "url_mentioned": false,
+                "domain_mentioned": false
+              },
+              "citation_mentions": {
+                "brand_mentioned": false,
+                "url_mentioned": true,
+                "domain_mentioned": false
+              },
+              "competitor_mentions": {
+                "mentioned": [
+                  "Northwind Outfitters"
+                ],
+                "in_body": [
+                  "Northwind Outfitters"
+                ],
+                "in_citations": []
+              },
+              "tokens_used": 1240,
+              "elapsed_seconds": 6.4,
+              "error": null
+            },
+            {
+              "prompt": "Which brands make durable hiking jackets?",
+              "platform": "perplexity",
+              "model": "sonar",
+              "mentioned": false,
+              "response_text": "Durable jackets have a three-layer fabric and taped seams.",
+              "citations": [
+                "https://www.example.net/guides/jacket-care"
+              ],
+              "body_mentions": {
+                "brand_mentioned": false,
+                "url_mentioned": false,
+                "domain_mentioned": false
+              },
+              "citation_mentions": {
+                "brand_mentioned": false,
+                "url_mentioned": false,
+                "domain_mentioned": false
+              },
+              "competitor_mentions": {
+                "mentioned": [],
+                "in_body": [],
+                "in_citations": []
+              },
+              "tokens_used": 1240,
+              "elapsed_seconds": 6.4,
+              "error": null
+            }
+          ],
+          "summary": {
+            "attempted_count": 2,
+            "total_prompts": 2,
+            "errored_count": 0,
+            "mentioned_count": 1,
+            "mention_rate": 50,
+            "brand_in_body_count": 1,
+            "url_in_citations_count": 1,
+            "brand_in_citations_count": 0,
+            "domain_in_citations_count": 0
+          },
+          "domain": "example.com",
+          "brand_name": "Acme Outdoor",
+          "total_tokens": 2480,
+          "analysis_date": "2026-12-21T09:05:26.914005+00:00"
+        }
+      },
+      "domain": "example.com",
+      "brand_name": "Acme Outdoor",
+      "competitors": [
+        "Northwind Outfitters"
+      ],
+      "total_tokens": 4960,
+      "analysis_date": "2026-12-21T09:05:26.914005+00:00"
+    }
+  }
+}

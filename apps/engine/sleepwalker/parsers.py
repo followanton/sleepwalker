@@ -1,16 +1,15 @@
 from typing import Optional
 import re
 
-try:
-    from bs4 import BeautifulSoup  # type: ignore
-except Exception:  # pragma: no cover
-    BeautifulSoup = None  # type: ignore
+from bs4 import BeautifulSoup
 
+from .extractors.limits import MAX_META_VALUE_CHARS, clip
 from .extractors.normalize import _clean_robots_value
+from .extractors.page_index import parse_html, rel_tokens
 
-# Canonical and robots signals live in the document head, so these
-# helpers only look at the start of the page. Fetched bodies can be up to
-# 24 MB; scanning or re-parsing all of that for head tags only costs time.
+# Canonical and robots signals live in the document head, so the text scans
+# below only look at the start of the page. Fetched bodies can be up to 5 MB;
+# scanning all of that for head tags only costs time.
 MAX_HEAD_SCAN_CHARS = 2 * 1024 * 1024
 
 # Tag patterns are bounded and stop at "<": every match attempt starts at a
@@ -30,52 +29,41 @@ def _head_slice(html: str) -> str:
     return html[:MAX_HEAD_SCAN_CHARS]
 
 
-# Raw page HTML is parsed with lxml only. Python's html.parser takes
-# quadratic time on some malformed input (for example "<meta<meta<meta..."),
-# so it is never used as a fallback for untrusted markup.
-def _parse(html: str):
-    if BeautifulSoup is None:
-        return None
-    try:
-        return BeautifulSoup(html, "lxml")
-    except Exception:
-        return None
-
-
-def extract_canonical(html: str) -> Optional[str]:
+def extract_canonical(
+    html: str, soup: Optional[BeautifulSoup] = None
+) -> Optional[str]:
+    """URL of the canonical link. soup is the parsed page, if there is one already."""
     if not html:
         return None
     html = _head_slice(html)
     # Prefer the HTML parser for robust parsing
-    soup = _parse(html)
+    if soup is None:
+        soup = parse_html(html)
     if soup is not None:
-        link_tag = soup.find(
-            "link",
-            rel=lambda x: x
-            and "canonical"
-            in [t.lower() for t in (x if isinstance(x, list) else [x])],
-        )
+        link_tag = soup.find("link", rel=lambda value: "canonical" in rel_tokens(value))
         if link_tag and link_tag.get("href"):
-            return link_tag.get("href").strip()
+            return clip(link_tag.get("href").strip(), MAX_META_VALUE_CHARS)
     # Fallback to a regex scan
     for tag in RE_TAG_LINK.findall(html):
         mrel = RE_ATTR_REL.search(tag)
         if not mrel:
             continue
-        rel_val = mrel.group(2).lower()
-        rel_tokens = {t.strip() for t in rel_val.split() if t.strip()}
-        if "canonical" in rel_tokens:
+        if "canonical" in rel_tokens(mrel.group(2)):
             mhref = RE_ATTR_HREF.search(tag)
             if mhref:
                 return mhref.group(2).strip()
     return None
 
 
-def extract_meta_robots(html: str) -> Optional[str]:
+def extract_meta_robots(
+    html: str, soup: Optional[BeautifulSoup] = None
+) -> Optional[str]:
+    """Cleaned robots directives. soup is the parsed page, if there is one already."""
     if not html:
         return None
     html = _head_slice(html)
-    soup = _parse(html)
+    if soup is None:
+        soup = parse_html(html)
     if soup is not None:
         head = soup.head if hasattr(soup, "head") else None
         if head is not None:
@@ -84,7 +72,7 @@ def extract_meta_robots(html: str) -> Optional[str]:
                 attrs={"name": lambda v: v and v.strip().lower() == "robots"},
             )
             if tag and tag.get("content"):
-                return _clean_robots_value(tag.get("content"))
+                return _clean_robots_value(clip(tag.get("content"), MAX_META_VALUE_CHARS))
         return None
     for tag in RE_TAG_META.findall(html):
         mname = RE_ATTR_NAME.search(tag)

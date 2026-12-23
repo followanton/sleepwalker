@@ -169,6 +169,7 @@ def test_core_and_mcp_code_never_imports_a_browser():
             "local_backend.py",
             "local_store.py",
             "local_views.py",
+            "request_fields.py",
             "mcp_security.py",
             "mcp_cloud_smoke.py",
             "mcp_oauth_smoke.py",

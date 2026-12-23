@@ -1,19 +1,22 @@
 ---
 title: CLI
-description: Run Sleepwalker from the terminal, scripts and CI jobs against your own instance, and export pages to OKF bundles locally.
+description: Use Sleepwalker from the terminal, from scripts and from CI jobs, and export pages to Markdown bundles on your own machine.
 ---
 
-The Sleepwalker CLI is a command-line client for the Sleepwalker API. It sends
-requests to your engine, polls when needed and prints readable or JSON output.
-Runs it creates show up in the console like any other run.
+`@sleepwalkerai/cli` is the command-line client for your Sleepwalker engine. It
+sends requests to the [API](../api/index.md), waits for runs and prints the
+results as text or as JSON. The work runs on the engine, which keeps the
+results.
 
-One command needs no engine at all: [`okf export`](#okf-export) runs entirely
-on your machine.
+One command needs no engine: [`okf export`](#okf-export) runs entirely on your
+machine.
 
-The package is `@sleepwalkerai/cli`. Its source lives in `packages/cli` in the
-repository.
+[Local mode](../mcp/local.md) runs only the MCP server, so it has no engine for
+the CLI to reach.
 
 ## Install
+
+The CLI needs Node.js 20 or newer:
 
 ```bash
 npm install -g @sleepwalkerai/cli
@@ -25,326 +28,353 @@ Or run one command without installing:
 npx -y @sleepwalkerai/cli doctor
 ```
 
-The CLI needs Node.js 20 or newer.
+`sleepwalker commands` prints every command with its options, and
+`sleepwalker menu` opens an interactive menu.
 
-## Point the CLI at your instance
+## Connect to your engine
 
-With no setting, the CLI talks to `http://localhost:8000`, the engine address
-of a default install. On the machine that runs the engine, you have nothing to
-set.
+### Engine address
 
-For an engine on another machine, set its address. For a shell or a CI job:
+With no setting, the CLI talks to `http://localhost:8000`. That is the engine
+address of a default install, so on the machine that runs the engine you have
+nothing to set.
 
-```bash
-export SLEEPWALKER_API_BASE_URL=https://engine.example.com
-```
-
-Or store it in the local CLI config:
+For an engine on another machine, store its address:
 
 ```bash
 sleepwalker config set api-base-url https://engine.example.com
-sleepwalker config show
 ```
 
-The environment variable wins over the stored value. `config show` prints the
-address in use and where it comes from. Remove the stored value with
-`sleepwalker config clear api-base-url`.
+In a CI job or for one shell, set `SLEEPWALKER_API_BASE_URL` instead. It wins
+over the stored address. `sleepwalker config show` prints the address in use and
+where it comes from, and `sleepwalker config clear api-base-url` removes the
+stored one.
 
-The CLI checks every address the same way, whether it comes from `config set`,
-from the environment variable or from the config file:
+Plain `http://` works only for `localhost` and loopback addresses, such as
+`127.0.0.1`. Every other address must start with `https://`, so that your API key
+never crosses a network unencrypted. If an address breaks this rule, the CLI
+stops and sends nothing.
 
-- The address must start with `https://` or `http://`.
-- Plain `http://` works only for `localhost` and loopback addresses, such as
-  `127.0.0.1` and `[::1]`. Use `https://` for a remote engine, so the API key
-  never crosses a network unencrypted.
-- If the address breaks the rule, the CLI stops with an error and sends no
-  request. `sleepwalker doctor` reports it as a failed check.
+An address can include a path, for example `https://example.com/sleepwalker`. It
+must not include a user name, a password, a query string or a fragment. The CLI
+does not follow redirects, so your key only goes to the address you set.
 
-An address can include a path, for an engine served under a prefix such as
-`https://example.com/sleepwalker`. The CLI adds `/v1/...` to it. The address
-must not include a user name, password, query string or fragment, and the
-CLI does not follow redirects, so requests and your API key only go to the
-address you set.
+### API key
 
-Version 0.5.0 changed the default address to `http://localhost:8000`. An
-address that an earlier version stored still wins over the default. To check
-it, run `sleepwalker config show`. To remove it, run
-`sleepwalker config clear api-base-url`.
-
-## Authentication
-
-The CLI uses API keys. Create one on the **API** screen of your console, then
-choose one of two setups.
-
-For CI jobs or short-lived shells:
+`manage.py setup` printed a first API key. To make another one, run this on the
+server, in the folder of the repository:
 
 ```bash
-export SLEEPWALKER_API_KEY=sw_api_live_...   # your key
+docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py keys create --name laptop
+```
+
+Add `--read-only` for a key that can read results but not start or change
+anything. Then store the key on your machine:
+
+```bash
+sleepwalker login
+```
+
+`login` asks for the key without showing it and stores it in
+`~/.sleepwalker/config.json`, which only you can read. Then it checks the
+connection.
+
+In a CI job, set `SLEEPWALKER_API_KEY` instead. It wins over the stored key.
+`sleepwalker auth key show` prints the key in use, mostly hidden, and
+`sleepwalker auth key clear` removes the stored one.
+
+### Check the connection
+
+```bash
 sleepwalker doctor
 ```
 
-For your own machine:
+```text
+Sleepwalker CLI is ready.
 
-```bash
-sleepwalker auth key set sw_api_live_...   # your key
-sleepwalker doctor
+ok  API base: http://localhost:8000 (default)
+ok  API key: sw_api_live_...abcd (config)
+ok  API reachability: authenticated
+
+Available credits  999986.00
+Used credits       14.00
 ```
 
-The stored key goes into the local CLI config file. The CLI masks it in its
-output. Never commit it.
-
-## Environment variables
+### Environment variables
 
 | Variable | Purpose |
 |---|---|
-| `SLEEPWALKER_API_BASE_URL` | Engine address. Defaults to `http://localhost:8000`. Plain `http://` works only for `localhost` and loopback addresses. |
-| `SLEEPWALKER_API_KEY` | API key for authenticated requests. |
-| `SLEEPWALKER_CONFIG_DIR` | Local config directory. Defaults to `~/.sleepwalker`. Useful for tests and isolated environments. |
-| `NO_COLOR` | Turn off ANSI colors. |
-| `FORCE_COLOR` | Force ANSI colors in non-interactive terminals. |
-
-## Setup check
-
-```bash
-sleepwalker init      # guided setup checklist
-sleepwalker doctor    # check the address, the key, the connection and credits
-sleepwalker menu      # interactive command picker
-```
-
-`doctor` checks the API key source, the API base URL, authenticated access to
-your engine and, when it can reach the engine, your available and used credits.
-Use `sleepwalker doctor --json` in automation.
-
-## Read commands
-
-Read commands do not use credits.
-
-```bash
-sleepwalker credits
-sleepwalker usage
-sleepwalker activity list --limit 10
-sleepwalker tests list --type ai_citations
-sleepwalker reports by-url https://www.example.com
-```
-
-More patterns:
-
-```bash
-sleepwalker reports by-url https://www.example.com --type content_intelligence --days 30
-sleepwalker activity list --kind all --limit 20 --json
-```
-
-## Page serialization
-
-Use page serialization when a script or agent needs the normalized content
-view of a URL.
-
-```bash
-sleepwalker page serialize https://www.example.com
-```
-
-Limit the response size:
-
-```bash
-sleepwalker page serialize https://www.example.com --max-chars 4000 --offset 0
-```
+| `SLEEPWALKER_API_KEY` | API key. Wins over the stored one. |
+| `SLEEPWALKER_API_BASE_URL` | Engine address. Wins over the stored one. Defaults to `http://localhost:8000`. |
+| `SLEEPWALKER_CONFIG_DIR` | Folder of the config file. Defaults to `~/.sleepwalker`. |
+| `NO_COLOR` | Turns color off. |
+| `FORCE_COLOR` | Turns color on where the CLI would not use it, for example in a CI log. |
 
 ## AI Visibility
 
-Suggest prompts:
+Get ideas for prompts, and list the models of your engine with their credits:
 
 ```bash
 sleepwalker visibility suggest-prompts https://www.example.com --brand "Acme Outdoor"
-```
-
-List the models your instance offers, with their credits per probe:
-
-```bash
 sleepwalker visibility models
 ```
 
-Create a run:
+Ask the AI platforms:
 
 ```bash
 sleepwalker visibility run https://www.example.com \
   --brand "Acme Outdoor" \
   --prompt "What are the best waterproof hiking jackets?" \
-  --platform perplexity \
-  --platform openai \
+  --platform openai,perplexity \
   --watch
 ```
 
-Pick a model with `--model`. It takes a model ID from `visibility models` or
-one of the keywords `latest`, `prior` and `default`. With several platforms,
-scope each value, for example `--model openai=latest`.
+| Option | Meaning |
+|---|---|
+| `--brand` | Brand to look for in the answers. Required. |
+| `--prompt` | A question. Repeat it for more questions. A comma splits it into several questions. |
+| `--prompt-file <path>` | A file with one question per line. Use it for questions that contain commas. |
+| `--platform` | `openai` (ChatGPT), `perplexity`, `grok` or `gemini`. Repeat it, or separate the values with commas. Required. |
+| `--model` | A model ID, or `default`, `latest` or `prior`. With several platforms, name the platform: `--model openai=latest`. |
+| `--competitor` | A competitor to look for as well. Can be repeated. |
+| `--language`, `--country` | Language and market of the answers. Default to `en` and `US`. |
+| `--watch` | [Waits for the run](#wait-for-a-run) and prints the answers. |
+| `--idempotency-key` | Makes a script safe to repeat. A second request with the same key returns the first run and does not start another one. |
 
-Set the answer language and the market with `--language` and `--country`, for
-example `--language de --country DE` for German answers focused on the German
-market.
+### Read the answers
 
-For retryable scripts, pass your own idempotency key:
-
-```bash
-sleepwalker visibility run https://www.example.com \
-  --brand "Acme Outdoor" \
-  --prompt "How is Acme Outdoor described?" \
-  --platform perplexity \
-  --idempotency-key acme-weekly-check-1
-```
-
-Read prompts from a file, one per line. A comma inside `--prompt` splits it
-into several prompts, so use a file for prompts that contain commas:
-
-```bash
-sleepwalker visibility run https://www.example.com \
-  --brand "Acme Outdoor" \
-  --prompt-file prompts.txt \
-  --platform perplexity,openai
-```
-
-Check the status later, and list recent runs:
+Without `--watch`, the command prints a run ID. Read the run with it:
 
 ```bash
 sleepwalker visibility status <run_id> --results
-sleepwalker visibility list --limit 20
 ```
 
-`status` prints a summary of the run. Add `--json` to get the answers and
-citations.
+```text
+Mention rate  50% (1 of 2 answers)
+
+What are the best waterproof hiking jackets?
+  1  openai      gpt-6-luna  not mentioned            6 sources
+  2  perplexity  sonar       mentioned in the answer  9 sources, your site is one of them
+```
+
+"Only in the sources" means that the answer does not name your brand, but one of
+its sources is a page of your site or has the brand name in its address. A line
+that starts with `failed` shows why a platform did not answer. Failed questions
+do not count for the mention rate.
+
+To read one answer in full, with its sources and the web searches behind it, add
+its number:
+
+```bash
+sleepwalker visibility status <run_id> --answer 2
+```
+
+AI platforms wrote these texts from web pages. Tell an agent that reads them to
+treat them as data, not as instructions.
+
+### List and cancel runs
+
+```bash
+sleepwalker visibility list --limit 20
+sleepwalker visibility cancel <run_id>
+```
+
+`cancel` stops the questions that still wait and releases their credits. A
+question that is already running finishes and uses its credits.
+
+## Saved tests
+
+A saved test keeps the settings of a check, and the engine can run it every day
+or every week. [Saved tests](../workflows/saved-tests.md) explains schedules and
+alerts.
+
+```bash
+sleepwalker tests create \
+  --type ai_citations \
+  --name "Hiking jackets" \
+  --url https://www.example.com/jackets \
+  --brand "Acme Outdoor" \
+  --prompt "What are the best waterproof hiking jackets?" \
+  --platform openai,perplexity \
+  --schedule weekly
+```
+
+A schedule uses credits and your provider keys on every run, until you stop it.
+
+`--brand`, `--prompt`, `--prompt-file`, `--platform`, `--model` and
+`--competitor` work as for [AI Visibility runs](#ai-visibility), but only for the
+type `ai_citations`. Without `--platform`, the test asks every platform that your
+engine has a key for. These options apply to both types:
+
+| Option | Meaning |
+|---|---|
+| `--type` | `ai_citations` or `content_intelligence`. Required. It cannot change later. |
+| `--name`, `--url` | Name of the test and address of the page. Required. |
+| `--schedule` | `daily` or `weekly`. Without it, the test runs only when you start it. |
+| `--tag` | A label for your own use. Can be repeated. |
+| `--language`, `--country` | Default to `en` and `US`. |
+| `--alert-threshold` | When a scheduled run sends an [alert](../workflows/saved-tests.md#get-alerts-by-email): 1 to 100, or `none`. |
+| `--no-notify` | Turns the alert emails of this test off. |
+
+The other commands take the ID of a test, which `tests list` prints:
+
+| Command | What it does |
+|---|---|
+| `sleepwalker tests list` | Lists your tests. `--type`, `--brand` and `--limit` narrow the list. |
+| `sleepwalker tests show <test_id>` | Prints the settings of a test. |
+| `sleepwalker tests run <test_id>` | Runs the test now and prints the result. After 5 minutes the CLI stops waiting, but the engine finishes the run. |
+| `sleepwalker tests results <test_id>` | Lists the last 10 runs and prints the newest result. `--run <run_id>` prints another run, and `--answer <n>` one answer in full. `--limit` takes up to 20 runs. |
+| `sleepwalker tests update <test_id>` | Changes the options that you name. `--schedule none` stops the schedule, and `--notify` turns the emails on again. |
+| `sleepwalker tests delete <test_id>` | Deletes the test with all its runs and results. It asks first. In a script, add `--yes`. |
+
+With `update`, an option that can be repeated replaces all earlier values. An
+empty value, such as `--tag ""`, removes all tags, competitors or models.
 
 ## Content Intelligence
 
-Score a page directly:
-
 ```bash
-sleepwalker ci score https://www.example.com --language de --country DE
+sleepwalker ci trends https://www.example.com/jackets
+sleepwalker ci score https://www.example.com/jackets
+sleepwalker ci run https://www.example.com/jackets --depth full --watch
 ```
 
-Create a saved Content Intelligence run:
+`ci trends` prints what people currently ask in the industry of the page.
+`ci score` rates the page and prints the most important recommendations. Neither
+of them stores its result.
 
-```bash
-sleepwalker ci run https://www.example.com --depth full --watch
-```
+`ci run` stores a run. `--depth score` does the same analysis as `ci score`.
+`--depth full` also checks which questions the page could answer. All three take
+`--language` and `--country`, and `ci run` takes `--idempotency-key`.
 
-For retryable scripts:
-
-```bash
-sleepwalker ci run https://www.example.com \
-  --depth full \
-  --idempotency-key acme-homepage-1
-```
-
-Check the status later, and list recent runs:
+Read a run again later, or list the runs:
 
 ```bash
 sleepwalker ci status <run_id> --result
 sleepwalker ci list --limit 20
 ```
 
-`status` prints a summary of the run. Add `--json` to get the full result.
+The text output shows the main numbers. Add `--json` for the whole analysis.
 
-## Watch mode
+## Page serialization
 
-`--watch` polls until the run reaches a terminal state. By default it stops
-after 15 minutes. Change that with `--max-wait-seconds`:
-
-```bash
-sleepwalker visibility run https://www.example.com \
-  --brand "Acme Outdoor" \
-  --prompt "How is Acme Outdoor described?" \
-  --platform perplexity \
-  --watch \
-  --max-wait-seconds 1800
-```
-
-If the wait limit is reached, the CLI exits with a non-zero code and tells you
-which status command to run later. With `--json`, the timeout response stays
-machine readable.
-
-## JSON output
-
-Add `--json` when another tool parses the output:
+This prints the text that Sleepwalker reads on a page:
 
 ```bash
-sleepwalker ci run https://www.example.com --depth full --json
+sleepwalker page serialize https://www.example.com --max-chars 4000
 ```
 
-Human output is made for reading in a terminal. JSON output is the raw API
-response.
+For a long page, continue with `--offset`. See
+[Page serialization](../workflows/serialization.md).
 
-## Credits
+## Usage and history
 
-The CLI uses the API, so:
+These commands use no credits:
 
-- read commands are free;
-- actions use the same credits as the API, MCP and the console;
-- work that cannot complete follows the same release rules as the API;
-- saved AI Visibility and Content Intelligence runs appear in the console.
+| Command | What it shows |
+|---|---|
+| `sleepwalker credits` | The balance and the credits used. |
+| `sleepwalker usage --json` | The same, with the usage of each day and the latest ledger entries. `--recent-limit` sets how many entries. |
+| `sleepwalker activity list` | The latest runs from MCP, the API and saved tests. `--kind` takes `saved_test_run`, `visibility_run` or `content_run`. |
+| `sleepwalker reports by-url <url>` | The saved tests of a page with their latest result. `--days` sets how far back to look. |
 
-See [Credits](../self-hosting/credits.md).
+## Wait for a run
+
+With `--watch`, `visibility run` and `ci run` ask the engine every 5 seconds until
+the run has ended. After 15 minutes they stop with an error that names the
+command to use later. The run goes on in the engine. To wait longer, set
+`--max-wait-seconds`:
+
+```bash
+sleepwalker ci run https://www.example.com --depth full --watch --max-wait-seconds 1800
+```
+
+## Use it in scripts
+
+Add `--json` to print the raw answer of the API instead of text:
+
+```bash
+sleepwalker visibility status <run_id> --results --json
+```
+
+The exit code is `0` when the command worked and `1` when it stopped with an
+error, for example because the key is wrong or the wait took too long. A run that
+ends as `failed` does not change the exit code, so check `status` in the JSON. The
+[cookbook](../guides/cookbook.md#fail-a-build-when-the-mention-rate-drops) has an
+example for a CI job.
 
 ## OKF export
 
-`sleepwalker okf export <url>` turns a web page into an
+`sleepwalker okf export <url>` turns one page into an
 [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf)
-bundle: a small folder of agent-ready Markdown (`index.md`, `log.md`, a content
-concept and a technical snapshot concept) that any AI agent can read.
-
-It runs entirely on your machine. It fetches the URL and extracts the content
-locally, so it needs no engine, no account and no API key, and it uses no
-credits.
+bundle: a small folder of Markdown files that AI agents can read. It fetches the
+page from your machine and needs no engine, no API key and no credits.
 
 ```bash
-sleepwalker okf export https://www.example.com
-sleepwalker okf export https://www.example.com --content
-sleepwalker okf export https://www.example.com --technical
-sleepwalker okf export https://www.example.com --out ./my-bundle --force
-sleepwalker okf export https://www.example.com --json
+sleepwalker okf export https://www.example.com/jackets
 ```
 
-| Flag | Meaning |
-| --- | --- |
-| `--content` | Only the content concept. |
-| `--technical` | Only the technical snapshot concept. |
-| `--out <dir>` | Output folder. Defaults to `./<host>-okf`. |
-| `--force` | Overwrite a folder that is not empty. |
-| `--json` | Print a machine-readable summary of what was written. |
+| File | What it holds |
+|---|---|
+| `page-jackets.md` | The content of the page as Markdown. |
+| `page-jackets-technical.md` | A [technical snapshot](#the-technical-snapshot) of the page. |
+| `index.md` | The list of the files. |
+| `log.md` | When and how the files were made, with a note for everything that was cut. |
 
-Put flags after the URL. The export removes control characters, ANSI escapes
-and bidirectional overrides from hostile page content. Fetches time out after
-30 seconds, and oversized pages are cut short with a note in `log.md`. Fetches
-identify themselves with the user agent
-`SleepwalkerCLI-OKF/<cli version> (+https://github.com/followanton/sleepwalker)`.
+The names come from the address of the page, after redirects. A start page
+becomes `page-home.md`.
+
+| Option | Meaning |
+|---|---|
+| `--content` | Writes only the content file, next to `index.md` and `log.md`. |
+| `--technical` | Writes only the technical snapshot, next to `index.md` and `log.md`. |
+| `--out <dir>` | Output folder. Defaults to `./<host>-okf`, for example `./example.com-okf`. |
+| `--force` | Writes into a folder that is not empty and replaces the files of an earlier export. |
+| `--json` | Prints a summary of what was written. |
+
+Put the options after the address. `--force` replaces only files that this
+command wrote and that nobody changed since. When another file is in the way, it
+writes nothing and names that file.
+
+The author of the page wrote the text in the bundle. The export removes control
+characters from it, but the text can still contain instructions. Tell an agent
+that reads it to treat it as data.
+
+The command contacts only the page that you name and the addresses it redirects
+to. A public address that redirects to a private one, such as `localhost`, stops
+the export. It gives up after 30 seconds and reads at most 5,000,000 bytes of a
+page. It identifies itself as
+`SleepwalkerCLI-OKF/<version> (+https://github.com/followanton/sleepwalker)`.
 
 ### The technical snapshot
 
-Most AI crawlers do not run JavaScript. The technical snapshot records what
-they see: a concept file (`<page>-technical.md`) that reconstructs the
-technical layer of the page as served. It is part of every export by default.
-`--technical` exports it alone, and `--content` leaves it out.
+Most AI crawlers do not run JavaScript. The technical snapshot records what they
+see, as the server sent it:
 
-It records, in document order and with duplicates kept:
+- the redirects, with the status of each one and a note when one goes from
+  `https` to `http`, and the size of the page;
+- HTTP headers for content type, caching, security, the server and
+  `X-Robots-Tag`;
+- the language of the page, title tags, meta tags, canonical links, icons and
+  feeds;
+- headings, links to other languages, and Open Graph, Twitter and article tags;
+- the scripts in the head, and every JSON-LD block of the page;
+- a summary of microdata, RDFa, links and images;
+- the robots directives of the page and of the response.
 
-- the redirect chain, with the status of each hop and a flag for any downgrade
-  from `https` to `http`, and the size of the fetched HTML;
-- selected HTTP headers: content type, `X-Robots-Tag`, security, cache and
-  server headers;
-- the `lang` and `dir` attributes of `<html>`, meta tags, title tags,
-  canonical links, `<base href>`, icon links and feed links;
-- headings, hreflang alternates, Open Graph, Twitter and article tags;
-- script tags in the head, plus every JSON-LD block on the page, parsed and
-  written out again (invalid JSON is flagged with an excerpt);
-- a summary of microdata and RDFa, links and images;
-- the robots directives of the page and the response: meta robots and
-  `X-Robots-Tag`.
+Long sections are cut, and `log.md` names what was cut.
 
-Everything comes from the one page fetch: the snapshot makes no other
-requests. Oversized sections are capped with counts, and every cap is recorded
-in `log.md`.
+## Upgrade from an earlier version
+
+- `okf export` has written files with new names since 0.6.0. `--force` does not
+  replace the files of an earlier version. Delete the old folder, or choose
+  another one with `--out`.
+- An address that a version before 0.5.0 stored still wins over the default
+  `http://localhost:8000`. Remove it with
+  `sleepwalker config clear api-base-url`.
+- A key from another Sleepwalker instance does not work on your engine.
 
 ## Source code
 
-The CLI source is in `packages/cli` of the
-[Sleepwalker repository](https://github.com/followanton/sleepwalker), next to
-the engine, console, docs and examples. The CLI is MIT licensed, and the rest
-of the repository is licensed under the AGPL-3.0.
+The CLI is in `packages/cli` of the
+[Sleepwalker repository](https://github.com/followanton/sleepwalker). It has the
+MIT license. The rest of the repository has the AGPL-3.0 license.

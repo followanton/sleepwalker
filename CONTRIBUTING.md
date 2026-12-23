@@ -13,12 +13,12 @@ or pull requests.
 
 | Folder | What it holds |
 |---|---|
-| `apps/engine` | FastAPI engine, worker, scheduler endpoint and MCP server (Python 3.12 or newer, with uv) |
-| `apps/engine/tests/db` | Database tests on an embedded Postgres (Node.js 22.12 or newer, below 25) |
-| `apps/console` | Vue console (Vite, Vitest) |
+| `apps/engine` | FastAPI engine, worker, scheduler endpoint, MCP server and the admin command `manage.py` (Python 3.12 or newer, with uv) |
+| `apps/engine/migrations` | The database schema as numbered SQL files |
+| `apps/engine/tests/db` | Tests of the database functions on an embedded PostgreSQL (Node.js) |
 | `apps/docs` | Astro and Starlight docs site |
-| `supabase` | Supabase settings, migrations and seed data |
 | `deploy/compose` | Docker Compose file and settings template |
+| `e2e` | Tests of the full app over HTTP, MCP and the CLI |
 | `packages/cli` | `@sleepwalkerai/cli`, released to npm on its own schedule |
 | `mcp` | MCP server guide, registry entry and generated tool catalog |
 | `scripts` | Setup, catalog and CI helper scripts |
@@ -27,10 +27,9 @@ or pull requests.
 ## Set up and test each part
 
 You need Python 3.12 or newer with [uv](https://docs.astral.sh/uv/),
-Node.js 22.22 or newer (below 25), and, for the full stack, Docker and the
-Supabase CLI 2.84 or newer. Every test suite runs offline:
-no test may call an AI provider, a hosted Supabase project or any other
-outside service.
+Node.js 22.23.4 or newer (below 25), and, for the full app, Docker with
+Compose 2.20.2 or newer. Only the end-to-end tests may use the network: the
+free part reads one public web page, and the paid part calls AI providers.
 
 ### Engine
 
@@ -45,7 +44,20 @@ updated `uv.lock`. CI fails when the two disagree.
 
 ### Database
 
-The database tests start an embedded Postgres, so they need no Docker:
+Some engine tests need a PostgreSQL server and are skipped without one. Give
+them the address of a server whose role may create databases, for example a
+throwaway container. They work in databases of their own and drop them
+afterwards:
+
+```bash
+docker run --rm -d --name sleepwalker-test-db -p 127.0.0.1:54329:5432 \
+  -e POSTGRES_PASSWORD=test postgres:17-alpine
+cd apps/engine
+TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:54329/postgres \
+  uv run --no-sync pytest -q
+```
+
+The tests of the database functions bring their own PostgreSQL:
 
 ```bash
 cd apps/engine/tests/db
@@ -53,23 +65,9 @@ npm ci
 npm test
 ```
 
-Change the schema with a new migration (for example
-`supabase migration new add_report_index`) instead of editing a released one,
-and check it with `supabase db reset` on the local stack.
-
-### Console
-
-```bash
-cd apps/console
-npm ci
-npx vitest run
-npm run typecheck
-npm run build
-```
-
-For the development server, create `apps/console/.env.local` as the
-[configuration reference](apps/docs/src/content/docs/self-hosting/configuration.md#console)
-describes, then run `npm run dev`.
+Change the schema with a new file in `apps/engine/migrations`, numbered after
+the last one, for example `0002_report_index.sql`. Never edit a released one:
+existing databases have already run it.
 
 ### Docs
 
@@ -103,24 +101,20 @@ node scripts/generate-mcp-tools.mjs --check
 
 The engine tests fail when `mcp/tools.json` and the server's tools disagree.
 
-### Images and the full stack
+### The full app
 
-CI builds both images without pushing them. To build them locally:
-
-```bash
-docker build -f apps/engine/Dockerfile apps/engine
-docker build -f apps/console/Dockerfile apps/console
-```
-
-To run everything together, follow the quickstart in the [README](README.md).
+Start the app with the quickstart in the [README](README.md). The
+end-to-end tests then use it over HTTP, MCP and the CLI. The part that calls
+no AI provider costs nothing and also runs in CI. [e2e/README.md](e2e/README.md)
+explains how to run both parts.
 
 ### Secret scan
 
 CI scans the whole git history with a pinned [gitleaks](https://github.com/gitleaks/gitleaks).
-To check your working tree before you push:
+To check your commits before you push:
 
 ```bash
-gitleaks dir . --redact
+gitleaks git --config .gitleaks.toml --redact --verbose .
 ```
 
 ## Style
@@ -130,7 +124,7 @@ gitleaks dir . --redact
 - No em dashes anywhere, and no en dashes in prose. Use commas, colons or
   periods instead.
 - Plain language, short sentences, no filler and no all-caps emphasis. This
-  applies to docs, UI text, error messages and code comments.
+  applies to docs, CLI output, error messages and code comments.
 - Example data uses fictional brands such as Acme Outdoor and reserved domains
   such as `example.com` or `example.test`.
 - Never commit secrets, tokens, `.env` files with values, personal file paths,

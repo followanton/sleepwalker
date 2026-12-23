@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Exercise the MCP server's real Streamable HTTP protocol without external I/O.
 
-This smoke imports the real ASGI application, replaces only its external
-authentication, audit, and engine boundaries with in-memory guards, and sends
-real MCP ``initialize``, ``tools/list``, and ``tools/call`` JSON-RPC requests
-through the application's lifespan and Streamable HTTP session manager.
+This smoke imports the real ASGI application and sends real MCP ``initialize``,
+``tools/list``, and ``tools/call`` JSON-RPC requests through the application's
+lifespan and Streamable HTTP session manager. Token checks, scopes, the rate limit
+and audit rows are the server's own, on the in-memory database of fake_database.py;
+the engine is replaced by a recorder.
 
-It never contacts Supabase, the engine, or another network service, and it does
-not invoke a provider or reserve credits. The one tool call is the read-only
-visibility-model catalog (no credits) backed by an in-memory engine response.
+It never contacts PostgreSQL, the engine, or another network service, and it does
+not invoke a provider or use credits.
 
 Run from ``apps/engine`` with ``python -m tests.mcp_protocol_smoke``.
 """
@@ -28,7 +28,9 @@ from fastapi.testclient import TestClient
 EXPECTED_TOOLS = {
     "cancel_sleepwalker_visibility_run",
     "create_sleepwalker_content_run",
+    "create_sleepwalker_test",
     "create_sleepwalker_visibility_run",
+    "delete_sleepwalker_test",
     "discover_sleepwalker_content_trends",
     "get_sleepwalker_consistent_recommendations",
     "get_sleepwalker_content_run_status",
@@ -45,19 +47,13 @@ EXPECTED_TOOLS = {
     "score_sleepwalker_content",
     "serialize_sleepwalker_page_content",
     "suggest_sleepwalker_visibility_prompts",
+    "update_sleepwalker_test",
 }
 PROTOCOL_VERSION = "2025-11-25"
 TEST_BASE_URL = "http://localhost:8002"
 TEST_TOKEN = "sw_mcp_live_" + ("x" * 40)
-
-
-class _NoExternalServices:
-    """Fail if production code tries to use the placeholder service client."""
-
-    def __getattr__(self, name: str) -> Any:
-        raise AssertionError(
-            f"protocol smoke attempted external service access: {name}"
-        )
+READ_ONLY_TOKEN = "sw_mcp_live_" + ("y" * 40)
+SAVED_TEST_ID = "33333333-3333-4333-8333-333333333333"
 
 
 def _fail_external_call(*_args: Any, **_kwargs: Any) -> Any:
@@ -133,14 +129,31 @@ def main() -> int:
     requests.sessions.Session.request = _fail_external_call
 
     import mcp_server_cloud as server
-    from mcp_security import McpTokenRecord
+    from mcp_security import DEFAULT_MCP_SCOPES, hash_mcp_token
+    from mcp_tools import OUTSIDE_TEXT_NOTICE
     from sleepwalker.ac_models import (
         visibility_model_catalog_payload,
         visibility_model_roles_payload,
     )
+    from tests.fake_database import FakeDatabase
 
-    no_external_services = _NoExternalServices()
-    validated_tokens: list[str] = []
+    def _token(name: str, raw_token: str, scopes: tuple[str, ...]) -> dict[str, Any]:
+        return {
+            "id": name,
+            "user_id": "protocol-smoke-user",
+            "name": name,
+            "token_hash": hash_mcp_token(raw_token),
+            "scopes": list(scopes),
+            "status": "active",
+        }
+
+    database = FakeDatabase(
+        profiles=[{"id": "protocol-smoke-user", "suspended_at": None}],
+        mcp_tokens=[
+            _token("protocol-smoke-token", TEST_TOKEN, server.MCP_OAUTH_SUPPORTED_SCOPES),
+            _token("read-only-token", READ_ONLY_TOKEN, DEFAULT_MCP_SCOPES),
+        ],
+    )
     engine_calls: list[tuple[str, dict[str, Any]]] = []
     expected_model_payload = {
         "visibility_models": {
@@ -148,25 +161,16 @@ def main() -> int:
             "roles": visibility_model_roles_payload(),
         }
     }
-
-    def _validate_token(_client: Any, token: str, **_kwargs: Any) -> McpTokenRecord:
-        validated_tokens.append(token)
-        return McpTokenRecord(
-            token_id="protocol-smoke-token",
-            user_id="protocol-smoke-user",
-            name="Protocol smoke",
-            scopes=tuple(server.MCP_OAUTH_SUPPORTED_SCOPES),
-        )
+    engine_answers = {
+        "/v1/internal/mcp/visibility/models": expected_model_payload,
+        "/v1/internal/mcp/runs/summaries": {"summaries": []},
+    }
 
     def _call_engine(path: str, payload: dict[str, Any]) -> dict[str, Any]:
         engine_calls.append((path, payload))
-        return expected_model_payload
+        return engine_answers[path]
 
-    server._get_supabase_client = lambda: no_external_services
-    server.validate_mcp_token = _validate_token
-    server._enforce_mcp_profile_not_suspended = lambda *_args, **_kwargs: None
-    server._enforce_rate_limit = lambda *_args, **_kwargs: None
-    server.record_mcp_audit_event = lambda *_args, **_kwargs: None
+    server.get_database = lambda: database
     server._call_engine_internal = _call_engine
 
     headers = {
@@ -257,35 +261,39 @@ def main() -> int:
             },
         )
 
-        call_response = client.post(
-            "/mcp",
-            headers=protocol_headers,
-            json={
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": {
-                    "name": "list_sleepwalker_visibility_models",
-                    "arguments": {},
+        def call_tool(request_id: int, name: str, arguments: dict[str, Any], token: str = TEST_TOKEN) -> dict[str, Any]:
+            response = client.post(
+                "/mcp",
+                headers={**protocol_headers, "Authorization": f"Bearer {token}"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
                 },
-            },
-        )
-        _require(call_response.status_code == 200, call_response.text)
-        call_payload = _protocol_payload(call_response)
-        _require(call_payload.get("jsonrpc") == "2.0", call_payload)
-        _require(call_payload.get("id") == 3, call_payload)
-        _require("error" not in call_payload, call_payload)
-        call_result = call_payload.get("result") or {}
+            )
+            _require(response.status_code == 200, response.text)
+            payload = _protocol_payload(response)
+            _require(payload.get("jsonrpc") == "2.0", payload)
+            _require(payload.get("id") == request_id, payload)
+            _require("error" not in payload, payload)
+            return payload.get("result") or {}
+
+        models = call_tool(3, "list_sleepwalker_visibility_models", {})
+        _require(_tool_result_payload(models) == expected_model_payload, models)
+
+        # A tool that passes on text from web pages says so in its answer.
+        summaries = call_tool(4, "get_sleepwalker_summaries", {"days": 7}, READ_ONLY_TOKEN)
         _require(
-            _tool_result_payload(call_result) == expected_model_payload,
-            call_result,
+            _tool_result_payload(summaries) == {"text_notice": OUTSIDE_TEXT_NOTICE, "summaries": []},
+            summaries,
         )
 
-    _require(validated_tokens, "authenticated MCP requests bypassed token validation")
-    _require(
-        set(validated_tokens) == {TEST_TOKEN},
-        "token validation received an unexpected bearer token",
-    )
+        # A read-only token cannot change saved tests: the engine is never asked.
+        refused = call_tool(5, "delete_sleepwalker_test", {"test_id": SAVED_TEST_ID}, READ_ONLY_TOKEN)
+        _require(refused.get("isError") is True, refused)
+        _require("missing required scope" in refused["content"][0]["text"], refused)
+
     _require(
         engine_calls
         == [
@@ -295,15 +303,37 @@ def main() -> int:
                     "user_id": "protocol-smoke-user",
                     "token_id": "protocol-smoke-token",
                 },
-            )
+            ),
+            (
+                "/v1/internal/mcp/runs/summaries",
+                {
+                    "user_id": "protocol-smoke-user",
+                    "token_id": "read-only-token",
+                    "days": 7,
+                    "limit": 50,
+                },
+            ),
         ],
         engine_calls,
+    )
+    audit_rows = [
+        (row["token_id"], row["tool_name"], row["success"], row["error_code"])
+        for row in database.tables["mcp_audit_events"]
+    ]
+    _require(
+        audit_rows
+        == [
+            ("protocol-smoke-token", "list_sleepwalker_visibility_models", True, None),
+            ("read-only-token", "get_sleepwalker_summaries", True, None),
+            ("read-only-token", "delete_sleepwalker_test", False, "McpScopeError"),
+        ],
+        audit_rows,
     )
 
     print(
         "PASS: MCP server initialized over Streamable HTTP, listed "
-        f"{len(EXPECTED_TOOLS)} tools, and serialized the model catalog "
-        f"with mcp {version('mcp')}"
+        f"{len(EXPECTED_TOOLS)} tools, serialized the model catalog, and refused "
+        f"a write with a read-only token, with mcp {version('mcp')}"
     )
     return 0
 

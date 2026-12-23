@@ -1,7 +1,7 @@
 {
   "name": "sleepwalker-docs",
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "license": "AGPL-3.0-only",
   "scripts": {
@@ -15,12 +15,15 @@
   "dependencies": {
     "@astrojs/markdown-satteri": "^0.3.8",
     "@astrojs/starlight": "^0.41.9",
-    "astro": "^7.2.9"
+    "astro": "^7.4.14"
   },
   "engines": {
-    "node": ">=22.22.0 <25"
+    "node": ">=22.23.4 <25"
   },
   "overrides": {
-    "esbuild": "0.28.1"
+    "esbuild": "0.28.1",
+    "css-select": "^7.0.0",
+    "css-what": "^8.1.0",
+    "domutils": "^4.1.2"
   }
 }

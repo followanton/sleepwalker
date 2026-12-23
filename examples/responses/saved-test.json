@@ -1,0 +1,33 @@
+{
+  "test": {
+    "id": "11111111-1111-1111-1111-111111111111",
+    "name": "Hiking jackets",
+    "url": "https://www.example.com/jackets",
+    "test_type": "ai_citations",
+    "schedule": "weekly",
+    "status": "idle",
+    "last_run": null,
+    "brand_name": "Acme Outdoor",
+    "prompt_count": 2,
+    "prompts": [
+      "What are the best waterproof hiking jackets?",
+      "Which brands make durable hiking jackets?"
+    ],
+    "platforms": [
+      "openai",
+      "perplexity"
+    ],
+    "models": {},
+    "competitors": [
+      "Northwind Outfitters"
+    ],
+    "tags": [],
+    "language": "en",
+    "country": "US",
+    "alert_threshold": 20,
+    "notify": true,
+    "created_at": "2026-12-14T08:58:40.552018+00:00",
+    "updated_at": "2026-12-14T08:58:40.552018+00:00",
+    "ai_platforms": "openai,perplexity"
+  }
+}

@@ -97,7 +97,8 @@ def test_failed_outcome_record_does_not_refund_completed_work(monkeypatch):
     release.assert_not_called()
 
 
-def test_heartbeat_runs_while_processing_is_blocked_and_stops_on_exit():
+def test_heartbeat_runs_while_processing_is_blocked_and_stops_on_exit(monkeypatch):
+    monkeypatch.setattr(engine, "_LEASE_RENEWAL_MIN_SECONDS", 0.05)
     renewed = threading.Event()
     workers = []
     def renew():

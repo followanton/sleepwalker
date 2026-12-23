@@ -7,6 +7,18 @@ import path from "node:path";
 // on this machine. Every other part of the CLI reads the default from here.
 export const DEFAULT_API_BASE_URL = "http://localhost:8000";
 
+// The admin command on the server that runs the engine.
+const MANAGE = "docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py";
+
+// Without --read-only or --scopes the key may do everything.
+export const CREATE_KEY_COMMAND = `${MANAGE} keys create --name laptop`;
+export const ADD_CREDITS_COMMAND = `${MANAGE} credits add 500`;
+
+// What to do without an API key. `login` asks for the key, so that it does not
+// end up in the history of the shell.
+export const NO_KEY_HELP = "Store one with `sleepwalker login`, or set SLEEPWALKER_API_KEY. "
+  + `To make one, run this in the Sleepwalker folder on the server: ${CREATE_KEY_COMMAND}`;
+
 export function configDir(env = process.env) {
   if (env.SLEEPWALKER_CONFIG_DIR) {
     return env.SLEEPWALKER_CONFIG_DIR;
@@ -107,7 +119,7 @@ export function validateApiBaseUrl(value) {
   }
   if (parsed.username || parsed.password) {
     throw apiBaseUrlError(
-      "API base URL must not contain a user name or password. Put the API key in SLEEPWALKER_API_KEY or run `sleepwalker auth key set`.",
+      "API base URL must not contain a user name or password. Put the API key in SLEEPWALKER_API_KEY or run `sleepwalker login`.",
     );
   }
   if (parsed.search || parsed.hash) {

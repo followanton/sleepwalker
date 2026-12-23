@@ -14,8 +14,8 @@ Only you and the maintainers of this repository can see the report.
 A good report includes:
 
 - the affected component and version (release tag or commit);
-- what an attacker can do, and what they need first (for example a user
-  account, an API key or network access to an internal port);
+- what an attacker can do, and what they need first (for example an API key, an
+  MCP token or network access to an internal port);
 - steps or a small proof of concept that reproduce the problem;
 - any fix or mitigation you have in mind.
 
@@ -43,16 +43,16 @@ you can.
 ## Scope
 
 In scope: the code in this repository, including the engine API, worker,
-scheduler endpoint, MCP server, console, database migrations and row level
-security policies, the CLI, the Dockerfiles and the Docker Compose setup.
+scheduler endpoint, MCP server, local mode, admin command, database schema, the
+CLI, the Dockerfile and the Docker Compose setup.
 
 Out of scope:
 
 - vulnerabilities in third-party services and dependencies themselves, such as
-  the AI providers or Supabase (report those to their owners; a problem in how
-  Sleepwalker uses them is in scope);
-- problems that need a misconfigured deployment, such as a leaked service role
-  key or ports opened to the internet against the docs;
+  the AI providers or the host of your database (report those to their owners; a
+  problem in how Sleepwalker uses them is in scope);
+- problems that need a misconfigured deployment, such as a leaked API key or
+  ports opened to the internet against the docs;
 - findings from automated scanners without a shown impact;
 - denial of service through sheer request volume.
 
@@ -61,15 +61,14 @@ Out of scope:
 The [security guide](apps/docs/src/content/docs/self-hosting/security.md)
 explains how to protect a self-hosted instance. In short:
 
-- keep the Supabase service role key and your AI provider keys on the server,
-  never in the browser or in git;
-- generate every shared secret with `openssl rand -hex 32`; the services refuse
-  to start with short or placeholder secrets;
-- serve the console, the engine and the MCP server over HTTPS when anyone else
-  can reach them, and keep the database and internal routes private;
-- use the local Supabase stack only on your own computer: its keys and
-  passwords are published, and other machines on your network may reach it;
-  for anything else, use your own Supabase project;
-- on an instance that strangers can reach, turn off open sign-up (in Supabase
-  Auth, and keep `MCP_OAUTH_ALLOW_SIGNUP` off), lower the credit grant and
-  leave credit enforcement on, which it is by default.
+- keep your AI provider keys and the address of your database on the server,
+  never in git;
+- use the setup script, or `openssl rand -hex 32`, for every shared secret; the
+  services refuse to start with short or placeholder secrets;
+- serve the engine and the MCP server over HTTPS when anyone else can reach
+  them, and keep the database and the internal routes private;
+- give every person and program an API key or MCP token of its own, read-only
+  when that is enough, and revoke it when it is no longer needed: whoever has
+  one can use your AI provider keys;
+- set a credit balance you can afford to lose and leave credit enforcement on,
+  which it is by default, and set limits in the dashboards of your providers.

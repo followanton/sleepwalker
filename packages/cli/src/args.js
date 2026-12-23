@@ -1,5 +1,9 @@
 import fs from "node:fs";
 
+// Flags that never take a value. The word after one is not its value, so
+// `tests delete --yes <test_id>` works in this order too.
+const SWITCHES = new Set(["yes", "notify", "no-notify"]);
+
 export function parseFlags(args) {
   const positional = [];
   const flags = {};
@@ -21,7 +25,7 @@ export function parseFlags(args) {
     let value = inlineValue;
     if (value === undefined) {
       const next = args[index + 1];
-      if (next !== undefined && !next.startsWith("--")) {
+      if (next !== undefined && !next.startsWith("--") && !SWITCHES.has(key)) {
         value = next;
         index += 1;
       } else {

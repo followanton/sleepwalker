@@ -1,6 +1,9 @@
 import readline from "node:readline";
 import { readFileSync } from "node:fs";
+import { Writable } from "node:stream";
 import {
+  CREATE_KEY_COMMAND,
+  NO_KEY_HELP,
   configPath,
   getApiBaseUrlSource,
   getApiKeySource,
@@ -20,6 +23,18 @@ import {
 } from "./args.js";
 import { printJson, printKeyValue, printList, printNextCommands, printRunSummary } from "./format.js";
 import { buildBundle, defaultOutDir, writeBundle, okfUserAgent } from "./okf.js";
+import { MAX_PAGE_BYTES, fetchPage } from "./page-fetch.js";
+import {
+  checkAnswer,
+  countOf,
+  formatDate,
+  hasAnswers,
+  oneLine,
+  printContentScore,
+  printResults,
+  printSavedRuns,
+  withMargin,
+} from "./results.js";
 import { createTheme, renderCommandsHelp, renderHelp, sanitizeTerminalText, styleStatus } from "./theme.js";
 
 // Read the version from package.json so it can never drift from the published
@@ -36,15 +51,28 @@ function resolveCliVersion() {
 }
 const DEFAULT_POLL_INTERVAL_MS = 5000;
 const DEFAULT_MAX_WAIT_SECONDS = 900;
-// The console address of a default install, where API keys are created, and
-// a neutral page for the example commands in setup hints.
-const DEFAULT_CONSOLE_URL = "http://localhost:3000";
+// A neutral page for the example commands in setup hints.
 const EXAMPLE_PAGE_URL = "https://www.example.com";
 const TERMINAL_RUN_STATUSES = new Set([
   "completed",
   "partially_completed",
   "failed",
   "cancelled",
+]);
+
+const SAVED_TEST_FIELDS = [
+  "name", "url", "schedule", "brand", "prompt", "prompt-file", "platform", "model", "competitor", "tag",
+  "language", "country", "alert-threshold", "notify", "no-notify",
+];
+// The options of each saved test command. Any other one is an error: with a
+// mistyped --platform, for example, a new test would ask every platform.
+const SAVED_TEST_OPTIONS = new Map([
+  ["show", ["json"]],
+  ["create", ["type", ...SAVED_TEST_FIELDS, "json"]],
+  ["update", [...SAVED_TEST_FIELDS, "json"]],
+  ["delete", ["yes", "json"]],
+  ["run", ["json"]],
+  ["results", ["run", "answer", "limit", "starting-after", "json"]],
 ]);
 
 const PLATFORM_CHOICES = [
@@ -93,6 +121,52 @@ function promptsFromFlags(flags) {
     prompts.push(...readLinesFromFile(promptFile));
   }
   return prompts;
+}
+
+// Model choices as { platform: model }. An entry is "platform=model", or a
+// bare model/keyword when exactly one platform is named. Values are catalog
+// model ids or the keywords latest / prior / default; the server validates them.
+function modelsByPlatform(entries, platforms) {
+  const models = {};
+  for (const entry of entries) {
+    const eq = entry.indexOf("=");
+    if (eq > 0) {
+      models[entry.slice(0, eq).trim()] = entry.slice(eq + 1).trim();
+    } else if (platforms.length === 1) {
+      models[platforms[0]] = entry;
+    } else {
+      throw makeError(`Ambiguous --model ${entry}: name its platform with --model <platform>=<model>.`);
+    }
+  }
+  return models;
+}
+
+// The values typed for an option. Saved tests refuse an option without its
+// value: an update would otherwise leave that change out without a word.
+function typedValues(flags, name) {
+  const values = [flags[name] ?? []].flat();
+  if (values.includes(true)) {
+    throw makeError(`--${name} needs a value.`);
+  }
+  return values;
+}
+
+// Whether a flag without a value was typed. --yes=no must not count as yes.
+function switchTyped(flags, name) {
+  const values = [flags[name] ?? []].flat();
+  if (values.some((value) => value !== true)) {
+    throw makeError(`--${name} takes no value.`);
+  }
+  return values.length > 0;
+}
+
+// The whole number typed for an option, or undefined.
+function typedNumber(flags, name) {
+  const value = typedValues(flags, name).at(-1);
+  if (value !== undefined && !/^[1-9]\d*$/.test(value)) {
+    throw makeError(`--${name} takes a whole number from 1, for example --${name} 1.`);
+  }
+  return value === undefined ? undefined : Number(value);
 }
 
 function createIdempotencyKey(prefix) {
@@ -217,6 +291,28 @@ async function askRequired(io, question) {
     }
     io.stdout.write(`${io.theme.warning("Required.")} Please enter a value.\n`);
   }
+}
+
+// Asks for a secret without showing what is typed.
+function askSecret(io, question) {
+  io.stdout.write(question);
+  const rl = readline.createInterface({
+    input: io.stdin,
+    // As a terminal, readline turns the echo off and prints the input itself.
+    output: new Writable({ write: (_chunk, _encoding, done) => done() }),
+    terminal: true,
+  });
+  return new Promise((resolve) => {
+    // Ctrl+C and Ctrl+D close the question without an answer.
+    rl.on("close", () => {
+      io.stdout.write("\n");
+      resolve("");
+    });
+    rl.question("", (answer) => {
+      resolve(answer.trim());
+      rl.close();
+    });
+  });
 }
 
 async function askConfirm(io, question) {
@@ -377,6 +473,14 @@ async function pollUntilDone({
   }
 }
 
+// A run with its results, and what to look at next.
+function printRunResults(stdout, run, type, theme, nextCommands) {
+  printRunSummary(stdout, run, type, theme);
+  stdout.write("\n");
+  printResults(stdout, run, theme);
+  printNextCommands(stdout, nextCommands, theme);
+}
+
 async function handleConfig(args, flags, io) {
   const theme = io.theme;
   const command = args[0];
@@ -436,7 +540,7 @@ async function handleInit(flags, io) {
         "sleepwalker commands",
       ]
       : [
-        "sleepwalker auth key set sw_api_live_...",
+        "sleepwalker login",
         "sleepwalker doctor",
         `sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`,
       ],
@@ -460,11 +564,12 @@ async function handleInit(flags, io) {
       io.stdout.write(`  2. ${theme.command(`sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`)} ${theme.muted("runs a safe read-only check.")}\n`);
       io.stdout.write(`  3. ${theme.command("sleepwalker commands")} ${theme.muted("shows the full command reference.")}\n`);
     } else {
-      io.stdout.write(`  1. Open your Sleepwalker console (${theme.info(DEFAULT_CONSOLE_URL)} by default) and go to ${theme.accent("API")}.\n`);
-      io.stdout.write(`  2. Generate a new API key.\n`);
-      io.stdout.write(`  3. ${theme.command("sleepwalker auth key set sw_api_live_...")}\n`);
-      io.stdout.write(`  4. ${theme.command("sleepwalker doctor")}\n`);
-      io.stdout.write(`  5. ${theme.command(`sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`)} ${theme.muted("runs a safe read-only check.")}\n`);
+      io.stdout.write("  1. Get an API key. The setup of your engine printed the first one. To make another,\n");
+      io.stdout.write("     run this in the Sleepwalker folder on the server:\n");
+      io.stdout.write(`     ${theme.command(CREATE_KEY_COMMAND)}\n`);
+      io.stdout.write(`  2. ${theme.command("sleepwalker login")} ${theme.muted("asks for the key and stores it.")}\n`);
+      io.stdout.write(`  3. ${theme.command("sleepwalker doctor")} ${theme.muted("checks the connection to your engine and your credits.")}\n`);
+      io.stdout.write(`  4. ${theme.command(`sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`)} ${theme.muted("runs a safe read-only check.")}\n`);
     }
   });
 }
@@ -479,7 +584,7 @@ async function runMenuAction(label, io, action) {
     await action();
   } catch (error) {
     const message = error && error.message ? error.message : String(error);
-    io.stdout.write(`\n${io.theme.error("Error")} ${message}\n`);
+    io.stdout.write(`\n${io.theme.error("Error")} ${sanitizeTerminalText(message)}\n`);
   }
   await pauseForMenu(io);
 }
@@ -493,7 +598,7 @@ async function handleInteractiveMenu(flags, io) {
     const state = readSetupState(io);
     const options = state.hasApiKey
       ? [
-        { label: "Check connection", value: "doctor", detail: "account, API, credits" },
+        { label: "Check connection", value: "doctor", detail: "address, API key, credits" },
         { label: "Show credits", value: "credits" },
         { label: "Serialize a page", value: "page_serialize", detail: "clean content for agents" },
         { label: "Run AI Visibility", value: "visibility_run", detail: "prompt + platform" },
@@ -506,7 +611,7 @@ async function handleInteractiveMenu(flags, io) {
       ]
       : [
         { label: "Enter API key", value: "set_key", detail: "paste sw_api_live_..." },
-        { label: "Setup checklist", value: "init", detail: "where to generate a key" },
+        { label: "Setup checklist", value: "init", detail: "where to get a key" },
         { label: "Command reference", value: "commands" },
         { label: "Exit", value: "exit" },
       ];
@@ -518,11 +623,7 @@ async function handleInteractiveMenu(flags, io) {
     }
 
     if (selected.value === "set_key") {
-      await runMenuAction("Store API key", io, async () => {
-        const key = await askRequired(io, "Paste your Sleepwalker API key: ");
-        await handleAuth(["key", "set", key], {}, io);
-        await handleDoctor({}, io);
-      });
+      await runMenuAction("Store API key", io, async () => handleAuth(["login"], {}, io));
       continue;
     }
 
@@ -670,7 +771,7 @@ async function handleDoctor(flags, io) {
     {
       name: "API key",
       status: keyInfo.key ? "ok" : "missing",
-      detail: keyInfo.key ? `${maskApiKey(keyInfo.key)} (${keyInfo.source})` : "Set SLEEPWALKER_API_KEY or run `sleepwalker auth key set <key>`.",
+      detail: keyInfo.key ? `${maskApiKey(keyInfo.key)} (${keyInfo.source})` : NO_KEY_HELP,
     },
   ];
   let usage = null;
@@ -708,7 +809,7 @@ async function handleDoctor(flags, io) {
     io.stdout.write(`${data.ready ? theme.accent("Sleepwalker CLI is ready.") : theme.warning("Sleepwalker CLI needs attention.")}\n\n`);
     printList(io.stdout, data.checks, (check) => {
       const marker = check.status === "ok" ? theme.accent("ok") : theme.warning(check.status);
-      return `${marker}  ${check.name}: ${check.detail}`;
+      return `${marker}  ${check.name}: ${sanitizeTerminalText(check.detail)}`;
     });
     if (data.credits) {
       io.stdout.write("\n");
@@ -722,7 +823,8 @@ async function handleDoctor(flags, io) {
         `sleepwalker reports by-url ${EXAMPLE_PAGE_URL}`,
         "sleepwalker commands",
       ], theme);
-      io.stdout.write(`\n${theme.muted("If an action fails with a scope error, generate a new key in Console > API.")}\n`);
+      io.stdout.write(`\n${theme.muted("If an action fails because this key is not allowed to run it, make a new key on the server:")}\n`);
+      io.stdout.write(`  ${theme.command(CREATE_KEY_COMMAND)}\n`);
     }
   });
 
@@ -747,7 +849,7 @@ async function handleAuth(args, flags, io) {
     const envKey = io.env.SLEEPWALKER_API_KEY;
     const key = envKey || config.apiKey || "";
     if (!key) {
-      io.stdout.write("No API key configured.\n");
+      io.stdout.write(`No API key configured. ${NO_KEY_HELP}\n`);
       return;
     }
     io.stdout.write(`${theme.id(maskApiKey(key))}${theme.muted(envKey ? " (from env)" : " (from config)")}\n`);
@@ -762,9 +864,18 @@ async function handleAuth(args, flags, io) {
     return;
   }
   if (subcommand === "login") {
-    io.stdout.write(`Create an API key on the API screen of your Sleepwalker console (${DEFAULT_CONSOLE_URL} by default), then run:\n\n`);
-    io.stdout.write(`  ${theme.command("sleepwalker auth key set sw_api_live_...")}\n\n`);
-    io.stdout.write(`${theme.muted("OAuth/device login is not part of this first CLI scaffold.")}\n`);
+    io.stdout.write("The CLI needs an API key. The setup of your engine printed the first one. To make another,\n");
+    io.stdout.write("run this in the Sleepwalker folder on the server:\n\n");
+    io.stdout.write(`  ${theme.command(CREATE_KEY_COMMAND)}\n\n`);
+    if (!isInteractiveSession(io, flags)) {
+      io.stdout.write(`Then run this in a terminal, where it can ask for the key:\n\n  ${theme.command("sleepwalker login")}\n\n`);
+      io.stdout.write("In a script, set SLEEPWALKER_API_KEY instead.\n");
+      return;
+    }
+    const key = await askSecret(io, "Paste the API key (it is not shown): ");
+    await handleAuth(["key", "set", requireArg(key, "No API key was entered.")], {}, io);
+    io.stdout.write("\n");
+    await handleDoctor({}, io);
     return;
   }
   if (subcommand === "whoami") {
@@ -773,7 +884,7 @@ async function handleAuth(args, flags, io) {
     output(io.stdout, flags, payload, (data) => {
       const credits = data.credits || {};
       printKeyValue(io.stdout, [
-        ["Account", data.email || data.user_email || data.user_id || "authenticated"],
+        ["Account", sanitizeTerminalText(data.email || data.user_email || data.user_id || "authenticated")],
         ["Available credits", theme.accent(credits.available_credit_units || "0.00")],
         ["Used credits", theme.info(credits.used_credit_units || "0.00")],
         ["API base", theme.id(client.baseUrl)],
@@ -813,7 +924,7 @@ async function handleReports(args, flags, io) {
         const runs = match.runs || [];
         const latest = runs[0] || {};
         const result = latest.overall_band || latest.status || "no runs";
-        return `${theme.id(test.id || "")}  ${theme.muted(formatTestType(test.test_type))}  ${sanitizeTerminalText(test.name || "Untitled")}  ${theme.info(test.url || "")}  ${styleStatus(theme, result)}`;
+        return `${theme.id(test.id || "")}  ${theme.muted(formatTestType(test.test_type))}  ${oneLine(test.name || "Untitled")}  ${theme.info(test.url || "")}  ${styleStatus(theme, result)}`;
       });
     }
   });
@@ -841,39 +952,338 @@ async function handleActivity(args, flags, io) {
     throw makeError("Usage: sleepwalker activity list [--limit 10] [--kind all]");
   }
   const client = createApiClient({ env: io.env, fetchImpl: io.fetch });
+  const kind = flagString(flags, "kind", "all");
   const payload = await client.get("/v1/activity", {
     query: {
       limit: flagNumber(flags, "limit", 10),
-      kind: flagString(flags, "kind", "all"),
+      kind,
     },
   });
   output(io.stdout, flags, payload, (data) => {
     printList(io.stdout, data.items || [], (item) => {
-      const source = item.source || "unknown";
-      const status = item.status || "unknown";
-      const action = item.action || item.kind || "request";
-      const credits = item.credits || item.estimated_credits || "";
-      return `${theme.muted(item.created_at || "")}  ${theme.info(source)}  ${sanitizeTerminalText(action)}  ${styleStatus(theme, status)}${credits ? `  ${theme.warning(`${credits} credits`)}` : ""}`;
-    });
+      const credits = item.credits || item.estimated_credits;
+      return [
+        theme.muted(item.created_at || ""),
+        theme.info(item.source || "unknown"),
+        sanitizeTerminalText(item.action || item.kind || "request"),
+        styleStatus(theme, item.status || "unknown"),
+        credits && theme.warning(`${credits} credits`),
+        item.run_id && theme.id(item.run_id),
+        item.url && theme.info(item.url),
+      ].filter(Boolean).join("  ");
+    }, kind === "all" ? "No runs yet." : "No runs of this kind yet.");
   });
+}
+
+// The fields of a saved test that were typed as options, under their API
+// names. The engine checks the values.
+function savedTestFields(flags) {
+  const fields = {};
+  for (const [option, field] of [
+    ["name", "name"],
+    ["url", "url"],
+    ["schedule", "schedule"],
+    ["brand", "brand_name"],
+    ["language", "language"],
+    ["country", "country"],
+  ]) {
+    const value = typedValues(flags, option).at(-1);
+    if (value !== undefined) {
+      fields[field] = requireArg(value.trim(), `--${option} needs a value.`);
+    }
+  }
+  if (fields.schedule === "none") {
+    fields.schedule = null;
+  }
+
+  if ([...typedValues(flags, "prompt"), ...typedValues(flags, "prompt-file")].length) {
+    fields.prompts = promptsFromFlags(flags);
+  }
+  const platforms = splitCsvValues(typedValues(flags, "platform"));
+  if (flags.platform !== undefined) {
+    requireArg(platforms.length, "--platform needs a value.");
+    fields.platforms = platforms;
+  }
+  // An empty value clears these three.
+  if (flags.model !== undefined) {
+    fields.models = modelsByPlatform(splitCsvValues(typedValues(flags, "model")), platforms);
+  }
+  if (flags.competitor !== undefined) {
+    fields.competitors = splitCsvValues(typedValues(flags, "competitor"));
+  }
+  if (flags.tag !== undefined) {
+    fields.tags = splitCsvValues(typedValues(flags, "tag"));
+  }
+
+  const threshold = typedValues(flags, "alert-threshold").at(-1);
+  if (threshold !== undefined) {
+    if (threshold !== "none" && !/^\d+$/.test(threshold)) {
+      throw makeError("--alert-threshold takes a whole number from 1 to 100, or none.");
+    }
+    fields.alert_threshold = threshold === "none" ? null : Number(threshold);
+  }
+  const notify = switchTyped(flags, "notify");
+  const noNotify = switchTyped(flags, "no-notify");
+  if (notify && noNotify) {
+    throw makeError("Use --notify or --no-notify, not both.");
+  }
+  if (notify || noNotify) {
+    fields.notify = notify;
+  }
+  return fields;
+}
+
+function alertText(test) {
+  const threshold = test.alert_threshold;
+  if (!threshold) {
+    return "off (no threshold)";
+  }
+  if (test.notify === false) {
+    return `off (threshold ${threshold})`;
+  }
+  return test.test_type === "content_intelligence"
+    ? `when the score is below ${threshold}`
+    : `when the mention rate falls by ${threshold} points or more`;
+}
+
+function printSavedTest(stdout, test, theme) {
+  const text = (value) => oneLine([value ?? []].flat().join(", "));
+  printKeyValue(stdout, [
+    ["Test ID", theme.id(test.id)],
+    ["Name", text(test.name)],
+    ["Type", text(formatTestType(test.test_type))],
+    ["URL", theme.info(test.url)],
+    ["Schedule", text(test.schedule) || "none"],
+    ["Status", styleStatus(theme, test.status)],
+    ["Last run", text(test.last_run) || "never"],
+    ["Brand", text(test.brand_name)],
+    ["Platforms", text(test.platforms)],
+    ["Models", text(Object.entries(test.models || {}).map(([platform, model]) => `${platform}=${model}`))],
+    ["Competitors", text(test.competitors)],
+    ["Tags", text(test.tags)],
+    ["Language", text(test.language)],
+    ["Country", text(test.country)],
+    ["Alert email", alertText(test)],
+  ], theme);
+  if (test.prompts?.length) {
+    stdout.write(`\n${theme.accent("Prompts")}\n`);
+    printList(stdout, test.prompts, (prompt) => `${theme.accent("-")} ${oneLine(prompt)}`);
+  }
 }
 
 async function handleTests(args, flags, io) {
   const theme = io.theme;
-  if (args[0] !== "list") {
-    throw makeError("Usage: sleepwalker tests list [--limit 20] [--type ai_citations|content_intelligence]");
-  }
+  const command = args[0];
   const client = createApiClient({ env: io.env, fetchImpl: io.fetch });
-  const payload = await client.get("/v1/tests", {
-    query: {
-      limit: flagNumber(flags, "limit", 20),
-      test_type: flagString(flags, "type", ""),
-    },
-  });
-  output(io.stdout, flags, payload, (data) => {
-    printList(io.stdout, data.tests || data.items || [], (test) => {
-      return `${theme.id(test.id || "")}  ${theme.muted(test.test_type || "")}  ${sanitizeTerminalText(test.name || test.title || "Untitled")}  ${theme.info(test.url || "")}`;
+
+  if (command === "list") {
+    const payload = await client.get("/v1/tests", {
+      query: {
+        limit: flagNumber(flags, "limit", 20),
+        test_type: flagString(flags, "type", ""),
+        brand_name: flagString(flags, "brand", ""),
+        starting_after: flagString(flags, "starting-after", ""),
+      },
     });
+    output(io.stdout, flags, payload, (data) => {
+      printList(io.stdout, data.tests || [], (test) => {
+        return `${theme.id(test.id)}  ${theme.muted(test.test_type)}  ${sanitizeTerminalText(test.schedule || "no schedule")}  ${oneLine(test.name || "Untitled")}  ${theme.info(test.url)}`;
+      });
+      if (data.has_more) {
+        const filters = ["limit", "type", "brand"]
+          .filter((name) => flagString(flags, name))
+          .map((name) => `--${name} ${shellQuote(flagString(flags, name))}`);
+        printNextCommands(io.stdout, [
+          ["sleepwalker tests list", ...filters, `--starting-after ${shellQuote(data.next_starting_after)}`].join(" "),
+        ], theme);
+      }
+    });
+    return;
+  }
+
+  const options = SAVED_TEST_OPTIONS.get(command);
+  if (!options) {
+    throw makeError("Usage: sleepwalker tests list | show <test_id> | results <test_id> | create | update <test_id> | delete <test_id> | run <test_id>. Run `sleepwalker commands` for the options.");
+  }
+  const unknown = Object.keys(flags).find((name) => !options.includes(name));
+  if (unknown) {
+    throw makeError(`Unknown option for tests ${command}: --${unknown}. Run \`sleepwalker commands\` for the options.`);
+  }
+  const [testId, extra] = command === "create" ? ["", args[1]] : args.slice(1);
+  if (extra !== undefined) {
+    throw makeError(`Unexpected argument: ${extra}. Give each value after its option, in quotes when it contains spaces.`);
+  }
+
+  if (command === "create") {
+    const testType = requireArg(flagString(flags, "type"), "Missing --type ai_citations or --type content_intelligence.");
+    const fields = savedTestFields(flags);
+    requireArg(fields.name, "Missing --name <name>.");
+    requireArg(fields.url, "Missing --url <url>.");
+    if (testType === "ai_citations") {
+      requireArg(fields.brand_name, "Missing --brand <brand>.");
+      requireArg(fields.prompts?.length, "Missing --prompt <prompt> or --prompt-file <path>.");
+    }
+    const payload = await client.post("/v1/tests", { test_type: testType, ...fields });
+    output(io.stdout, flags, payload, ({ test }) => {
+      io.stdout.write(`${theme.accent("Saved test created")}\n\n`);
+      printSavedTest(io.stdout, test, theme);
+      printNextCommands(io.stdout, [
+        `sleepwalker tests run ${shellQuote(test.id)}`,
+        `sleepwalker tests show ${shellQuote(test.id)}`,
+      ], theme);
+    });
+    return;
+  }
+
+  requireArg(testId, `Usage: sleepwalker tests ${command} <test_id>. \`sleepwalker tests list\` prints the IDs.`);
+  const testPath = `/v1/tests/${encodeURIComponent(testId)}`;
+
+  if (command === "show") {
+    const payload = await client.get(testPath);
+    output(io.stdout, flags, payload, ({ test }) => {
+      printSavedTest(io.stdout, test, theme);
+      printNextCommands(io.stdout, [
+        `sleepwalker tests results ${shellQuote(testId)}`,
+        `sleepwalker tests run ${shellQuote(testId)}`,
+      ], theme);
+    });
+    return;
+  }
+
+  if (command === "results") {
+    await handleSavedTestResults(testId, testPath, client, flags, io);
+    return;
+  }
+
+  if (command === "update") {
+    const fields = savedTestFields(flags);
+    requireArg(Object.keys(fields).length, "Nothing to change. Name at least one option, for example --schedule weekly.");
+    const payload = await client.patch(testPath, fields);
+    output(io.stdout, flags, payload, ({ test }) => {
+      io.stdout.write(`${theme.accent("Saved test updated")}\n\n`);
+      printSavedTest(io.stdout, test, theme);
+    });
+    return;
+  }
+
+  if (command === "delete") {
+    if (!switchTyped(flags, "yes")) {
+      if (!isInteractiveSession(io, flags)) {
+        throw makeError("Nothing was deleted. Add --yes to delete the saved test with all its runs and results. This cannot be undone.");
+      }
+      const { test } = await client.get(testPath);
+      const confirmed = await askConfirm(
+        io,
+        `Delete the saved test "${oneLine(test.name)}" with all its runs and results? This cannot be undone.`,
+      );
+      if (!confirmed) {
+        io.stdout.write(`${theme.warning("Cancelled.")} Nothing was deleted.\n`);
+        return;
+      }
+    }
+    const payload = await client.delete(testPath);
+    output(io.stdout, flags, payload, (data) => {
+      io.stdout.write(`${theme.warning("Deleted")} saved test ${theme.id(data.test_id)} with all its runs and results.\n`);
+    });
+    return;
+  }
+
+  if (command === "run") {
+    if (!flagBool(flags, "json")) {
+      io.stdout.write(`${theme.muted("Running the saved test. This can take several minutes.")}\n\n`);
+    }
+    let payload;
+    try {
+      payload = await client.post(`${testPath}/run`);
+    } catch (error) {
+      // Node waits 5 minutes for an answer. The engine does not stop then: it
+      // finishes the run and stores the result.
+      if (error?.cause?.code !== "UND_ERR_HEADERS_TIMEOUT") {
+        throw error;
+      }
+      const timeout = makeError(`The run takes longer than 5 minutes, so the CLI stopped waiting. It goes on in the engine. Read the results later with \`sleepwalker tests results ${testId}\`.`);
+      timeout.payload = { timed_out: true, test_id: testId };
+      throw timeout;
+    }
+    output(io.stdout, flags, payload, (data) => {
+      printKeyValue(io.stdout, [
+        ["Type", sanitizeTerminalText(formatTestType(data.test_type))],
+        ["Run ID", data.run_id ? theme.id(data.run_id) : ""],
+        ["Status", styleStatus(theme, data.status)],
+        ["URL", theme.info(data.url)],
+        ...billingDetailRows(data, theme),
+      ], theme);
+      io.stdout.write("\n");
+      printResults(io.stdout, data, theme);
+      printNextCommands(io.stdout, [
+        savedAnswerCommand(testId, data),
+        `sleepwalker tests results ${shellQuote(testId)}`,
+      ], theme);
+    });
+  }
+}
+
+function savedAnswerCommand(testId, run) {
+  return run.run_id && hasAnswers(run)
+    ? `sleepwalker tests results ${shellQuote(testId)} --run ${shellQuote(run.run_id)} --answer 1`
+    : "";
+}
+
+// Lists the recent runs of a saved test and prints the results of the newest
+// one that has any. With --run it prints that run only.
+async function handleSavedTestResults(testId, testPath, client, flags, io) {
+  const theme = io.theme;
+  const answer = typedNumber(flags, "answer");
+  const limit = typedNumber(flags, "limit");
+  const startingAfter = typedValues(flags, "starting-after").at(-1);
+  let runId = typedValues(flags, "run").at(-1);
+  let nextPage = "";
+
+  if (runId === undefined) {
+    const payload = await client.get(`${testPath}/runs`, { query: { limit, starting_after: startingAfter } });
+    if (flagBool(flags, "json")) {
+      printJson(io.stdout, payload);
+      return;
+    }
+    if (!payload.runs.length) {
+      io.stdout.write(`${startingAfter ? "There are no earlier runs." : "This saved test has not run yet."}\n`);
+      printNextCommands(io.stdout, [`sleepwalker tests run ${shellQuote(testId)}`], theme);
+      return;
+    }
+    if (answer === undefined) {
+      io.stdout.write(`${theme.accent(`Runs of ${oneLine(payload.test?.name)}`)}\n`);
+      printSavedRuns(io.stdout, payload.runs, theme);
+      io.stdout.write("\n");
+    }
+    if (payload.has_more) {
+      nextPage = [
+        `sleepwalker tests results ${shellQuote(testId)}`,
+        limit ? `--limit ${limit}` : "",
+        `--starting-after ${shellQuote(payload.next_starting_after)}`,
+      ].filter(Boolean).join(" ");
+    }
+    // A run that waits in the queue counts as one with a result, but has none.
+    runId = payload.runs.find((run) => run.has_full_result && run.status !== "running")?.run_id;
+    if (runId === undefined) {
+      io.stdout.write("None of these runs has results.\n");
+      printNextCommands(io.stdout, [nextPage], theme);
+      return;
+    }
+  }
+
+  requireArg(runId, "--run needs a value.");
+  const payload = await client.get(`${testPath}/runs/${encodeURIComponent(runId)}`);
+  checkAnswer(payload.run, answer);
+  output(io.stdout, flags, payload, ({ run }) => {
+    printKeyValue(io.stdout, [
+      ["Run ID", theme.id(run.run_id)],
+      ["Date", formatDate(run.created_at)],
+      ["Status", styleStatus(theme, run.status)],
+      ["URL", theme.info(run.url)],
+    ], theme);
+    io.stdout.write("\n");
+    printResults(io.stdout, run, theme, answer);
+    printNextCommands(io.stdout, answer === undefined ? [savedAnswerCommand(testId, run), nextPage] : [], theme);
   });
 }
 
@@ -906,7 +1316,7 @@ async function handlePage(args, flags, io) {
     ], theme);
     const preview = shortPreview(contentView);
     if (preview) {
-      io.stdout.write(`\n${theme.accent("Preview")}\n${preview}\n`);
+      io.stdout.write(`\n${theme.accent("Preview")}\n${withMargin(preview)}\n`);
     }
     printNextCommands(io.stdout, [
       `sleepwalker page serialize ${shellQuote(serialization.url || url)} --json`,
@@ -919,6 +1329,14 @@ async function handleVisibility(args, flags, io) {
   const theme = io.theme;
   const command = args[0];
   const client = createApiClient({ env: io.env, fetchImpl: io.fetch });
+  const type = theme.accent("AI Visibility");
+  const statusCommand = (run) => `sleepwalker visibility status ${shellQuote(run.run_id)}`;
+  const printVisibilitySummary = (run) => printRunSummary(io.stdout, run, type, theme, {
+    nextCommands: [`${statusCommand(run)} --results`],
+  });
+  const printVisibilityResults = (run) => printRunResults(io.stdout, run, type, theme, [
+    hasAnswers(run) ? `${statusCommand(run)} --answer 1` : "",
+  ]);
 
   if (command === "suggest-prompts") {
     const url = urlArg(args.slice(1), flags, "Usage: sleepwalker visibility suggest-prompts <url> --brand <brand>");
@@ -926,14 +1344,18 @@ async function handleVisibility(args, flags, io) {
     const payload = await client.post("/v1/visibility/prompts/suggest", {
       url,
       brand_name: brand,
-      language: flagString(flags, "language", undefined),
-      country: flagString(flags, "country", undefined),
+      language: flagString(flags, "language") || undefined,
+      country: flagString(flags, "country") || undefined,
     });
     output(io.stdout, flags, payload, (response) => {
       // The engine wraps the result in `prompt_suggestion`.
       const data = response.prompt_suggestion || response;
-      const prompts = data.prompts || [];
-      printList(io.stdout, prompts, (prompt) => `${theme.accent("-")} ${sanitizeTerminalText(prompt)}`);
+      if (data.prompt_generation_issue || data.blocked || data.site_error) {
+        io.stdout.write(`${oneLine(data.issue_message || data.blocked_message || data.site_error_message) || "No prompts could be suggested for this page."}\n`);
+        return;
+      }
+      const prompts = (data.prompts || []).map((prompt) => oneLine(prompt));
+      printList(io.stdout, prompts, (prompt) => `${theme.accent("-")} ${prompt}`);
       if (prompts.length) {
         printNextCommands(io.stdout, [
           `sleepwalker visibility run ${shellQuote(url)} --brand ${shellQuote(brand)} --prompt ${shellQuote(prompts[0])} --platform perplexity`,
@@ -978,20 +1400,7 @@ async function handleVisibility(args, flags, io) {
     if (!platforms.length) {
       throw makeError("Missing --platform <platform>.");
     }
-    // --model is repeatable: "platform=model" pairs, or a bare model/keyword
-    // when exactly one platform is requested. Values are catalog model ids or
-    // the keywords latest / prior / default; the server validates them.
-    const models = {};
-    for (const entry of splitCsvValues(flagList(flags, "model"))) {
-      const eq = entry.indexOf("=");
-      if (eq > 0) {
-        models[entry.slice(0, eq).trim()] = entry.slice(eq + 1).trim();
-      } else if (platforms.length === 1) {
-        models[platforms[0]] = entry.trim();
-      } else {
-        throw makeError(`Ambiguous --model ${entry}: with multiple platforms use --model <platform>=<model>.`);
-      }
-    }
+    const models = modelsByPlatform(splitCsvValues(flagList(flags, "model")), platforms);
     const payload = await client.post("/v1/visibility/runs", {
       url,
       target_entity: requireArg(flagString(flags, "brand", flagString(flags, "target", "")), "Missing --brand <brand>."),
@@ -1014,35 +1423,61 @@ async function handleVisibility(args, flags, io) {
         type: "Visibility",
         theme,
       });
-      output(io.stdout, flags, watched, (data) => printRunSummary(io.stdout, data, theme.accent("AI Visibility"), theme, {
-        nextCommands: [
-          data.run_id ? `sleepwalker visibility status ${shellQuote(data.run_id)} --results` : "",
-        ],
+      output(io.stdout, flags, watched, (data) => printVisibilityResults({
+        // Only the first answer says why questions were skipped.
+        skipped_probe_count: payload.skipped_probe_count,
+        skipped_reason: payload.skipped_reason,
+        ...data,
       }));
     } else {
-      output(io.stdout, flags, payload, (data) => printRunSummary(io.stdout, data, theme.accent("AI Visibility"), theme, {
-        nextCommands: [
-          data.run_id ? `sleepwalker visibility status ${shellQuote(data.run_id)} --results` : "",
-          data.run_id ? `sleepwalker visibility status ${shellQuote(data.run_id)} --results --json` : "",
-        ],
-      }));
+      output(io.stdout, flags, payload, printVisibilitySummary);
     }
     return;
   }
 
   if (command === "status") {
-    const runId = requireArg(args[1], "Usage: sleepwalker visibility status <run_id>");
-    const payload = await client.get(`/v1/visibility/runs/${runId}`, {
+    const runId = requireArg(args[1], "Usage: sleepwalker visibility status <run_id> [--results] [--answer <n>]");
+    const answer = typedNumber(flags, "answer");
+    const withResults = flagBool(flags, "results") || answer !== undefined;
+    const payload = await client.get(`/v1/visibility/runs/${encodeURIComponent(runId)}`, {
       query: {
-        include_probes: flagBool(flags, "probes") || flagBool(flags, "results"),
-        include_results: flagBool(flags, "results"),
+        include_probes: flagBool(flags, "probes") || withResults,
+        include_results: withResults,
       },
     });
-    output(io.stdout, flags, payload, (data) => printRunSummary(io.stdout, data, theme.accent("AI Visibility"), theme, {
-      nextCommands: [
-        data.run_id ? `sleepwalker visibility status ${shellQuote(data.run_id)} --results --json` : "",
-      ],
-    }));
+    checkAnswer(payload, answer);
+    output(io.stdout, flags, payload, (data) => {
+      if (answer !== undefined) {
+        printResults(io.stdout, data, theme, answer);
+      } else if (withResults) {
+        printVisibilityResults(data);
+      } else {
+        printVisibilitySummary(data);
+      }
+    });
+    return;
+  }
+
+  if (command === "cancel") {
+    const runId = requireArg(args[1], "Usage: sleepwalker visibility cancel <run_id>");
+    const payload = await client.post(`/v1/visibility/runs/${encodeURIComponent(runId)}/cancel`);
+    output(io.stdout, flags, payload, (data) => {
+      if (data.already_terminal) {
+        io.stdout.write("This run had already ended. Nothing changed.\n\n");
+      }
+      printKeyValue(io.stdout, [
+        ["Run ID", theme.id(data.run_id)],
+        ["Status", styleStatus(theme, data.status)],
+        ["Cancelled now", countOf(data.cancelled_now, "waiting question")],
+        ["Still running", data.running_probe_count ? countOf(data.running_probe_count, "question") : ""],
+        ["Settled credits", theme.accent(data.settled_credits)],
+        ["Released credits", theme.info(data.released_credits)],
+      ], theme);
+      if (data.billing_pending) {
+        io.stdout.write("\nA question that is already running finishes and uses its credits. The rest of the reserved credits is released after that.\n");
+      }
+      printNextCommands(io.stdout, [`sleepwalker visibility status ${shellQuote(data.run_id)} --results`], theme);
+    });
     return;
   }
 
@@ -1067,15 +1502,21 @@ async function handleCi(args, flags, io) {
   const theme = io.theme;
   const command = args[0];
   const client = createApiClient({ env: io.env, fetchImpl: io.fetch });
+  const type = theme.ci("Content Intelligence");
+  const resultCommand = (run) => `sleepwalker ci status ${shellQuote(run.run_id)} --result`;
+  const printContentSummary = (run) => printRunSummary(io.stdout, run, type, theme, {
+    nextCommands: [resultCommand(run)],
+  });
+  const printContentResults = (run) => printRunResults(io.stdout, run, type, theme, [`${resultCommand(run)} --json`]);
 
   if (command === "score") {
     const url = urlArg(args.slice(1), flags, "Usage: sleepwalker ci score <url>");
     const payload = await client.post("/v1/content-intelligence/content/score", {
       url,
       extraction_mode: flagString(flags, "mode", flagString(flags, "extraction-mode", "")) || undefined,
-      industry: flagString(flags, "industry", undefined),
-      language: flagString(flags, "language", undefined),
-      country: flagString(flags, "country", undefined),
+      industry: flagString(flags, "industry") || undefined,
+      language: flagString(flags, "language") || undefined,
+      country: flagString(flags, "country") || undefined,
     });
     output(io.stdout, flags, payload, (response) => {
       // The engine wraps the result in `content_score`.
@@ -1085,23 +1526,41 @@ async function handleCi(args, flags, io) {
         return;
       }
       io.stdout.write(`${theme.ci("Content score")}\n\n`);
-      printKeyValue(io.stdout, [
-        ["Overall", theme.ci(`${data.overall_score ?? "n/a"}${data.overall_band ? ` - ${data.overall_band}` : ""}`)],
-        ["Page type", data.page_type || "unknown"],
-        ["Trend source", data.trend_source || "unknown"],
-        ["Freshness", data.freshness_score ? `${data.freshness_score}${data.freshness_band ? ` - ${data.freshness_band}` : ""}` : ""],
-        ["Depth", data.sufficiency_score ? `${data.sufficiency_score}${data.sufficiency_band ? ` - ${data.sufficiency_band}` : ""}` : ""],
+      printContentScore(io.stdout, data, theme, [
+        ["Trend source", oneLine(data.trend_source)],
         ...billingDetailRows(data, theme),
-      ], theme);
-      const recommendations = data.top_recommendations || [];
-      if (recommendations.length) {
-        io.stdout.write(`\n${theme.ci("Top recommendations")}\n`);
-        printList(io.stdout, recommendations.slice(0, 3), (item) => `${theme.ci("-")} ${sanitizeTerminalText(item)}`);
-      }
+      ]);
       printNextCommands(io.stdout, [
         `sleepwalker ci score ${shellQuote(url)} --json`,
         `sleepwalker ci run ${shellQuote(url)} --depth full`,
       ], theme);
+    });
+    return;
+  }
+
+  if (command === "trends") {
+    const url = urlArg(args.slice(1), flags, "Usage: sleepwalker ci trends <url> [--language en] [--country US]");
+    const payload = await client.post("/v1/content-intelligence/trends/discover", {
+      url,
+      extraction_mode: flagString(flags, "mode", flagString(flags, "extraction-mode", "")) || undefined,
+      language: flagString(flags, "language") || undefined,
+      country: flagString(flags, "country") || undefined,
+    });
+    output(io.stdout, flags, payload, (response) => {
+      // The engine wraps the result in `trend_discovery`.
+      const data = response.trend_discovery || response;
+      if (data.trend_discovery_issue || data.blocked || data.site_error) {
+        io.stdout.write(`${oneLine(data.issue_message || data.blocked_message || data.site_error_message) || "No trends could be found for this page."}\n`);
+        return;
+      }
+      const industry = oneLine(data.industry);
+      io.stdout.write(`${theme.ci(industry ? `Trends in ${industry}` : "Trends")}\n\n`);
+      const trends = (data.trends || []).map((trend) => ({ topic: oneLine(trend.topic), relevance: oneLine(trend.relevance) }));
+      const width = Math.max(0, ...trends.map((trend) => trend.relevance.length));
+      printList(io.stdout, trends, ({ topic, relevance }) => `${theme.ci(relevance.padEnd(width))}  ${topic}`);
+      io.stdout.write("\n");
+      printKeyValue(io.stdout, billingDetailRows(data, theme), theme);
+      printNextCommands(io.stdout, [`sleepwalker ci score ${shellQuote(url)}`], theme);
     });
     return;
   }
@@ -1126,32 +1585,20 @@ async function handleCi(args, flags, io) {
         type: "Content Intelligence",
         theme,
       });
-      output(io.stdout, flags, watched, (data) => printRunSummary(io.stdout, data, theme.ci("Content Intelligence"), theme, {
-        nextCommands: [
-          data.run_id ? `sleepwalker ci status ${shellQuote(data.run_id)} --result` : "",
-        ],
-      }));
+      output(io.stdout, flags, watched, printContentResults);
     } else {
-      output(io.stdout, flags, payload, (data) => printRunSummary(io.stdout, data, theme.ci("Content Intelligence"), theme, {
-        nextCommands: [
-          data.run_id ? `sleepwalker ci status ${shellQuote(data.run_id)} --result` : "",
-          data.run_id ? `sleepwalker ci status ${shellQuote(data.run_id)} --result --json` : "",
-        ],
-      }));
+      output(io.stdout, flags, payload, printContentSummary);
     }
     return;
   }
 
   if (command === "status") {
-    const runId = requireArg(args[1], "Usage: sleepwalker ci status <run_id>");
-    const payload = await client.get(`/v1/content-intelligence/runs/${runId}`, {
-      query: { include_result: flagBool(flags, "result") },
+    const runId = requireArg(args[1], "Usage: sleepwalker ci status <run_id> [--result]");
+    const withResult = flagBool(flags, "result");
+    const payload = await client.get(`/v1/content-intelligence/runs/${encodeURIComponent(runId)}`, {
+      query: { include_result: withResult },
     });
-    output(io.stdout, flags, payload, (data) => printRunSummary(io.stdout, data, theme.ci("Content Intelligence"), theme, {
-      nextCommands: [
-        data.run_id ? `sleepwalker ci status ${shellQuote(data.run_id)} --result --json` : "",
-      ],
-    }));
+    output(io.stdout, flags, payload, withResult ? printContentResults : printContentSummary);
     return;
   }
 
@@ -1170,76 +1617,6 @@ async function handleCi(args, flags, io) {
   }
 
   throw makeError("Unknown ci command. Run `sleepwalker --help`.");
-}
-
-// Follow redirects by hand so --technical can report the exact chain (status
-// per hop, https to http downgrades). Parity with redirect:"follow" otherwise:
-// same headers, no cookie jar, one 30s deadline shared across all hops.
-const OKF_MAX_REDIRECT_HOPS = 10;
-const OKF_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
-async function okfFetchWithChain(fetchImpl, startUrl, headers) {
-  const chain = [];
-  const startedAt = Date.now();
-  const budgetMs = 30_000;
-  let current = startUrl;
-  for (let hop = 0; hop <= OKF_MAX_REDIRECT_HOPS; hop += 1) {
-    const remaining = budgetMs - (Date.now() - startedAt);
-    if (remaining <= 0) {
-      const error = new Error("timed out");
-      error.name = "TimeoutError";
-      throw error;
-    }
-    const response = await fetchImpl(current, {
-      redirect: "manual",
-      headers,
-      signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(remaining) : undefined,
-    });
-    const location = response.headers?.get?.("location");
-    let next = "";
-    if (OKF_REDIRECT_STATUSES.has(response.status) && location) {
-      try {
-        // Location is resolved against the CURRENT hop, and only http(s)
-        // targets are followed; anything else is reported as the final stop.
-        const target = new URL(location, current);
-        if (target.protocol === "http:" || target.protocol === "https:") next = target.toString();
-      } catch {
-        next = "";
-      }
-    }
-    if (!next) {
-      chain.push({ url: response.url || current, status: response.status });
-      return { response, chain };
-    }
-    chain.push({ url: current, status: response.status });
-    try {
-      // Undici keeps the socket open until the hop body is consumed or cancelled.
-      await response.body?.cancel?.();
-    } catch {
-      // best effort
-    }
-    current = next;
-  }
-  throw makeError(`Could not fetch ${startUrl}: more than ${OKF_MAX_REDIRECT_HOPS} redirects.`);
-}
-
-function captureHeaders(headers) {
-  const bag = {};
-  if (!headers) return bag;
-  try {
-    if (typeof headers.forEach === "function") {
-      headers.forEach((value, name) => {
-        bag[String(name).toLowerCase()] = String(value);
-      });
-      return bag;
-    }
-    for (const [name, value] of Object.entries(headers)) {
-      bag[String(name).toLowerCase()] = String(value);
-    }
-  } catch {
-    // headers stay best effort; the bundle degrades to fewer sections
-  }
-  return bag;
 }
 
 async function handleOkf(args, flags, io) {
@@ -1263,44 +1640,19 @@ async function handleOkf(args, flags, io) {
   const includeContent = contentFlag || !technicalFlag;
   const technical = technicalFlag || !contentFlag;
   const url = requireArg(urlArg, `${usage}\nPut flags after the URL.`);
-  const fetchImpl = io.fetch || globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    throw makeError("This command needs the built-in fetch (Node >= 18).");
-  }
-
-  const fetchHeaders = { "user-agent": okfUserAgent(VERSION), accept: "text/html,application/xhtml+xml" };
-  let response;
-  let redirectChain = [];
-  try {
-    if (technical) {
-      ({ response, chain: redirectChain } = await okfFetchWithChain(fetchImpl, url, fetchHeaders));
-    } else {
-      response = await fetchImpl(url, {
-        redirect: "follow",
-        headers: fetchHeaders,
-        // A hanging or slow-dripping server should fail the command, not stall it.
-        signal: typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(30_000) : undefined,
-      });
-    }
-  } catch (error) {
-    if (error?.exitCode) throw error;
-    const reason = error?.name === "TimeoutError" ? "timed out after 30s" : error.message;
-    throw makeError(`Could not fetch ${url}: ${reason}`);
-  }
-  if (!response.ok) {
-    throw makeError(`Fetch failed for ${url}: HTTP ${response.status}.`);
-  }
-  const finalUrl = response.url || redirectChain[redirectChain.length - 1]?.url || url;
+  const page = await fetchPage(url, {
+    fetchImpl: io.fetch || globalThis.fetch,
+    lookup: io.lookup,
+    requestHeaders: { "user-agent": okfUserAgent(VERSION), accept: "text/html,application/xhtml+xml" },
+  });
+  const finalUrl = page.url;
   const extraNotes = [];
-  const contentType = String(response.headers?.get?.("content-type") || "");
+  const contentType = page.headers["content-type"] || "";
   if (contentType && !/html|xml/i.test(contentType)) {
     extraNotes.push(`response content-type was ${contentType.split(";")[0].trim()}; extraction may be unreliable`);
   }
-  const MAX_HTML_CHARS = 5_000_000;
-  let html = await response.text();
-  if (html.length > MAX_HTML_CHARS) {
-    html = html.slice(0, MAX_HTML_CHARS);
-    extraNotes.push(`page exceeded ${MAX_HTML_CHARS} characters; extraction used the truncated beginning`);
+  if (page.truncated) {
+    extraNotes.push(`page exceeded ${MAX_PAGE_BYTES} bytes; extraction used the truncated beginning`);
     if (technical) {
       extraNotes.push("technical: extraction ran on truncated HTML; the tag inventory may be incomplete");
     }
@@ -1308,19 +1660,14 @@ async function handleOkf(args, flags, io) {
 
   // The technical snapshot needs only what the one page fetch already
   // produced: the final response headers and the redirect chain.
-  let technicalInput;
-  if (technical) {
-    if (!redirectChain.length) redirectChain = [{ url: finalUrl, status: response.status }];
-    technicalInput = {
-      headers: captureHeaders(response.headers),
-      redirectChain,
-    };
-  }
+  const technicalInput = technical
+    ? { headers: page.headers, redirectChain: page.chain }
+    : undefined;
 
   const now = new Date().toISOString();
   const { files, summary } = buildBundle({
     url: finalUrl,
-    html,
+    html: page.html,
     now,
     cliVersion: VERSION,
     extraNotes,
@@ -1356,7 +1703,7 @@ async function handleOkf(args, flags, io) {
         ["Output", data.out],
         ["Concepts", conceptLabel],
         ["Files", String(data.files.length)],
-        ["Credits", "0 (ran locally, no account needed)"],
+        ["Credits", "0 (ran on this machine, no engine needed)"],
       ],
       theme,
     );
@@ -1404,8 +1751,8 @@ export async function runCli(argv, io) {
       await handleConfig(rest, flags, io);
     } else if (command === "doctor") {
       await handleDoctor(flags, io);
-    } else if (command === "auth") {
-      await handleAuth(rest, flags, io);
+    } else if (command === "auth" || command === "login") {
+      await handleAuth(command === "login" ? ["login"] : rest, flags, io);
     } else if (command === "credits" || command === "usage") {
       await handleUsage(flags, io);
     } else if (command === "activity") {

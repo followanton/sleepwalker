@@ -26,13 +26,30 @@ class SleepwalkerError(Exception):
         self.payload = payload
 
 
+def error_message(status, payload):
+    """Turn the body of a failed request into one line of text."""
+    detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, dict):
+        for key in ("message", "error", "reason"):
+            if isinstance(detail.get(key), str):
+                return detail[key]
+    if isinstance(detail, list):  # 422: one entry per wrong field
+        return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in detail)
+    return f"HTTP {status}"
+
+
 class SleepwalkerClient:
-    def __init__(self, api_key=None, base_url=None):
+    # The timeout covers actions that answer when the work is done, such as a
+    # content score or the run of a saved test.
+    def __init__(self, api_key=None, base_url=None, timeout=600.0):
         self.api_key = api_key or os.environ.get("SLEEPWALKER_API_KEY")
         if not self.api_key:
             raise ValueError("Set SLEEPWALKER_API_KEY or pass api_key.")
         base_url = base_url or os.environ.get("SLEEPWALKER_API_BASE_URL") or "http://localhost:8000"
         self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
 
     def request(self, method, path, query=None, body=None):
         url = self.base_url + path
@@ -46,15 +63,15 @@ class SleepwalkerClient:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as res:
+            with urllib.request.urlopen(req, timeout=self.timeout) as res:
                 text = res.read().decode("utf-8")
                 return json.loads(text) if text else None
         except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8")
-            payload = json.loads(text) if text else None
-            detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
-            message = detail if isinstance(detail, str) else (detail or {}).get("error", f"HTTP {exc.code}")
-            raise SleepwalkerError(message, status=exc.code, payload=payload) from exc
+            try:
+                payload = json.loads(exc.read().decode("utf-8"))
+            except ValueError:  # not JSON, for example the error page of a proxy
+                payload = None
+            raise SleepwalkerError(error_message(exc.code, payload), status=exc.code, payload=payload) from exc
 
     # Actions
     def serialize_page(self, url, **opts):
@@ -68,6 +85,19 @@ class SleepwalkerClient:
 
     def score_content(self, url, **opts):
         return self.request("POST", "/v1/content-intelligence/content/score", body={"url": url, **opts})
+
+    # Saved tests
+    def create_test(self, **body):
+        return self.request("POST", "/v1/tests", body=body)["test"]
+
+    def update_test(self, test_id, **changes):
+        return self.request("PATCH", f"/v1/tests/{test_id}", body=changes)["test"]
+
+    def run_test(self, test_id):
+        return self.request("POST", f"/v1/tests/{test_id}/run")
+
+    def get_test_run(self, test_id, run_id):
+        return self.request("GET", f"/v1/tests/{test_id}/runs/{run_id}")["run"]
 
     # Reads
     def usage(self, **query):
@@ -83,6 +113,8 @@ class SleepwalkerClient:
                 raise SleepwalkerError(f"Run {run_id} still {run.get('status')} after {timeout}s", payload=run)
             time.sleep(interval)
 
+    # Works for /v1/tests, /v1/tests/{test_id}/runs, /v1/visibility/runs and
+    # /v1/content-intelligence/runs.
     def paginate(self, path, query=None, page_size=50):
         after = None
         while True:

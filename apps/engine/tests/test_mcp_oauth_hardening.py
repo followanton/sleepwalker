@@ -1,12 +1,12 @@
-"""Hardening of the MCP OAuth sign-in page and client metadata documents.
+"""Hardening of the MCP OAuth approval page and client metadata documents.
 
-- Sign-up from the sign-in page is off unless MCP_OAUTH_ALLOW_SIGNUP is set.
+- An app is approved by pasting an MCP token of this server. The token is never
+  shown again, kept or logged, and the app gets no more access than it has.
+- Approval attempts are limited per client address.
 - Per-client limits key on the direct client address, never on forwarded
   headers a client can set itself.
 - Client ID metadata documents are fetched over real TLS on port 443 only,
   from public addresses, without proxies, .netrc, redirects or unbounded time.
-- Password and email code checks have their own attempt limits per account
-  and per client address.
 
 Network tests use a loopback TLS server for claude.ai and a synthetic public
 address. Nothing reaches the internet.
@@ -16,25 +16,30 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import socket
 import ssl
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
-from tests.test_mcp_server import _FakeMcpClient
+from database import DatabaseUnavailable
+from mcp_security import MCP_APP_TOKEN_PREFIX, MCP_TOKEN_PREFIX, hash_mcp_token
+from tests.test_mcp_server import _database_with_token
 from tests.test_mcp_server_security import (
     CIMD_CLIENT_ID,
     CLAUDE_REDIRECT_URI,
     STRONG_CLIENT_SECRET,
     _assert_html_security_headers,
     _authorize_params,
+    _token_form,
 )
 
 PUBLIC_IP = "93.184.216.34"
@@ -76,8 +81,7 @@ def server(monkeypatch):
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_REDIRECT_URIS", [CLAUDE_REDIRECT_URI])
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", STRONG_CLIENT_SECRET)
     monkeypatch.setattr(mcp_server_cloud, "_oauth_authorization_codes", {})
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_address_attempts", {})
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_account_failures", {})
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_approval_attempts", {})
     return mcp_server_cloud
 
 
@@ -99,72 +103,376 @@ def cimd_enabled(server, monkeypatch):
     return server
 
 
-# Sign-up from the sign-in page ------------------------------------------------
+# Approval with an MCP token ------------------------------------------------------
 
 
-def test_sign_up_is_off_by_default_and_the_flag_turns_it_on(reload_server):
-    module = reload_server(MCP_OAUTH_ALLOW_SIGNUP=None)
-    assert module.MCP_OAUTH_ALLOW_SIGNUP is False
+@pytest.fixture
+def approve(server, monkeypatch):
+    """approve(raw_token, fake_db, ...) posts the approval page like a browser does."""
 
-    module = reload_server(MCP_OAUTH_ALLOW_SIGNUP="true")
-    assert module.MCP_OAUTH_ALLOW_SIGNUP is True
-
-
-@pytest.mark.parametrize("mode", ["login", "signup", "verify"])
-def test_sign_in_page_offers_no_sign_up_when_it_is_off(server, monkeypatch, mode):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", False)
-
-    resp = TestClient(server.app).get("/oauth/authorize", params=_authorize_params(server, auth_mode=mode))
-
-    assert resp.status_code == 200
-    assert 'id="authorize-title">Connect Sleepwalker</h1>' in resp.text
-    assert 'name="intent" value="login"' in resp.text
-    for text in ("Create one", "Create account", "auth_mode=signup", 'value="signup_start"', 'value="signup_verify"'):
-        assert text not in resp.text
-
-
-def test_sign_in_page_links_to_sign_up_when_it_is_on(server, monkeypatch):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
     client = TestClient(server.app)
 
-    login = client.get("/oauth/authorize", params=_authorize_params(server))
-    signup = client.get("/oauth/authorize", params=_authorize_params(server, auth_mode="signup"))
+    def submit(raw_token, fake_db=None, *, headers=None, **params):
+        if fake_db is not None:
+            monkeypatch.setattr(server, "get_database", lambda: fake_db)
+        return client.post(
+            "/oauth/authorize",
+            data={**_authorize_params(server, "v" * 64, **params), "mcp_token": raw_token},
+            headers=headers or {},
+            follow_redirects=False,
+        )
 
-    assert "Create one" in login.text and "auth_mode=signup" in login.text
-    assert 'name="intent" value="signup_start"' in signup.text
+    return submit
 
 
-@pytest.mark.parametrize("intent", ["signup_start", "signup_verify"])
-def test_sign_up_requests_never_reach_supabase_when_it_is_off(server, monkeypatch, intent):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", False)
-    monkeypatch.setattr(server, "SUPABASE_URL", "http://127.0.0.1:54321")
-    monkeypatch.setattr(server, "SUPABASE_ANON_KEY", "local-anon-key")
-    auth_calls = []
-    monkeypatch.setattr(server.requests, "post", lambda url, **_kwargs: auth_calls.append(url))
+def _code(resp) -> str:
+    assert resp.status_code == 302, resp.text
+    return parse_qs(urlparse(resp.headers["location"]).query)["code"][0]
 
-    def no_database():
-        raise AssertionError("the database was used")
 
-    monkeypatch.setattr(server, "_get_supabase_client", no_database)
+def _assert_refused(resp, status, message, pasted):
+    """The approval page again, with the reason and an empty field."""
 
-    resp = TestClient(server.app).post(
-        "/oauth/authorize",
-        data={
-            **_authorize_params(server),
-            "intent": intent,
-            "email": "new-user@example.com",
-            "password": "correct horse battery staple",
-            "otp_token": "123456",
-        },
-        follow_redirects=False,
-    )
-
-    assert resp.status_code == 403
-    assert "Account creation is turned off on this server." in resp.text
-    assert 'name="intent" value="login"' in resp.text
-    assert "correct horse battery staple" not in resp.text
-    assert auth_calls == []
+    assert resp.status_code == status
+    assert f'role="alert">{message}</p>' in resp.text
+    assert 'name="mcp_token"' in resp.text
+    assert "location" not in resp.headers
+    if pasted.strip():
+        assert pasted.strip() not in resp.text
     _assert_html_security_headers(resp)
+
+
+INVALID = "That token is not valid. It may be mistyped, revoked or expired."
+
+
+def test_a_pasted_token_approves_the_app_and_is_kept_nowhere(server, approve, caplog):
+    caplog.set_level(logging.DEBUG)
+    raw_token, fake_db = _database_with_token(name="Laptop", user_id="user-7")
+
+    # Whitespace around a pasted token does not matter.
+    resp = approve(f"  {raw_token}\n", fake_db)
+
+    code = _code(resp)
+    redirect = urlparse(resp.headers["location"])
+    assert f"{redirect.scheme}://{redirect.netloc}{redirect.path}" == CLAUDE_REDIRECT_URI
+    assert parse_qs(redirect.query) == {"code": [code], "state": ["state-1"]}
+
+    issued = TestClient(server.app).post("/oauth/token", data=_token_form(server, code, "v" * 64)).json()
+    # The app has a token of its own, for the account of the token that approved it.
+    app_token = issued["access_token"]
+    assert app_token.startswith(MCP_APP_TOKEN_PREFIX) and app_token != raw_token
+    row = fake_db.mcp_tokens[-1]
+    assert (row["token_hash"], row["user_id"], row["name"]) == (hash_mcp_token(app_token), "user-7", "Connected app (Laptop)")
+
+    assert issued["expires_in"] == 30 * 24 * 60 * 60
+    assert timedelta(days=29) < datetime.fromisoformat(row["expires_at"]) - datetime.now(UTC) <= timedelta(days=30)
+
+    kept = json.dumps(fake_db.tables, default=str)
+    for secret in (raw_token, app_token, code):
+        assert secret not in kept
+    assert raw_token not in resp.text + resp.headers["location"]
+    assert raw_token not in caplog.text and app_token not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "pasted",
+    [
+        "hunter2-not-a-token",
+        "sw_mcp_live_short",
+        "sw_mcp_live_" + "x" * 43,
+        "sw_api_live_" + "x" * 43,
+        "Bearer sw_mcp_live_" + "x" * 43,
+        "sw_mcp_live_" + "\u00e4" * 43,
+        "sw_mcp_live_" + "x" * 20_000,
+    ],
+    ids=["text", "too short", "unknown", "API key", "header", "not ASCII", "too long"],
+)
+def test_text_that_is_not_a_known_token_is_refused(approve, caplog, pasted):
+    caplog.set_level(logging.DEBUG)
+    _raw_token, fake_db = _database_with_token()
+
+    _assert_refused(approve(pasted, fake_db), 401, INVALID, pasted)
+
+    assert fake_db.oauth_codes == []
+    assert pasted not in caplog.text
+
+
+@pytest.mark.parametrize("pasted", ["", "   "])
+def test_an_empty_field_asks_for_a_token(approve, pasted):
+    _raw_token, fake_db = _database_with_token()
+
+    _assert_refused(approve(pasted, fake_db), 400, "Paste your MCP token.", pasted)
+
+    assert fake_db.oauth_codes == []
+
+
+@pytest.mark.parametrize(
+    "token,status,message",
+    [
+        ({"status": "revoked"}, 401, INVALID),
+        ({"revoked_at": "2026-01-01T00:00:00+00:00"}, 401, INVALID),
+        ({"expires_at": "2026-01-01T00:00:00+00:00"}, 401, INVALID),
+        ({"suspended_at": "2026-01-01T00:00:00+00:00"}, 403, "This account is suspended."),
+        (
+            {"scopes": ["pages:content:serialize"]},
+            403,
+            "That token does not include the access this app asks for. Use another token.",
+        ),
+    ],
+    ids=["revoked", "has a revocation date", "expired", "suspended account", "no scope in common"],
+)
+def test_a_known_token_that_may_not_approve_is_refused(approve, caplog, token, status, message):
+    caplog.set_level(logging.DEBUG)
+    raw_token, fake_db = _database_with_token(**token)
+
+    _assert_refused(approve(raw_token, fake_db), status, message, raw_token)
+
+    assert fake_db.oauth_codes == []
+    assert raw_token not in caplog.text
+
+
+ACCESS_LINES = {
+    "view tests": "View saved <strong>Content Intelligence</strong> and <strong>AI Visibility</strong> tests.",
+    "view results": "Read reports, citations, prompt responses, and recommendations.",
+    "runs": "Run page analysis, prompt suggestions, AI Visibility, and Content Intelligence actions.",
+    "saved tests": "Create, change and delete saved tests, also ones that run on a schedule.",
+    "cost": "Use credits and your AI provider keys when actions run.",
+    "read only": "This connection cannot create runs, spend credits, or change saved tests.",
+}
+
+
+@pytest.mark.parametrize(
+    "requested,shown",
+    [
+        ("tests:read runs:read", {"view tests", "view results", "read only"}),
+        ("tests:read tests:write", {"view tests", "saved tests", "cost"}),
+        ("runs:read visibility:runs:create", {"view results", "runs", "cost"}),
+        ("tests:write content_intelligence:content:score", {"runs", "saved tests", "cost"}),
+    ],
+)
+def test_the_page_names_the_access_an_app_asks_for(server, requested, shown):
+    page = TestClient(server.app).get("/oauth/authorize", params=_authorize_params(server, scope=requested)).text
+
+    assert {name for name, line in ACCESS_LINES.items() if line in page} == shown
+
+
+@pytest.mark.parametrize(
+    "token_scopes,requested,granted",
+    [
+        (["tests:read"], "tests:read runs:read", ["tests:read"]),
+        (["runs:read", "tests:read"], "tests:read tests:write visibility:runs:create", ["tests:read"]),
+        (["tests:read", "tests:write"], "tests:read tests:write visibility:runs:create", ["tests:read", "tests:write"]),
+        (["tests:read", "visibility:runs:create"], "tests:read tests:write visibility:runs:create", ["tests:read", "visibility:runs:create"]),
+        # A stronger token does not give the app more than it asked for.
+        (["runs:read", "tests:read", "tests:write"], "tests:read", ["tests:read"]),
+    ],
+)
+def test_an_app_gets_only_the_access_it_asks_for_and_the_token_has(server, approve, token_scopes, requested, granted):
+    raw_token, fake_db = _database_with_token(scopes=token_scopes)
+
+    code = _code(approve(raw_token, fake_db, scope=requested))
+    issued = TestClient(server.app).post("/oauth/token", data=_token_form(server, code, "v" * 64)).json()
+
+    assert issued["scope"].split() == granted
+    assert fake_db.mcp_tokens[-1]["scopes"] == granted
+
+
+def test_the_access_of_an_app_ends_with_the_token_that_approved_it(server, approve):
+    ends = datetime.now(UTC) + timedelta(days=2)
+    raw_token, fake_db = _database_with_token(expires_at=ends.isoformat())
+
+    code = _code(approve(raw_token, fake_db))
+    issued = TestClient(server.app).post("/oauth/token", data=_token_form(server, code, "v" * 64)).json()
+
+    row = fake_db.mcp_tokens[-1]
+    assert (row["approved_by"], datetime.fromisoformat(row["expires_at"])) == ("token-1", ends)
+    assert timedelta(days=2, minutes=-1) < timedelta(seconds=issued["expires_in"]) <= timedelta(days=2)
+
+
+@pytest.mark.parametrize(
+    "change", [{"status": "revoked"}, {"revoked_at": "2026-01-01T00:00:00+00:00"}, {"expires_at": "2026-01-01T00:00:00+00:00"}, None]
+)
+def test_a_token_that_ended_meanwhile_gives_the_app_no_access(server, approve, change):
+    raw_token, fake_db = _database_with_token()
+    code = _code(approve(raw_token, fake_db))
+    if change:
+        fake_db.mcp_tokens[0].update(change)
+    else:
+        fake_db.mcp_tokens.clear()
+    known = len(fake_db.mcp_tokens)
+
+    resp = TestClient(server.app).post("/oauth/token", data=_token_form(server, code, "v" * 64))
+
+    assert (resp.status_code, resp.json()) == (400, {"error": "invalid_grant"})
+    assert len(fake_db.mcp_tokens) == known
+
+
+def test_the_token_of_an_app_cannot_approve_another_app(server, approve):
+    raw_token, fake_db = _database_with_token()
+    code = _code(approve(raw_token, fake_db))
+    app_token = TestClient(server.app).post("/oauth/token", data=_token_form(server, code, "v" * 64)).json()["access_token"]
+
+    # It works for the app itself.
+    assert server._authenticate_mcp_token_blocking(app_token).user_id == "user-1"
+    # But an app cannot use it to get itself a new one when it runs out.
+    _assert_refused(
+        approve(app_token),
+        403,
+        "That token belongs to an app, and an app cannot approve another one. Use a token made with manage.py.",
+        app_token,
+    )
+    assert len(fake_db.oauth_codes) == 1
+
+    # Without the mark it is a different token, which nobody issued.
+    unmarked = MCP_TOKEN_PREFIX + app_token.removeprefix(MCP_APP_TOKEN_PREFIX)
+    _assert_refused(approve(unmarked), 401, INVALID, unmarked)
+
+
+def test_a_token_in_the_page_address_is_not_repeated_on_the_page(server):
+    raw_token, _fake_db = _database_with_token()
+
+    resp = TestClient(server.app).get("/oauth/authorize", params=_authorize_params(server, mcp_token=raw_token))
+
+    assert resp.status_code == 200
+    assert raw_token not in resp.text
+
+
+@pytest.mark.parametrize("table", ["mcp_tokens", "profiles", "mcp_oauth_authorization_codes"])
+def test_a_database_outage_keeps_the_approval_page_open(server, approve, monkeypatch, table):
+    raw_token, fake_db = _database_with_token()
+    working = fake_db.table
+
+    def table_or_outage(name):
+        if name == table:
+            raise DatabaseUnavailable("connection to server at 10.1.2.3 failed")
+        return working(name)
+
+    monkeypatch.setattr(fake_db, "table", table_or_outage)
+    resp = approve(raw_token, fake_db)
+
+    _assert_refused(resp, 503, "The database is not available. Try again in a moment.", raw_token)
+    assert "10.1.2.3" not in resp.text
+
+
+# Attempts per client address ------------------------------------------------------
+
+
+@pytest.fixture
+def limits(server, monkeypatch):
+    """Adjustable attempt limits."""
+
+    def set_limits(per_address=30, window=900):
+        monkeypatch.setattr(server, "MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS", per_address)
+        monkeypatch.setattr(server, "MCP_OAUTH_LOGIN_WINDOW_SECONDS", window)
+
+    set_limits()
+    return set_limits
+
+
+def test_attempt_limit_settings_have_safe_defaults(reload_server):
+    names = ("MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS", "MCP_OAUTH_LOGIN_WINDOW_SECONDS")
+
+    def settings(attempts, window):
+        module = reload_server(**dict(zip(names, (attempts, window))))
+        return tuple(getattr(module, name) for name in names)
+
+    assert settings(None, None) == (30, 900)
+    # An empty value means the default, like the other settings.
+    assert settings("", "") == (30, 900)
+    assert settings("0", "60") == (0, 60)
+    # A window of no length would let every attempt through.
+    assert settings("5", "0") == (5, 1)
+
+
+def test_attempts_from_one_address_are_limited_whatever_it_claims_to_forward(server, approve, limits):
+    limits(per_address=3)
+    raw_token, fake_db = _database_with_token()
+
+    for n in range(3):
+        guess = f"sw_mcp_live_{n}" + "x" * 42
+        _assert_refused(approve(guess, fake_db, headers={"x-forwarded-for": f"203.0.113.{n}"}), 401, INVALID, guess)
+
+    # Now even the right token has to wait, and it is not looked up any more.
+    fake_db.tables["mcp_tokens"][0]["last_used_at"] = None
+    spoofed = {"x-forwarded-for": "198.51.100.1", "cf-connecting-ip": "198.51.100.2"}
+    _assert_refused(
+        approve(raw_token, headers=spoofed),
+        429,
+        "Too many attempts. Wait a few minutes and try again.",
+        raw_token,
+    )
+    assert fake_db.tables["mcp_tokens"][0]["last_used_at"] is None
+    assert list(server._oauth_approval_attempts) == ["testclient"]
+
+
+def test_attempts_outside_the_window_no_longer_count(server, approve, limits):
+    limits(per_address=2, window=60)
+    raw_token, fake_db = _database_with_token()
+    now = time.monotonic()
+    server._oauth_approval_attempts["testclient"] = [now - 61] * 5
+
+    assert approve(raw_token, fake_db).status_code == 302
+    assert approve(raw_token).status_code == 302
+    assert approve(raw_token).status_code == 429
+    # The attempts that ran out are forgotten, and a refused one adds nothing.
+    assert len(server._oauth_approval_attempts["testclient"]) == 2
+
+
+def test_a_limit_of_zero_is_off(server, approve, limits):
+    limits(per_address=0)
+    _raw_token, fake_db = _database_with_token()
+
+    assert {approve("wrong", fake_db).status_code for _ in range(35)} == {401}
+    assert server._oauth_approval_attempts == {}
+
+
+def test_concurrent_attempts_cannot_pass_the_limit(server, limits):
+    limits(per_address=5)
+    barrier = threading.Barrier(20)
+    outcomes = []
+
+    def attempt():
+        barrier.wait()
+        try:
+            server._count_approval_attempt("192.0.2.1")
+            outcomes.append("counted")
+        except server.McpAuthError as exc:
+            outcomes.append((exc.message, exc.status_code))
+
+    threads = [threading.Thread(target=attempt) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert outcomes.count("counted") == 5
+    assert outcomes.count(("too_many_attempts", 429)) == 15
+
+
+def test_the_attempt_table_stays_bounded(server, monkeypatch, limits):
+    limits(per_address=2)
+    monkeypatch.setattr(server, "_OAUTH_APPROVAL_MAX_TRACKED_ADDRESSES", 20)
+
+    for n in range(200):
+        server._count_approval_attempt(f"192.0.2.{n}")
+        assert len(server._oauth_approval_attempts) <= 20
+
+    # The newest addresses are kept, with their counts.
+    server._count_approval_attempt("192.0.2.199")
+    with pytest.raises(server.McpAuthError, match="too_many_attempts"):
+        server._count_approval_attempt("192.0.2.199")
+
+
+def test_expired_addresses_make_room_before_recent_ones(server, monkeypatch, limits):
+    limits(per_address=2, window=60)
+    monkeypatch.setattr(server, "_OAUTH_APPROVAL_MAX_TRACKED_ADDRESSES", 20)
+    now = time.monotonic()
+    server._oauth_approval_attempts.update({f"192.0.2.{n}": [now] for n in range(10)})
+    server._oauth_approval_attempts.update({f"198.51.100.{n}": [now - 61] for n in range(10)})
+
+    server._count_approval_attempt("203.0.113.1")
+
+    assert list(server._oauth_approval_attempts) == [*(f"192.0.2.{n}" for n in range(10)), "203.0.113.1"]
 
 
 # Client address for per-client limits -----------------------------------------
@@ -207,6 +515,10 @@ def test_cimd_throttle_ignores_forwarded_headers(cimd_enabled, monkeypatch):
 
     assert statuses == [200, 200, 429]
     assert list(server._oauth_cimd_preauth_hits) == ["testclient"]
+    # The token address fetches the same document, so it shares the limit.
+    form = {**_token_form(server, "code", "v" * 64), "client_id": CIMD_CLIENT_ID}
+    refused = client.post("/oauth/token", data=form)
+    assert (refused.status_code, refused.json()) == (429, {"error": "rate_limited"})
 
 
 def test_a_trusted_proxy_supplies_the_client_address(server):
@@ -523,246 +835,3 @@ def test_a_slow_metadata_server_is_cut_off_at_the_time_limit(metadata_host, monk
     assert excinfo.value.message == "invalid_client"
     assert len(metadata_host.requests) == 1, "the request never reached the metadata host"
     assert elapsed < 3, f"the fetch took {elapsed:.1f}s"
-
-
-# Sign-in attempt limits -----------------------------------------------------------
-
-
-@pytest.fixture
-def limits(server, monkeypatch):
-    """Fresh attempt tables with adjustable limits."""
-
-    monkeypatch.setattr(server, "_oauth_login_address_attempts", {})
-    monkeypatch.setattr(server, "_oauth_login_account_failures", {})
-
-    def set_limits(*, per_address=30, per_account=10, window=900):
-        monkeypatch.setattr(server, "MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS", per_address)
-        monkeypatch.setattr(server, "MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT", per_account)
-        monkeypatch.setattr(server, "MCP_OAUTH_LOGIN_WINDOW_SECONDS", window)
-
-    set_limits()
-    return set_limits
-
-
-def _fake_supabase_sign_in(server, monkeypatch, *, password="right password", error=None):
-    """Replace the Supabase password check; returns the emails it was asked about."""
-
-    calls = []
-
-    def authenticate(email, given_password):
-        calls.append(email)
-        if error:
-            raise server.McpAuthError(error, status_code=503)
-        if given_password != password:
-            raise server.McpAuthError("invalid_login", status_code=401)
-        return server.OAuthUserRecord(user_id="user-1", email=email)
-
-    monkeypatch.setattr(server, "_authenticate_sleepwalker_user", authenticate)
-    monkeypatch.setattr(
-        server, "_get_supabase_client", lambda: _FakeMcpClient(profiles=[{"id": "user-1", "suspended_at": None}])
-    )
-    return calls
-
-
-def _sign_in(client, server, *, email="user@example.com", password="wrong password", headers=None):
-    return client.post(
-        "/oauth/authorize",
-        data={**_authorize_params(server), "email": email, "password": password},
-        headers=headers or {},
-        follow_redirects=False,
-    )
-
-
-def test_sign_in_limit_settings_have_safe_defaults(reload_server):
-    module = reload_server(
-        MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS=None,
-        MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT=None,
-        MCP_OAUTH_LOGIN_WINDOW_SECONDS=None,
-    )
-    assert module.MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS == 30
-    assert module.MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT == 10
-    assert module.MCP_OAUTH_LOGIN_WINDOW_SECONDS == 900
-
-    # An empty value means the default, like the other settings.
-    module = reload_server(
-        MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS="",
-        MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT="0",
-        MCP_OAUTH_LOGIN_WINDOW_SECONDS="60",
-    )
-    assert module.MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS == 30
-    assert module.MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT == 0
-    assert module.MCP_OAUTH_LOGIN_WINDOW_SECONDS == 60
-
-
-def test_wrong_passwords_for_one_account_are_limited(server, monkeypatch, limits):
-    limits(per_account=3)
-    calls = _fake_supabase_sign_in(server, monkeypatch)
-    client = TestClient(server.app)
-
-    for _ in range(3):
-        resp = _sign_in(client, server)
-        assert resp.status_code == 200
-        assert "Email or password is incorrect." in resp.text
-
-    # The same account, spelled differently and with the right password, waits.
-    blocked = _sign_in(client, server, email="  USER@Example.com ", password="right password")
-    assert blocked.status_code == 429
-    assert "Too many sign-in attempts. Wait a few minutes and try again." in blocked.text
-    _assert_html_security_headers(blocked)
-    assert len(calls) == 3
-
-    # Another account from the same address is not affected.
-    assert _sign_in(client, server, email="other@example.com", password="right password").status_code == 302
-    # The email itself is not kept in memory, only a hash of it.
-    assert "user@example.com" not in json.dumps(list(server._oauth_login_account_failures))
-
-
-def test_attempts_from_one_address_are_limited_whatever_it_claims_to_forward(server, monkeypatch, limits):
-    limits(per_address=3)
-    calls = _fake_supabase_sign_in(server, monkeypatch)
-    client = TestClient(server.app)
-
-    for n in range(3):
-        resp = _sign_in(client, server, email=f"user{n}@example.com", headers={"x-forwarded-for": f"203.0.113.{n}"})
-        assert resp.status_code == 200
-
-    blocked = _sign_in(
-        client,
-        server,
-        email="someone@example.com",
-        password="right password",
-        headers={"x-forwarded-for": "198.51.100.1", "cf-connecting-ip": "198.51.100.2"},
-    )
-    assert blocked.status_code == 429
-    assert len(calls) == 3
-
-
-def test_a_successful_sign_in_clears_the_account_failures(server, monkeypatch, limits):
-    limits(per_account=3)
-    _fake_supabase_sign_in(server, monkeypatch)
-    client = TestClient(server.app)
-
-    assert [_sign_in(client, server).status_code for _ in range(2)] == [200, 200]
-    assert _sign_in(client, server, password="right password").status_code == 302
-    assert server._oauth_login_account_failures == {}
-    assert [_sign_in(client, server).status_code for _ in range(4)] == [200, 200, 200, 429]
-
-
-def test_failures_outside_the_window_no_longer_count(server, monkeypatch, limits):
-    limits(per_account=2, per_address=2, window=60)
-    calls = _fake_supabase_sign_in(server, monkeypatch)
-    long_ago = time.monotonic() - 3600
-    server._oauth_login_account_failures[server._oauth_login_account_key("user@example.com")] = [long_ago] * 5
-    server._oauth_login_address_attempts["testclient"] = [long_ago] * 5
-
-    resp = _sign_in(TestClient(server.app), server, password="right password")
-
-    assert resp.status_code == 302
-    assert calls == ["user@example.com"]
-
-
-def test_an_unavailable_sign_in_service_is_not_counted_against_the_account(server, monkeypatch, limits):
-    limits(per_account=2)
-    calls = _fake_supabase_sign_in(server, monkeypatch, error="login_unavailable")
-    client = TestClient(server.app)
-
-    for _ in range(4):
-        resp = _sign_in(client, server)
-        assert resp.status_code == 200
-        assert "temporarily unavailable" in resp.text
-
-    assert len(calls) == 4
-    assert server._oauth_login_account_failures == {}
-
-
-def test_wrong_email_codes_are_limited_per_account(server, monkeypatch, limits):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
-    limits(per_account=2)
-    checked = []
-
-    def verify(email, token):
-        checked.append(token)
-        raise server.McpAuthError("invalid_verification_code", status_code=400)
-
-    monkeypatch.setattr(server, "_verify_sleepwalker_signup_otp", verify)
-    monkeypatch.setattr(server, "_get_supabase_client", lambda: _FakeMcpClient())
-    client = TestClient(server.app)
-    form = {**_authorize_params(server), "intent": "signup_verify", "email": "new-user@example.com"}
-
-    for code in ("111111", "222222"):
-        resp = client.post("/oauth/authorize", data={**form, "otp_token": code})
-        assert resp.status_code == 200
-        assert "That code is invalid or expired" in resp.text
-
-    blocked = client.post("/oauth/authorize", data={**form, "otp_token": "333333"})
-    assert blocked.status_code == 429
-    assert "Too many sign-in attempts" in blocked.text
-    assert checked == ["111111", "222222"]
-
-
-def test_sign_up_attempts_count_against_the_address(server, monkeypatch, limits):
-    monkeypatch.setattr(server, "MCP_OAUTH_ALLOW_SIGNUP", True)
-    limits(per_address=2)
-    started = []
-
-    def start_signup(email, password):
-        started.append(email)
-        return email, None
-
-    monkeypatch.setattr(server, "_start_sleepwalker_signup", start_signup)
-    client = TestClient(server.app)
-    form = {**_authorize_params(server), "intent": "signup_start", "password": "correct horse battery staple"}
-
-    statuses = [
-        client.post("/oauth/authorize", data={**form, "email": f"new{n}@example.com"}).status_code for n in range(3)
-    ]
-
-    assert statuses == [200, 200, 429]
-    assert started == ["new0@example.com", "new1@example.com"]
-
-
-def test_concurrent_guesses_cannot_pass_the_account_limit(server, limits):
-    limits(per_account=5, per_address=0)
-    account = server._oauth_login_account_key("user@example.com")
-    barrier = threading.Barrier(20)
-    outcomes = []
-
-    def attempt():
-        barrier.wait()
-        try:
-            server._start_sign_in_attempt("192.0.2.1", account)
-            outcomes.append("counted")
-        except server.McpAuthError as exc:
-            outcomes.append(exc.message)
-
-    threads = [threading.Thread(target=attempt) for _ in range(20)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=5)
-
-    assert outcomes.count("counted") == 5
-    assert outcomes.count("too_many_attempts") == 15
-
-
-def test_limits_set_to_zero_are_off(server, monkeypatch, limits):
-    limits(per_address=0, per_account=0)
-    calls = _fake_supabase_sign_in(server, monkeypatch)
-    client = TestClient(server.app)
-
-    assert all(_sign_in(client, server).status_code == 200 for _ in range(35))
-    assert len(calls) == 35
-    assert server._oauth_login_address_attempts == {}
-    assert server._oauth_login_account_failures == {}
-
-
-def test_attempt_tables_stay_bounded(server, monkeypatch, limits):
-    monkeypatch.setattr(server, "_OAUTH_LOGIN_MAX_TRACKED_KEYS", 20)
-
-    for n in range(200):
-        server._start_sign_in_attempt(f"192.0.2.{n}", server._oauth_login_account_key(f"user{n}@example.com"))
-
-    assert len(server._oauth_login_address_attempts) <= 20
-    assert len(server._oauth_login_account_failures) <= 20
-    # The newest entries are kept.
-    assert "192.0.2.199" in server._oauth_login_address_attempts

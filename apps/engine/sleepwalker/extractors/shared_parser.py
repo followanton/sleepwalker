@@ -1,82 +1,41 @@
-from typing import Any, Dict, List, Optional
-from bs4 import BeautifulSoup
 import re
-from urllib.parse import urljoin
-from .scripts import _extract_scripts_with_soup
+from itertools import accumulate
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from .limits import (
+    MAX_BODY_TEXT_CHARS,
+    MAX_HREFLANG_LINKS,
+    MAX_LINK_TEXT_CHARS,
+    MAX_LINKS,
+    MAX_META_ENTRIES,
+    MAX_META_NAME_CHARS,
+    MAX_META_VALUE_CHARS,
+    clip,
+    join_clipped,
+)
+from .meta_directives import extract_meta_directives
+from .metacontent import extract_metacontent
+from .page_index import PageIndex, parse_page, rel_tokens
+from .scripts import extract_scripts
+
+# Parts of the page that are not its main content.
+_NOISE_TAGS = frozenset([
+    "script", "style", "noscript", "nav", "footer", "aside",
+    "header", "iframe", "svg", "form",
+])
+# Semantic blocks that preserve paragraph boundaries in the body text.
+_BLOCK_TAGS = frozenset([
+    "p", "h1", "h2", "h3", "h4", "h5", "h6",
+    "li", "blockquote", "figcaption", "td",
+])
 
 
-class SharedHTMLParser:
-    """
-    Shared HTML parser that creates a single BeautifulSoup instance and
-    provides it to all extractors, so the page is parsed once.
-
-    Raw page HTML is parsed with lxml only. Python's html.parser takes
-    quadratic time on some malformed input (for example "<meta<meta<meta..."),
-    so it is never used as a fallback for untrusted markup.
-    """
-
-    def __init__(self, html: Optional[str]):
-        self.html = html
-        self._soup = None
-        self._parsed = False
-
-    def get_soup(self) -> Optional[BeautifulSoup]:
-        """Return the lxml BeautifulSoup instance, parsing on first access."""
-        if not self._parsed:
-            self._parse_html()
-        return self._soup
-
-    def _parse_html(self):
-        self._parsed = True
-        if not self.html:
-            return
-        try:
-            self._soup = BeautifulSoup(self.html, "lxml")
-        except Exception:
-            self._soup = None
-
-    def has_soup(self) -> bool:
-        """Check if the document parsed."""
-        if not self._parsed:
-            self._parse_html()
-        return self._soup is not None
-
-
-def create_shared_parser(html: Optional[str]) -> SharedHTMLParser:
-    """
-    Factory function to create a shared HTML parser.
-    This will be used by all extractors to eliminate redundant parsing.
-    """
-    return SharedHTMLParser(html)
-
-
-def extract_all_with_shared_parser(
-    html: Optional[str], base_url: Optional[str] = None
-) -> Dict[str, Any]:
-    """
-    Extract all HTML-based data using a single shared parser.
-    The HTML is parsed once and the tree is shared by every extractor.
-
-    Returns a dict with all extracted data:
-    - open_graph: Open Graph meta tags
-    - twitter_cards: Twitter Card meta tags
-    - structured_data: JSON-LD, microdata, RDFa, etc.
-    - metacontent: Standard meta tags
-    - meta_directives: Meta directives (robots, googlebot, etc.)
-    - links: All links with analysis
-    - hreflang: Hreflang links and analysis
-    """
-    result = {
+def empty_page_data() -> Dict[str, Any]:
+    """What extract_all_with_shared_parser returns when there is no page to read."""
+    return {
         "open_graph": {},
         "twitter_cards": {},
-        "structured_data": {
-            "json_ld": [],
-            "microdata": [],
-            "rdfa": [],
-            "microformats": [],
-            "open_graph": [],
-            "dublin_core": [],
-        },
         "metacontent": {},
         "meta_directives": {},
         "links": {"a": [], "img": []},
@@ -85,439 +44,301 @@ def extract_all_with_shared_parser(
         "body_text": {"body_text": "", "word_count": 0},
     }
 
-    if not html:
-        return result
 
-    # Create shared parser (parses HTML only once)
-    parser = SharedHTMLParser(html)
-    working_soup = parser.get_soup()
+def extract_all_with_shared_parser(
+    html: Optional[str],
+    base_url: Optional[str] = None,
+    page: Optional[PageIndex] = None,
+) -> Dict[str, Any]:
+    """
+    Extract all HTML-based data using a single shared parser.
+    The HTML is parsed once and the tree is shared by every extractor.
 
-    if working_soup:
-        # Extract Open Graph using shared soup
-        result["open_graph"] = _extract_og_with_soup(working_soup)
+    A caller that already parsed the page passes it as page. It cannot be used
+    after this call: the tree of a large page takes much memory, so it is freed
+    at once.
 
-        # Extract Twitter Cards using shared soup
-        result["twitter_cards"] = _extract_twitter_with_soup(working_soup)
+    Returns a dict with all extracted data:
+    - open_graph: Open Graph meta tags
+    - twitter_cards: Twitter Card meta tags
+    - metacontent: Standard meta tags
+    - meta_directives: Meta directives (robots, googlebot, etc.)
+    - links: All links with analysis
+    - hreflang: Hreflang links and analysis
+    - scripts: Script tags in the head
+    - body_text: Main text of the page, feeds the Content Analysis pipeline
+    """
+    page = page or parse_page(html)
+    if page is None:
+        return empty_page_data()
 
-        # Extract metacontent using the full extractor (includes title tag)
-        from .metacontent import extract_metacontent
-
-        result["metacontent"] = extract_metacontent(html)
-
-        # Extract meta directives using dedicated extractor (consolidated approach)
-        from .meta_directives import extract_meta_directives
-
-        result["meta_directives"] = extract_meta_directives(html)
-
-        # Extract links using shared soup
-        result["links"] = _extract_links_with_soup(working_soup, base_url or "")
-
-        # Extract hreflang using shared soup
-        result["hreflang"] = _extract_hreflang_with_soup(working_soup, base_url or "")
-
-        # Extract scripts using shared soup
-        result["scripts"] = _extract_scripts_with_soup(working_soup, base_url or "")
-
-        # Extract body text: feeds the Content Analysis pipeline (ca_* modules).
-        # Uses independent re-parse so it cannot affect the shared soup
-        # used by the extractors above.  ~40 ms overhead on a 189 KB page.
-        result["body_text"] = _extract_body_text_with_soup(working_soup)
-
-    # Extract structured data (uses extruct, not BeautifulSoup)
-    try:
-        import extruct  # type: ignore
-
-        res = extruct.extract(
-            html,
-            base_url=base_url,
-            syntaxes=["json-ld", "microdata", "rdfa", "microformat"],
-            uniform=True,
-            errors="ignore",
-        )
-        result["structured_data"]["json_ld"] = res.get("json-ld") or []
-        result["structured_data"]["microdata"] = res.get("microdata") or []
-        result["structured_data"]["rdfa"] = res.get("rdfa") or []
-        result["structured_data"]["microformats"] = res.get("microformat") or []
-        result["structured_data"]["open_graph"] = res.get("opengraph") or []
-        result["structured_data"]["dublin_core"] = res.get("dublincore") or []
-    except Exception:
-        pass
-
+    result = {
+        "open_graph": _extract_open_graph(page),
+        "twitter_cards": _extract_twitter_cards(page),
+        "metacontent": extract_metacontent(page),
+        "meta_directives": extract_meta_directives(page),
+        "links": _extract_links(page, base_url or ""),
+        "hreflang": _extract_hreflang(page, base_url or ""),
+        "scripts": extract_scripts(page, base_url or ""),
+        "body_text": _extract_body_text(page),
+    }
+    page.free()
     return result
 
 
-def _extract_og_with_soup(soup: BeautifulSoup) -> Dict[str, Any]:
-    """Extract Open Graph data using an existing BeautifulSoup instance."""
-    og: Dict[str, Any] = {}
+def _single_or_list(values: Dict[str, List[str]]) -> Dict[str, Any]:
+    """Convert single-item lists to strings."""
+    return {k: vals[0] if len(vals) == 1 else vals for k, vals in values.items()}
 
-    try:
-        tags = soup.select('meta[property^="og:" i]')  # type: ignore
-    except Exception:
-        tags = []
 
+def _extract_open_graph(page: PageIndex) -> Dict[str, Any]:
+    """Extract Open Graph data (<meta property="og:...">)."""
     items: Dict[str, List[str]] = {}
-    for t in tags:
-        try:
-            key = t.get("property")
-            if not isinstance(key, str) or not key.lower().startswith("og:"):
-                continue
-            val = t.get("content")
-            if val is None:
-                items.setdefault(key, []).append("")
-                continue
-            sval = str(val).strip()
-            items.setdefault(key, []).append(sval)
-        except Exception:
+    entries = 0
+    for position in page.positions("meta"):
+        tag = page.tags[position]
+        key = (tag.get("property") or "")[:MAX_META_NAME_CHARS]
+        if not key.lower().startswith("og:"):
             continue
+        entries += 1
+        if entries > MAX_META_ENTRIES:
+            break
+        content = (tag.get("content") or "").strip()
+        items.setdefault(key, []).append(clip(content, MAX_META_VALUE_CHARS))
+    return _single_or_list(items)
 
-    # Convert single-item lists to strings
-    for k, vals in items.items():
-        og[k] = vals[0] if len(vals) == 1 else vals
 
-    return og
-
-
-def _extract_twitter_with_soup(soup: BeautifulSoup) -> Dict[str, Any]:
-    """Extract Twitter Cards data using an existing BeautifulSoup instance."""
-    tc: Dict[str, Any] = {}
-
-    tags = soup.find_all("meta")
-    acc: Dict[str, List[str]] = {}
-
-    for m in tags:
-        try:
-            key = None
-            prop = m.get("property")
-            name = m.get("name")
-            if isinstance(prop, str) and prop.lower().startswith("twitter:"):
-                key = prop
-            elif isinstance(name, str) and name.lower().startswith("twitter:"):
-                key = name
-            if not key:
-                continue
-            content = m.get("content")
-            if content is None:
-                continue
-            val = str(content).strip()
-            if not val:
-                continue
-            acc.setdefault(key, []).append(val)
-        except Exception:
+def _extract_twitter_cards(page: PageIndex) -> Dict[str, Any]:
+    """Extract Twitter Cards data from meta property or name attributes."""
+    items: Dict[str, List[str]] = {}
+    entries = 0
+    for position in page.positions("meta"):
+        tag = page.tags[position]
+        key = None
+        for attribute in ("property", "name"):
+            value = (tag.get(attribute) or "")[:MAX_META_NAME_CHARS]
+            if value.lower().startswith("twitter:"):
+                key = value
+                break
+        content = (tag.get("content") or "").strip()
+        if not key or not content:
             continue
-
-    # Convert single-item lists to strings
-    for k, vals in acc.items():
-        tc[k] = vals[0] if len(vals) == 1 else vals
-
-    return tc
-
-
-def _extract_metacontent_with_soup(soup: BeautifulSoup) -> Dict[str, Any]:
-    """Extract standard meta content using an existing BeautifulSoup instance."""
-    meta_map: Dict[str, Any] = {}
-
-    # Extract common meta tags
-    meta_tags = soup.find_all("meta")
-    for tag in meta_tags:
-        try:
-            name = tag.get("name")
-            content = tag.get("content")
-            if name and content:
-                name_lower = name.lower()
-                if name_lower in [
-                    "description",
-                    "keywords",
-                    "author",
-                    "generator",
-                    "application-name",
-                ]:
-                    meta_map[name_lower] = str(content).strip()
-        except Exception:
-            continue
-
-    return meta_map
+        entries += 1
+        if entries > MAX_META_ENTRIES:
+            break
+        items.setdefault(key, []).append(clip(content, MAX_META_VALUE_CHARS))
+    return _single_or_list(items)
 
 
-def _extract_meta_directives_with_soup(soup: BeautifulSoup) -> Dict[str, Any]:
-    """Extract meta directives using an existing BeautifulSoup instance."""
-    directives: Dict[str, Any] = {}
-
-    # Extract robots and googlebot directives
-    meta_tags = soup.find_all("meta")
-    for tag in meta_tags:
-        try:
-            name = tag.get("name")
-            content = tag.get("content")
-            if name and content:
-                name_lower = name.lower()
-                if name_lower in ["robots", "googlebot"]:
-                    # Parse directives (simplified version)
-                    content_str = str(content).strip().lower()
-                    tokens = [
-                        t.strip()
-                        for t in content_str.replace(",", " ").split()
-                        if t.strip()
-                    ]
-                    directives[name_lower] = tokens
-        except Exception:
-            continue
-
-    return directives
+def _normalize_url(base_url: str, url: Optional[str]) -> Optional[str]:
+    """Absolute URL without fragment, with lower-case scheme and host."""
+    if not url:
+        return None
+    try:
+        parts = urlsplit(urljoin(base_url, url.strip()))
+        return urlunsplit(
+            (parts.scheme.lower(), parts.netloc.lower(), parts.path, parts.query, "")
+        )
+    except ValueError:
+        return None
 
 
-def _extract_links_with_soup(
-    soup: BeautifulSoup, base_url: str
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Extract links using an existing BeautifulSoup instance."""
-    from urllib.parse import urlsplit, urlunsplit
-
-    def _norm_url(base: str, href: Optional[str]) -> Optional[str]:
-        if not href:
-            return None
-        try:
-            abs_url = urljoin(base, href.strip())
-            p = urlsplit(abs_url)
-            return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path, p.query, ""))
-        except Exception:
-            return None
+def _extract_links(page: PageIndex, base_url: str) -> Dict[str, List[Dict[str, Any]]]:
+    """Extract links and images, each URL once."""
+    head = page.first("head")
 
     out_a: List[Dict[str, Any]] = []
-    out_img: List[Dict[str, Any]] = []
-
-    # Extract anchor links (compatible with extract_links format)
     seen_a: set[str] = set()
-    for tag in soup.find_all("a"):
-        try:
-            href_raw = tag.get("href") or ""
-            href_norm = _norm_url(base_url, href_raw)
-            if href_norm and href_norm in seen_a:
+    for position in page.positions("a"):
+        if len(out_a) >= MAX_LINKS:
+            break
+        tag = page.tags[position]
+        href_raw = tag.get("href") or ""
+        href_norm = _normalize_url(base_url, href_raw)
+        if href_norm:
+            if href_norm in seen_a:
                 continue
-            rel = tag.get("rel")
-            rel_tokens: Optional[List[str]] = None
-            try:
-                if isinstance(rel, list):
-                    rel_tokens = [str(x).strip().lower() for x in rel if str(x).strip()]
-                elif isinstance(rel, str):
-                    # split on spaces and commas
-                    rel_tokens = [t for t in re.split(r"[,\s]+", rel.lower()) if t]
-            except Exception:
-                rel_tokens = None
-            src = "html_body"
-            try:
-                if tag.find_parent("head") is not None:
-                    src = "html_head"
-            except Exception:
-                pass
-            anchor_text = tag.get_text(separator=" ", strip=True)
-            entry = {
-                "href_raw": href_raw,  # RAW as primary
-                "href_norm": href_norm,  # Normalized for internal use
-                "anchor_text": anchor_text,
-                "source": src,
-            }
-            if rel_tokens:
-                entry["rel"] = rel_tokens
-            out_a.append(entry)
-            if href_norm:
-                seen_a.add(href_norm)
-        except Exception:
-            continue
+            seen_a.add(href_norm)
+        entry: Dict[str, Any] = {
+            "href_raw": href_raw,  # RAW as primary
+            "href_norm": href_norm,  # Normalized for internal use
+            "anchor_text": page.text(position, " ", MAX_LINK_TEXT_CHARS),
+            "source": "html_head" if page.is_inside(position, head) else "html_body",
+        }
+        rel = rel_tokens(tag.get("rel"))
+        if rel:
+            entry["rel"] = rel
+        out_a.append(entry)
 
-    # Extract image links (compatible with extract_links format)
+    out_img: List[Dict[str, Any]] = []
     seen_img: set[str] = set()
-    for img in soup.find_all("img"):
-        try:
-            src_raw = img.get("src") or ""
-            src_norm = _norm_url(base_url, src_raw)
-            if src_norm and src_norm in seen_img:
+    for position in page.positions("img"):
+        if len(out_img) >= MAX_LINKS:
+            break
+        tag = page.tags[position]
+        src_raw = tag.get("src") or ""
+        src_norm = _normalize_url(base_url, src_raw)
+        if src_norm:
+            if src_norm in seen_img:
                 continue
-            alt_text = img.get("alt") or ""
-            out_img.append(
-                {
-                    "src_raw": src_raw,  # RAW as primary
-                    "src_norm": src_norm,  # Normalized for internal use
-                    "alt_text": alt_text,
-                }
-            )
-            if src_norm:
-                seen_img.add(src_norm)
-        except Exception:
-            continue
+            seen_img.add(src_norm)
+        out_img.append(
+            {
+                "src_raw": src_raw,  # RAW as primary
+                "src_norm": src_norm,  # Normalized for internal use
+                "alt_text": clip(tag.get("alt") or "", MAX_LINK_TEXT_CHARS),
+            }
+        )
 
     return {"a": out_a, "img": out_img}
 
 
-def _extract_hreflang_with_soup(soup: BeautifulSoup, base_url: str) -> Dict[str, Any]:
-    """Extract hreflang data using an existing BeautifulSoup instance."""
-    from urllib.parse import urlsplit, urlunsplit
-
-    def _normalize_hreflang(hreflang_raw: Optional[str]) -> str:
-        """Normalize an hreflang code."""
-        if not hreflang_raw:
-            return ""
-        s = hreflang_raw.strip()
-        if not s:
-            return ""
-        s = s.replace("_", "-")  # Convert underscores to hyphens first
-        if s.lower() == "x-default":
-            return "x-default"
-        parts = [p for p in s.split("-") if p != ""]
-        norm_parts: List[str] = []
-        for i, p in enumerate(parts):
-            pl = p.strip()
-            if not pl:
-                continue
-            if i == 0:
-                # First subtag is language (mechanically lowercased)
-                norm_parts.append(pl.lower())
-            elif len(pl) == 4 and pl.isalpha():
-                # Script: TitleCase
-                norm_parts.append(pl.title())
-            elif (len(pl) == 2 and pl.isalpha()) or (len(pl) == 3 and pl.isdigit()):
-                # Region: upper or numeric macro region (e.g., 419)
-                norm_parts.append(pl.upper())
-            else:
-                # Other subtags: lower
-                norm_parts.append(pl.lower())
-        return "-".join(norm_parts) if norm_parts else ""
-
-    def _normalize_href(base_url: str, href_raw: Optional[str]) -> Optional[str]:
-        """Normalize href URL (simplified version)."""
-        if not href_raw:
-            return None
-        try:
-            abs_url = urljoin(base_url, href_raw.strip())
-            p = urlsplit(abs_url)
-            return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path, p.query, ""))
-        except Exception:
-            return None
-
-    links: List[Dict[str, Any]] = []
-    by_code: Dict[str, List[str]] = {}
-
-    # Extract hreflang links (compatible with extract_hreflang format)
-    idx = 0
-    for tag in soup.find_all("link"):
-        try:
-            rel = tag.get("rel")
-            # rel can be a list or string
-            rel_tokens = (
-                [r.lower() for r in (rel if isinstance(rel, list) else [rel])]
-                if rel
-                else []
-            )
-            if "alternate" not in rel_tokens:
-                continue
-            hreflang_raw = tag.get("hreflang")
-            href_raw = tag.get("href")
-            src = "html_head"
-            try:
-                # detect source by ancestry
-                if tag.find_parent("head") is not None:
-                    src = "html_head"
-                elif tag.find_parent("body") is not None:
-                    src = "html_body"
-                else:
-                    src = "html_head"
-            except Exception:
-                src = "html_head"
-            hreflang_norm = _normalize_hreflang(hreflang_raw)
-            href_norm = _normalize_href(base_url, href_raw)
-            links.append(
-                {
-                    "rel": "alternate",
-                    "hreflang_raw": (
-                        hreflang_raw if hreflang_raw is not None else ""
-                    ),  # RAW as primary
-                    "hreflang_norm": (
-                        hreflang_norm if hreflang_norm is not None else ""
-                    ),  # Normalized for internal use
-                    "href_raw": (
-                        href_raw if href_raw is not None else ""
-                    ),  # RAW as primary
-                    "href_norm": href_norm,  # Normalized for internal use
-                    "source": src,
-                    # Remove index - can be counted anyway
-                }
-            )
-            idx += 1
-            # by_code: skip empty codes; ordered de-dupe of href_norm (keep the list format)
-            if hreflang_norm and href_norm:
-                arr = by_code.setdefault(hreflang_norm, [])
-                if href_norm not in arr:
-                    arr.append(href_norm)
-        except Exception:
+def _normalize_hreflang(hreflang_raw: str) -> str:
+    """Normalize an hreflang code."""
+    s = hreflang_raw.strip().replace("_", "-")  # Convert underscores to hyphens first
+    if s.lower() == "x-default":
+        return "x-default"
+    parts = [p.strip() for p in s.split("-") if p != ""]
+    norm_parts: List[str] = []
+    for i, part in enumerate(parts):
+        if not part:
             continue
+        if i == 0:
+            # First subtag is language (mechanically lowercased)
+            norm_parts.append(part.lower())
+        elif len(part) == 4 and part.isalpha():
+            # Script: TitleCase
+            norm_parts.append(part.title())
+        elif (len(part) == 2 and part.isalpha()) or (len(part) == 3 and part.isdigit()):
+            # Region: upper or numeric macro region (e.g., 419)
+            norm_parts.append(part.upper())
+        else:
+            # Other subtags: lower
+            norm_parts.append(part.lower())
+    return "-".join(norm_parts)
 
+
+def _extract_hreflang(page: PageIndex, base_url: str) -> Dict[str, Any]:
+    """Extract <link rel="alternate"> entries and their URLs per language code."""
+    body = page.first("body")
+    links: List[Dict[str, Any]] = []
+    # Dicts keep the order and drop repeated URLs without searching a list.
+    urls_by_code: Dict[str, Dict[str, None]] = {}
+
+    for position in page.positions("link"):
+        if len(links) >= MAX_HREFLANG_LINKS:
+            break
+        tag = page.tags[position]
+        if "alternate" not in rel_tokens(tag.get("rel")):
+            continue
+        hreflang_raw = clip(tag.get("hreflang") or "", MAX_META_NAME_CHARS)
+        hreflang_norm = _normalize_hreflang(hreflang_raw)
+        href_raw = tag.get("href") or ""
+        href_norm = _normalize_url(base_url, href_raw)
+        links.append(
+            {
+                "rel": "alternate",
+                "hreflang_raw": hreflang_raw,  # RAW as primary
+                "hreflang_norm": hreflang_norm,  # Normalized for internal use
+                "href_raw": href_raw,  # RAW as primary
+                "href_norm": href_norm,  # Normalized for internal use
+                "source": "html_body" if page.is_inside(position, body) else "html_head",
+            }
+        )
+        if hreflang_norm and href_norm:
+            urls_by_code.setdefault(hreflang_norm, {})[href_norm] = None
+
+    by_code = {code: list(urls) for code, urls in urls_by_code.items()}
     return {"links": links, "by_code": by_code}
 
-def _extract_body_text_with_soup(soup: BeautifulSoup) -> Dict[str, Any]:
+
+def _main_content(page: PageIndex, body: int) -> Tuple[List[int], bytearray]:
+    """Find the block tags and the strings of the body that are not noise.
+
+    Returns the positions of the blocks and one flag per page string. Noise is
+    skipped while walking, nothing is removed from the tree. The whole <header>
+    is noise except for an <h1> in it, which usually is the title of the page.
     """
-    Extract clean body text from an existing BeautifulSoup instance.
+    blocks: List[int] = []
+    is_content = bytearray(len(page.strings))
 
-    Re-parses from string to get a fully independent tree, so the shared soup
-    used by other extractors (links, scripts, etc.) is never touched.
+    def mark_strings(position: int, flag: bytes) -> None:
+        start, end = page.string_start[position], page.string_end[position]
+        is_content[start:end] = flag * (end - start)
 
-    Strips noise elements (nav, footer, aside, script, style, noscript,
+    def walk(position: int, end: int, keep_header_h1: bool) -> None:
+        while position < end:
+            name = page.tags[position].name
+            if name not in _NOISE_TAGS:
+                if name in _BLOCK_TAGS:
+                    blocks.append(position)
+                position += 1
+                continue
+            mark_strings(position, b"\0")
+            noise_end = page.tag_end[position]
+            if name == "header" and keep_header_h1:
+                walk_header(position + 1, noise_end)
+            position = noise_end
+
+    def walk_header(position: int, end: int) -> None:
+        while position < end:
+            if page.tags[position].name != "h1":
+                position += 1
+                continue
+            mark_strings(position, b"\1")
+            walk(position, page.tag_end[position], False)
+            position = page.tag_end[position]
+
+    mark_strings(body, b"\1")
+    walk(body + 1, page.tag_end[body], True)
+    return blocks, is_content
+
+
+def _extract_body_text(page: PageIndex) -> Dict[str, Any]:
+    """
+    Extract clean body text.
+
+    Skips noise elements (nav, footer, aside, script, style, noscript,
     header, iframe, svg, form) to isolate main semantic content.
     Preserves <h1> even if it lives inside <header>.
 
     Returns:
         {"body_text": str, "word_count": int, "body_blocks": list[str]}
     """
-    import re as _re
-
-    _empty = {"body_text": "", "word_count": 0, "body_blocks": []}
-
-    try:
-        # Re-parse from string to get a completely independent tree
-        # (copy.copy / deepcopy on BeautifulSoup shares tree nodes, so
-        # mutations by other extractors would leak through). The input is
-        # lxml's own serialized output, which is well formed, so html.parser
-        # stays linear here.
-        clone = BeautifulSoup(str(soup), "html.parser")
-        body = clone.find("body")
-        if not body:
-            return _empty
-
-        # Before stripping <header>, rescue any <h1> tags from inside it
-        for header_tag in body.find_all("header"):
-            for h1 in header_tag.find_all("h1"):
-                header_tag.insert_before(h1.extract())
-
-        # Strip noise elements
-        noise_tags = [
-            "script", "style", "noscript", "nav", "footer", "aside",
-            "header", "iframe", "svg", "form",
-        ]
-        for tag_name in noise_tags:
-            for tag in body.find_all(tag_name):
-                tag.decompose()
-
-        # Extract block-level text segments for structured output.
-        # Walks semantic block elements to preserve paragraph boundaries.
-        _block_tags = frozenset([
-            "p", "h1", "h2", "h3", "h4", "h5", "h6",
-            "li", "blockquote", "figcaption", "td",
-        ])
-        blocks = []
-        seen_text = set()
-        for el in body.find_all(_block_tags):
-            txt = _re.sub(r"\s+", " ", el.get_text(strip=True)).strip()
-            if txt and txt not in seen_text:
-                seen_text.add(txt)
-                blocks.append(txt)
-
-        # Flat body_text for backward compatibility
-        clean_text = " ".join(blocks)
-        word_count = len(clean_text.split()) if clean_text else 0
-
-        return {
-            "body_text": clean_text,
-            "word_count": word_count,
-            "body_blocks": blocks,
-        }
-
-    except Exception:
+    body = page.first("body")
+    if body is None:
         return {"body_text": "", "word_count": 0, "body_blocks": []}
 
+    block_positions, is_content = _main_content(page, body)
+    strings = [text for text, keep in zip(page.strings, is_content, strict=True) if keep]
+    # content_before[i] is the number of content strings before page string i.
+    content_before = list(accumulate(is_content, initial=0))
+
+    blocks: List[str] = []
+    seen_text: set[str] = set()
+    seen_ranges: set[Tuple[int, int]] = set()
+    room = MAX_BODY_TEXT_CHARS
+    for position in block_positions:
+        start = content_before[page.string_start[position]]
+        end = content_before[page.string_end[position]]
+        if (start, end) in seen_ranges:
+            continue  # a wrapper around the same text
+        seen_ranges.add((start, end))
+        text = join_clipped(strings, start, end, "", room)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text or text in seen_text:
+            continue
+        seen_text.add(text)
+        blocks.append(text)
+        room -= len(text)
+        if room <= 0:
+            break
+
+    # Flat body_text for backward compatibility
+    body_text = " ".join(blocks)
+    return {
+        "body_text": body_text,
+        # Words are separated by exactly one space here.
+        "word_count": body_text.count(" ") + 1 if body_text else 0,
+        "body_blocks": blocks,
+    }

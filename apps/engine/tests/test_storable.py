@@ -3,13 +3,14 @@ Tests for storable text: a character that cannot be saved never stops a write.
 
 Postgres rejects NUL, and a lone surrogate (half of an emoji pair) cannot be
 encoded as UTF-8. Covers sleepwalker/storable.py, the AI Visibility parser
-that cleans answers where they are built, the engine's Supabase client and API
+that cleans answers where they are built, the engine's database queries and API
 responses, and local mode's SQLite connection. The characters are built from
 their code points. No external calls.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
+import database
 import engine_service
 import local_store
 from sleepwalker import ac_query
@@ -77,46 +79,6 @@ class TestStorableJson:
         assert storable_json(5) == 5
 
 
-class _Recorder:
-    """Stands in for the Supabase client and its query builders and records every call."""
-
-    auth = "auth client"
-
-    def __init__(self):
-        self.calls = []
-
-    def table(self, name):
-        self.calls.append(("table", name))
-        return self
-
-    def insert(self, json, **options):
-        self.calls.append(("insert", json, options))
-        return self
-
-    def update(self, json, **options):
-        self.calls.append(("update", json, options))
-        return self
-
-    def upsert(self, json, **options):
-        self.calls.append(("upsert", json, options))
-        return self
-
-    def rpc(self, fn, params=None, **options):
-        self.calls.append(("rpc", fn, params, options))
-        return self
-
-    def select(self, columns):
-        self.calls.append(("select", columns))
-        return self
-
-    def eq(self, column, value):
-        self.calls.append(("eq", column, value))
-        return self
-
-    def execute(self):
-        return SimpleNamespace(data=[])
-
-
 BAD_RESULT = {
     "response_text": f"Acme{NUL} leads {HIGH}",
     "citations": [f"https://acme.example/{LOW}"],
@@ -129,43 +91,33 @@ CLEAN_RESULT = {
 }
 
 
-class TestEngineDatabaseWrites:
-    def test_every_write_is_cleaned_and_reads_pass_through(self):
-        inner = _Recorder()
-        client = engine_service._StorableSupabaseClient(inner)
-        client.table("visibility_probe_results").insert(BAD_RESULT).execute()
-        client.table("runs").update(json={"ca_result": BAD_RESULT}).eq("id", "r1").execute()
-        client.table("runs").upsert([BAD_RESULT], on_conflict="id").execute()
-        client.rpc("complete_visibility_probe", {"p_result": BAD_RESULT}).execute()
-        client.rpc("complete_visibility_probe", params={"p_result": BAD_RESULT}).execute()
-        client.table("runs").select("*").eq("id", "r1").execute()
-
-        assert inner.calls == [
-            ("table", "visibility_probe_results"),
-            ("insert", CLEAN_RESULT, {}),
-            ("table", "runs"),
-            ("update", {"ca_result": CLEAN_RESULT}, {}),
-            ("eq", "id", "r1"),
-            ("table", "runs"),
-            ("upsert", [CLEAN_RESULT], {"on_conflict": "id"}),
-            ("rpc", "complete_visibility_probe", {"p_result": CLEAN_RESULT}, {}),
-            ("rpc", "complete_visibility_probe", {"p_result": CLEAN_RESULT}, {}),
-            ("table", "runs"),
-            ("select", "*"),
-            ("eq", "id", "r1"),
-        ]
-        assert client.auth == "auth client"
+class TestDatabaseWrites:
+    def test_rows_are_cleaned_before_they_are_sent(self):
+        _, sent = database.Query(None, "visibility_probe_results").insert(BAD_RESULT)._statement()
+        assert json.loads(sent[0]) == [CLEAN_RESULT]
+        _, sent = database.Query(None, "runs").update({"ca_result": BAD_RESULT}).eq("id", "r1")._statement()
+        assert json.loads(sent[0]) == {"ca_result": CLEAN_RESULT}
+        assert sent[1:] == ["r1"]
         assert BAD_RESULT["response_text"].endswith(HIGH), "the caller's own value is not changed"
 
-    def test_the_engine_client_is_wrapped(self, monkeypatch):
-        import supabase
+    def test_function_arguments_are_cleaned_before_they_are_sent(self):
+        sent = []
 
-        inner = _Recorder()
-        monkeypatch.setattr(engine_service, "SUPABASE_URL", "http://127.0.0.1:54321")
-        monkeypatch.setattr(engine_service, "SUPABASE_SERVICE_ROLE_KEY", "local-test-value")
-        monkeypatch.setattr(supabase, "create_client", lambda url, key: inner)
-        engine_service._get_supabase_client().table("runs").insert({"explanation": f"x{NUL}"}).execute()
-        assert inner.calls == [("table", "runs"), ("insert", {"explanation": "x"}, {})]
+        class _Connection:
+            description = [SimpleNamespace(type_code=0)]
+
+            def execute(self, _statement, parameters):
+                sent.extend(parameters)
+                return self
+
+            def fetchone(self):
+                return [True]
+
+        pool = SimpleNamespace(connection=lambda: contextlib.nullcontext(_Connection()))
+        arguments = {"p_result": BAD_RESULT, "p_error": f"x{NUL}", "p_count": 3}
+        assert database.FunctionCall(pool, "complete_visibility_probe", arguments).execute().data is True
+        assert json.loads(sent[0]) == CLEAN_RESULT
+        assert sent[1:] == ["x", "3"]
 
 
 class _CountBody(BaseModel):

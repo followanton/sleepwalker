@@ -68,34 +68,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Set up the Supabase CLI
-        if: env.RUN_STACK == 'true'
-        uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
-        with:
-          version: "2.84.2"
-
-      - name: Start Supabase
-        if: env.RUN_STACK == 'true'
-        # On success the output lists the local stack's keys, so it is kept in
-        # a file and only shown, masked, when the command fails.
-        run: |
-          set -euo pipefail
-          if ! supabase start > "$RUNNER_TEMP/supabase-start.log" 2>&1; then
-            python3 e2e/redact_logs.py --show "$RUNNER_TEMP/supabase-start.log"
-            exit 1
-          fi
-          echo "Supabase is running."
-
-      - name: Show the addresses the local Supabase listens on
-        if: env.RUN_STACK == 'true'
-        # Records whether the local stack is reachable only from this machine
-        # or from the network. Prints addresses and ports, nothing else.
-        run: ss -ltnH | awk '{print $4}' | grep -E ':543[0-9]{2}$' | sort -u || true
-
-      - name: Create the database
-        if: env.RUN_STACK == 'true'
-        run: supabase db reset
-
       - name: Create the environment file
         if: env.RUN_STACK == 'true'
         run: scripts/setup-local-env.sh
@@ -130,34 +102,14 @@ jobs:
 
       - name: Start Sleepwalker
         if: env.RUN_STACK == 'true'
-        run: docker compose -f deploy/compose/docker-compose.yml --profile mcp up --build -d
-
-      - name: Wait for the engine, the MCP server and the console
-        if: env.RUN_STACK == 'true'
-        run: |
-          set -euo pipefail
-          for url in http://localhost:8000/health http://localhost:8002/health http://localhost:3000/healthz; do
-            for attempt in $(seq 1 60); do
-              if curl -sSf -o /dev/null --max-time 5 "$url"; then
-                echo "$url is up after $attempt attempts."
-                continue 2
-              fi
-              sleep 5
-            done
-            echo "$url did not come up in time." >&2
-            docker compose -f deploy/compose/docker-compose.yml --profile mcp ps --all
-            exit 1
-          done
+        run: docker compose -f deploy/compose/docker-compose.yml up -d --build --wait --wait-timeout 300
 
       - name: Run the full app tests
         if: env.RUN_STACK == 'true'
         env:
-          # The tests read only the addresses, the Supabase keys and the
-          # scheduler secret from this file, and never print them.
+          # The tests read only the MCP address and the scheduler secret from
+          # this file, and never print them.
           SLEEPWALKER_E2E_STACK_ENV_FILE: deploy/compose/.env
-          # Only the four provider key names are read from it, so the
-          # config.js check can prove none of them reaches the browser.
-          SLEEPWALKER_E2E_ENV_FILE: deploy/compose/.env
         run: uv run --project apps/engine --frozen pytest e2e -m stack
 
       # Local mode does not need the stack, so it also runs when a stack step failed.
@@ -176,11 +128,8 @@ jobs:
         run: |
           set +e
           mkdir -p e2e-logs
-          docker compose -f deploy/compose/docker-compose.yml --profile mcp ps --all > e2e-logs/compose-ps.txt 2>&1
-          docker compose -f deploy/compose/docker-compose.yml --profile mcp logs --no-color --timestamps > e2e-logs/compose.log 2>&1
-          for container in supabase_auth_sleepwalker supabase_rest_sleepwalker supabase_kong_sleepwalker; do
-            docker logs --timestamps "$container" > "e2e-logs/$container.log" 2>&1 || true
-          done
+          docker compose -f deploy/compose/docker-compose.yml ps --all > e2e-logs/compose-ps.txt 2>&1
+          docker compose -f deploy/compose/docker-compose.yml logs --no-color --timestamps > e2e-logs/compose.log 2>&1
           ls -l e2e-logs
 
       - name: Check the service logs for secrets
@@ -202,6 +151,5 @@ jobs:
       - name: Tear down
         if: ${{ always() && env.RUN_STACK == 'true' }}
         run: |
-          docker compose -f deploy/compose/docker-compose.yml --profile mcp down --volumes --remove-orphans || true
-          supabase stop --no-backup || true
+          docker compose -f deploy/compose/docker-compose.yml down --volumes --remove-orphans || true
           rm -f deploy/compose/.env

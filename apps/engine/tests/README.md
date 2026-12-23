@@ -8,9 +8,11 @@ default test spends credits, calls an AI provider or contacts a hosted service.
 
 | Suite | What it protects | Boundary |
 |---|---|---|
-| `pytest` (this folder) | API and MCP scopes, ownership, auth and secrets, request limits, queues, credits, CI analysis, AI Visibility, URL safety, email alerts | Supabase and providers are replaced by in-memory fakes; HTTP and TLS tests use loopback fixtures |
-| `tests/db` (Node) | Transactions, competing workers, refunds, retries, permissions and grants in real SQL | A disposable embedded PostgreSQL built from `supabase/migrations` |
-| `tests/backend_lifecycle_smoke.py` | Real engine routes through the Python REST SDK and PostgREST against that database | Optional, started by `tests/db/backend-lifecycle.mjs` |
+| `pytest` (this folder) | API and MCP scopes, ownership, auth and secrets, request limits, queues, credits, CI analysis, AI Visibility, URL safety, email alerts | The database and providers are replaced by in-memory fakes; HTTP and TLS tests use loopback fixtures |
+| `test_database.py`, `test_manage.py` | Queries, connections, encryption, table updates and every `manage.py` command | The part that needs a PostgreSQL server is skipped without `TEST_DATABASE_URL` |
+| `test_migrations.py` | The SQL files in `migrations`: one schema, fixed search paths, no rights for other roles | Reads the files only |
+| `tests/db` (Node) | Transactions, competing workers, turns between accounts, refunds, retries, deletion, permissions and the move from 0.1.0 in real SQL | A disposable embedded PostgreSQL built from `migrations` |
+| `tests/backend_lifecycle_smoke.py` | `manage.py setup`, then real engine routes, the worker and the scheduler on that database | Optional, started by `tests/db/backend-lifecycle.mjs`; provider responses are synthetic |
 | `tests/mcp_protocol_smoke.py` | The MCP server's Streamable HTTP protocol (`initialize`, `tools/list`, one free tool call) | No network; external boundaries are replaced in memory |
 
 ## Running the Python tests
@@ -28,6 +30,12 @@ and provider credentials from the environment, sets strong test values for the
 shared secrets, and blocks every DNS lookup and TCP connection that is not
 loopback. Fix a missing fixture instead of disabling this guard.
 
+With `TEST_DATABASE_URL` set to the address of a PostgreSQL server, the tests that
+need one run too. Its role must be allowed to create databases and roles. Every
+test uses a database of its own with a random name and drops it afterwards.
+[CONTRIBUTING.md](../../../CONTRIBUTING.md#database) has the commands for a
+throwaway container.
+
 Provider calls are always mocked, so `conftest.py` also treats every AI
 Visibility platform as having an API key. Tests of the provider-key check set
 `engine_service._configured_visibility_platforms` themselves.
@@ -41,19 +49,18 @@ npm ci
 npm test
 ```
 
-The harness starts PostgreSQL in a fresh temporary directory with a random
-password on a loopback port, applies the baseline migration from
-`supabase/migrations` plus a small Supabase fixture, and stops on success or
-failure. There is no database URL argument; never point it at a hosted
-database.
+The harness starts PostgreSQL in a fresh temporary directory with random
+passwords on a loopback port, applies `migrations`, and stops on success or
+failure. The tests connect as a role that owns its database and is not a
+superuser, like the one a hosted database gives you. There is no database URL
+argument; never point it at a hosted database.
 
-To include the engine lifecycle smoke, set `SW_TEST_POSTGREST` to the absolute
-path of a local PostgREST binary and `SW_TEST_PYTHON` to the absolute path of
-the engine's Python (for example `apps/engine/.venv/bin/python` after
-`uv sync`). The smoke exercises direct and saved Content Intelligence runs,
-AI Visibility runs and the scheduler, with exact credit settlement. Provider
-responses and JWT issuance are synthetic; PostgREST JWT verification, two-account
-row-level security, private-table denial and deletion guards are real.
+To include the engine lifecycle smoke, set `SW_TEST_PYTHON` to the absolute path
+of the engine's Python (for example `apps/engine/.venv/bin/python` after
+`uv sync`). It sets up an empty database with `manage.py` and exercises direct
+and saved Content Intelligence runs, AI Visibility runs, the scheduler, deletion
+and suspended accounts, with exact credit settlement. Provider responses are
+synthetic.
 
 Report which guarantees passed and which boundaries were simulated. A passing
 case total is not proof that a deployment is healthy.

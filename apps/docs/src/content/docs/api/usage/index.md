@@ -1,9 +1,9 @@
 ---
 title: Usage API
-description: Read account usage, credits, and request activity.
+description: Read the credit balance, usage and recent runs of an account.
 ---
 
-Usage endpoints help integrations inspect credit balance and recent operational activity.
+Usage endpoints return the credit balance, recent credit use and recent runs.
 
 | Endpoint | Page |
 |---|---|

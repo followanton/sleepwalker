@@ -1,71 +1,51 @@
 ---
 title: Limits
-description: Payload, batch, response size and rate limits of the Sleepwalker API and MCP server.
+description: Request, run, page and rate limits of the Sleepwalker API and MCP server.
 ---
 
-Sleepwalker keeps responses bounded so agents and API clients stay reliable.
+These limits hold for the API, the MCP server and the CLI.
 
-## Payload budget
-
-Some clients have practical response-size limits. Sleepwalker returns compact payloads by default.
-
-Large artifacts are exposed through summaries and drilldowns:
-
-- Run summaries return compact counts and IDs.
-- Prompt responses are fetched one at a time.
-- Page serialization returns bounded chunks.
-- Status endpoints avoid embedding oversized result payloads.
-
-## Batch runs
-
-Run bulk AI Visibility work as one queued batch action, not hundreds of separate tool calls.
-
-Good:
-
-```text
-Create one run with 100 prompts x 4 platforms.
-```
-
-Bad:
-
-```text
-Call the tool 400 times from an agent loop.
-```
-
-## Partial execution
-
-If a user requests more probes than their current credits can fund, Sleepwalker can still run the funded probes and mark the rest as not run because of insufficient credits.
-
-The response shows what ran, what did not run, and why.
-
-## API limits
+## Requests and answers
 
 | Area | Limit |
 |---|---:|
-| Distinct visibility prompts per run | 100 |
-| Distinct visibility platforms per run | 4 |
-| Visibility probes per run | 400 |
-| Visibility prompt length | 500 characters |
-| Visibility competitors | 10 |
-| Visibility and content run list page size | 100 |
-| Activity page size | 100 |
-| Saved test list page size | 50 |
+| Request body | 2 MiB (`MAX_REQUEST_BODY_BYTES`) |
+| Page address | 2,048 characters |
+| Entries per page: tests, visibility runs and content runs | 100 |
+| Entries per page: runs of one saved test | 20 |
+| Activity entries | 100 |
+| Usage events and ledger entries | 100 |
 | Reports by URL: recent runs per matched test | 20 |
-| Usage telemetry rows | 100 |
-| Page serialization `max_chars` | 25,000 |
+| Page serialization: characters per answer (`max_chars`) | 25,000 |
 | Prompt suggestions returned | 5 |
 | Content trends returned | 5 |
 | Content trend citations returned | 10 |
 | Content score recommendations returned | 3 |
-| Visibility results returned per paged status request | 400 |
-| Request body size | 2 MiB (`MAX_REQUEST_BODY_BYTES`) |
+
+Longer results come in parts. Read lists with
+[cursors](pagination.md) and serialized pages with `offset`.
+
+## AI Visibility runs
+
+| Area | Limit |
+|---|---:|
+| Prompts per run | 100 |
+| Prompt length | 500 characters |
+| Platforms per run | 4 |
+| Probes per run (prompts x platforms) | 400 |
+| Competitors | 10 |
+
+Create one run for all your prompts instead of one request per prompt. A run
+with 100 prompts on four platforms is one request.
+
+If the credit balance covers only some of the probes, the run starts with those.
+The answer says how many probes were skipped and why.
 
 ## Saved tests
 
 A saved AI Visibility test runs every prompt on every platform it lists, so it
-has the same limits as a run created through the API. The database refuses a
-saved test with too many or too long prompts or competitors, and the engine
-checks every limit again before each run.
+has the same limits as a run. The engine checks them when you save the test and
+again before each run.
 
 | Area | Limit |
 |---|---:|
@@ -74,27 +54,48 @@ checks every limit again before each run.
 | Platforms per saved test | 4 |
 | Probes per run (prompts x platforms) | 400 |
 | Competitors per saved test | 10 |
-| Competitor name length | 200 characters |
+| Test name, brand name and competitor name | 200 characters |
+| Tags per saved test | 20 |
+| Tag length | 40 characters |
+| Saved tests per account | 100 |
 
-A manual run of a saved test outside these limits fails with `400` and the
-reason `saved_test_over_limits`. A scheduled run records a failed run that
-names the limit. Neither uses credits or calls a provider.
+A saved test outside these limits fails before it uses credits or calls a
+provider. A run that you start yourself then returns `400` with the reason
+`saved_test_over_limits`. A scheduled run is stored as a failed run that names
+the limit.
+
+To allow more saved tests per account, change the number in the database.
+`NULL` means no limit:
+
+```sql
+update sleepwalker.instance_settings set max_tests_per_user = 250 where id;
+```
 
 ## Rate limits
 
-Each API key can make 300 authenticated requests per hour by default. Change
-the limit with `API_KEY_RATE_LIMIT_PER_HOUR`. A key over the limit gets
-`429 rate_limited`.
+| What is counted | Default limit | Setting on the engine |
+|---|---|---|
+| API requests per key | 300 per hour | `API_KEY_RATE_LIMIT_PER_HOUR` |
+| Page actions in progress per account | 3 | `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` |
+| Runs of saved tests in progress per account that you started through the API or the CLI | 3 | `MAX_ACTIVE_MANAGED_RUNS_PER_USER` |
 
-Each account can have 3 page actions (serialization, prompt suggestions, trend
-discovery and content scoring) and 3 saved test runs in progress at the same
-time, whether they come from the console, an API key or MCP. Another one gets
-`429` with the reason `too_many_active_actions` or `too_many_active_runs`.
-Change the limits with `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` and
-`MAX_ACTIVE_MANAGED_RUNS_PER_USER`.
+Page actions are serialization, prompt suggestions, trend discovery and content
+scoring. Actions from API keys and MCP clients count together.
 
-Each page fetch has one time limit of 25 seconds for the connection,
-redirects, headers and body together, and reads at most 8 MiB.
+A request over a limit gets `429`. See
+[Too many requests](errors.md#too-many-requests).
 
-MCP tool calls have their own limits per user. See
+MCP tool calls have their own limits. See
 [MCP limits](../mcp/reference/limits.md#rate-limits).
+
+## Page fetches
+
+The engine reads a page without running its JavaScript.
+
+| Area | Limit |
+|---|---:|
+| Time for the connection, redirects and the whole page | 25 seconds |
+| Size of a page | 5 MiB |
+| Text used for an analysis | 60,000 characters |
+
+A larger page is still analyzed: the part above the limit is ignored.

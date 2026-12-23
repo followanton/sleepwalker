@@ -462,7 +462,7 @@ class TestLimits:
         assert search["queries"] == ["uptime  tools", "status  page"]
         assert search["sources"] == [{"url": "https://ok.example/a", "title": "Uptime   list"}]
         assert trace["source_count"] == 1
-        # The engine sends traces to Supabase as UTF-8 JSON, as httpx does.
+        # The engine stores traces as UTF-8 JSON.
         json.dumps(trace, ensure_ascii=False).encode("utf-8")
 
 

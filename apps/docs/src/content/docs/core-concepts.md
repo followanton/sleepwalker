@@ -1,80 +1,100 @@
 ---
 title: Core concepts
-description: The main ideas behind Sleepwalker, from runs and probes to actions and credits.
+description: The main ideas behind Sleepwalker, from runs, probes and saved tests to credits and scopes.
 ---
 
-## One engine, four access paths
+## One engine, three access paths
 
-Sleepwalker has one engine. You reach it through the console, the API, MCP and
-the CLI. They are not four products: they are four ways to start and read the
-same work. A run created by an agent can be reviewed in the console or read
-through the API.
+Sleepwalker has one engine. You reach it through MCP, the API and the CLI. They
+are three ways to start and read the same work: a run that an agent starts can
+be read with the CLI, and the other way around.
 
-Every action takes the same path before it reaches the engine. Sleepwalker
-checks the account, the key or token scope, the URL and the credits, then
-queues the work and records the result.
+Before the engine does any work, it checks the key or token, its scopes, the
+address of the page and the credits.
+
+[Local mode](mcp/local.md) is the exception. It runs the MCP server alone on your
+computer, without accounts, credits or saved tests.
 
 ## Run
 
-A run is a saved job that you can open later. Runs can start from the
-console, MCP, the API and the CLI. Persisted runs are asynchronous: you create
-one, then poll its status until it is done.
+A run is a job whose result Sleepwalker keeps. Runs work in the background: you
+create one, then read its status until it has finished.
+
+There are two types. An [AI Visibility](workflows/ai-visibility.md) run asks AI
+platforms your prompts. A
+[Content Intelligence](workflows/content-intelligence.md) run scores a page.
 
 ## Probe
 
-An AI Visibility probe is one prompt sent to one platform, in one market, for
-one target.
+A probe is one prompt sent to one platform, for one target in one market.
 
 ```text
 1 prompt x 1 platform x 1 market x 1 target = 1 probe
 ```
 
 A run with 3 prompts on 4 platforms has 12 probes. For each probe, Sleepwalker
-keeps the full answer, the citations, the web searches the platform reported
-and where the target appeared: in the answer text, in a cited URL or in a
-cited domain. Being cited is a stronger
+keeps the full answer, the citations and the web searches that the platform
+reported. It also records where the target appeared: in the text of the answer,
+in the address of a cited page or on a cited site. Being cited is a stronger
 signal than a passing mention.
 
 ## Target
 
-A target is what Sleepwalker evaluates: the page, the brand or entity, the
-market, the language and the prompt set.
+The target is what Sleepwalker looks for: a brand, product or company, together
+with its page. The market is a language and a country, such as `en` and `US`.
 
 ## Platform
 
-A platform is one AI answer surface: Perplexity (`perplexity`), ChatGPT
-(`openai`), Grok (`grok`) or Gemini (`gemini`). Your instance offers the
-platforms whose provider key is set. Each platform has a default model, and
-some offer other models. See [List visibility models](api/visibility/list-models.md).
+A platform is an AI assistant that Sleepwalker can ask: ChatGPT (`openai`),
+Perplexity (`perplexity`), Grok (`grok`) or Gemini (`gemini`). Your engine offers
+the platforms whose provider key you set. Each platform has a default model, and
+you can choose another one. See
+[List visibility models](api/visibility/list-models.md).
+
+## Mention rate
+
+The mention rate is the share of answers that mention the target or cite its
+site, in percent. It is the main number of an AI Visibility run. Answers that
+failed do not count.
+
+## Saved test
+
+A saved test keeps the settings of a check. It runs when you start it, or on a
+schedule every day or every week. Sleepwalker keeps the result of each run,
+compares it with the run before and can send an email when the result gets worse.
+See [Saved tests](workflows/saved-tests.md).
 
 ## Action
 
-An action does one useful piece of work:
-
-- serialize a page;
-- suggest prompts;
-- discover trends;
-- score content;
-- queue an AI Visibility run;
-- queue a Content Intelligence run.
-
-Use a single action when you need one result now. Use a run when you want a
-saved report that you can open again.
+An action is one piece of work that the engine does for you. Four actions return
+their result at once, and Sleepwalker does not keep it: serialize a page, suggest
+prompts, discover trends and score content. The actions that create a run keep
+the result, so you can read it again later. [Actions](reference/actions.md) lists
+them all.
 
 ## Credit
 
-A credit is the unit Sleepwalker uses to meter work. On your own instance,
-credits are a usage meter, not money: the AI providers bill you for the calls.
+Credits measure work and limit it. Every action has a price in credits, and the
+engine refuses work that the balance of the account cannot cover. Credits are
+not money: your AI providers bill you for the calls.
 
-- Reads, lists and status polling are free.
-- Actions that call AI providers have a credit cost.
-- Work that cannot complete releases its reserved credits.
-- Credits behave the same in the console, API, MCP and CLI.
+- Reading lists, statuses and results is free.
+- Work that fails gives its credits back. The
+  [credit lifecycle](self-hosting/credits.md#credit-lifecycle) has the details.
+- MCP, the API and the CLI use the same balance.
 
-New accounts get 1,000,000 credits by default. See [Credits](self-hosting/credits.md).
+A new account starts with 1,000,000 credits. Give it fewer when you want a
+spending limit. See [Credits](self-hosting/credits.md).
+
+## Account
+
+An account owns its tests, runs, keys, tokens and credits. `manage.py setup`
+creates the first one, which is enough for one person or team. With more
+accounts, you keep the data and the balance of several people or customers
+apart. See [Administration](self-hosting/administration.md#accounts).
 
 ## Scope
 
-API keys and MCP tokens carry scopes that decide what they can do. Read scopes
-cover saved tests and runs. Action scopes allow work that uses credits. See
-[Scopes](reference/scopes.md).
+API keys and MCP tokens carry scopes, which decide what they can do. A read-only
+key can read tests, runs and results. Other scopes let a key start work or
+change saved tests. See [Scopes](reference/scopes.md).

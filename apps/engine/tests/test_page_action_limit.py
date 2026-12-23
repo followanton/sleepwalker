@@ -1,9 +1,8 @@
-"""One user can have only a few page-fetching actions in progress at a time.
+"""One account can have only a few page-fetching actions in progress at a time.
 
-API keys have an hourly rate limit, but console sessions had none, so one
-account could keep many slow page fetches open at once. The limit applies to
-every caller of serialization, prompt suggestions, trend discovery and content
-scoring: console sessions, API keys and the MCP server.
+Without this limit one account could keep many slow page fetches open at once. It
+applies to every caller of serialization, prompt suggestions, trend discovery and
+content scoring: API keys and the MCP server.
 """
 
 import threading
@@ -12,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import engine_service
-from tests.test_engine_service import _FakeSupabaseClient, _normalize_public_test_url
+from tests.test_engine_service import _FakeDatabase, _normalize_public_test_url
 
 USER = "user-pages"
 
@@ -24,7 +23,7 @@ def busy_user(monkeypatch):
     monkeypatch.setattr(engine_service, "_MAX_ACTIVE_PAGE_ACTIONS_PER_USER", 2)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
     monkeypatch.setattr(engine_service, "process_url", lambda *a, **kw: pytest.fail("no fetch while every slot is busy"))
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": USER, "email": "pages@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     engine_service._active_page_actions_by_user[USER] = 2
@@ -39,20 +38,6 @@ def _assert_busy(response):
     assert detail["limit"] == 2
 
 
-def test_console_sessions_are_limited(monkeypatch, busy_user):
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": USER, "email": "pages@example.com",
-    })
-
-    response = TestClient(engine_service.app).post(
-        "/v1/ac/generate-prompts",
-        headers={"Authorization": "Bearer console-session"},
-        json={"url": "example.com", "brand_name": "Example"},
-    )
-
-    _assert_busy(response)
-
-
 @pytest.mark.parametrize(
     "path,body",
     [
@@ -62,7 +47,7 @@ def test_console_sessions_are_limited(monkeypatch, busy_user):
         ("/v1/content-intelligence/content/score", {"url": "example.com"}),
     ],
 )
-def test_api_and_console_callers_of_page_actions_are_limited(monkeypatch, busy_user, path, body):
+def test_api_callers_are_limited(monkeypatch, busy_user, path, body):
     monkeypatch.setattr(engine_service, "_require_public_api_auth", lambda request, **kw: {"user_id": USER})
 
     response = TestClient(engine_service.app).post(path, headers={"Authorization": "Bearer any"}, json=body)
@@ -86,7 +71,7 @@ def test_a_slot_is_released_when_the_action_ends(monkeypatch):
     calls = []
 
     @engine_service._limit_active_page_actions
-    def action(supabase_client, user_info):
+    def action(db, user_info):
         calls.append(user_info["user_id"])
         started.set()
         release.wait(5)
@@ -105,7 +90,7 @@ def test_a_slot_is_released_when_the_action_ends(monkeypatch):
     assert action(None, {"user_id": USER}) == "done"
     assert engine_service._active_page_actions_by_user.get(USER) is None
 
-    def failing(supabase_client, user_info):
+    def failing(db, user_info):
         raise RuntimeError("synthetic failure")
 
     with pytest.raises(RuntimeError):

@@ -29,10 +29,21 @@ import os
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from sleepwalker.ca_labels import sanitize_label_list, sanitize_short_label
-from sleepwalker.ca_utils import call_llm_with_retry, parse_json_response, build_i18n_language_only_prompt
+from sleepwalker.ca_serializer import limit_content_view
+from sleepwalker.ca_trends import MAX_INDUSTRY_CHARS, MAX_TRENDS, known_trends
+from sleepwalker.ca_utils import (
+    MAX_RAW_RESPONSE_CHARS,
+    build_i18n_language_only_prompt,
+    call_llm_with_retry,
+    parse_json_response,
+)
+from sleepwalker.env_settings import env_int, env_text
+from sleepwalker.extractors.limits import clip
+from sleepwalker.provider_clients import openai_client
+from sleepwalker.redaction import provider_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -42,16 +53,33 @@ logger = logging.getLogger(__name__)
 
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 SCORING_MAX_TOKENS = 3000             # cap output to prevent truncation
+MAX_RECOMMENDATIONS = 3
+
+# The fields kept from an answer of the model, in the order of the prompt. The
+# number is the longest text in characters, None stands for a score (0 to 100).
+_MAX_PROSE_CHARS = 2_000
+_SUFFICIENCY_FIELDS = {"verdict": 40, "score": None, "reasoning": _MAX_PROSE_CHARS}
+_FRESHNESS_FIELDS = {"score": None, "reasoning": _MAX_PROSE_CHARS}
+_TREND_SCORE_FIELDS = {
+    "topic": 200,
+    "topic_label": 200,
+    "canonical_id": 100,
+    "relevance": None,
+    "coverage": None,
+    "gap": _MAX_PROSE_CHARS,
+    "recommendation_label": 200,
+    "recommendation": _MAX_PROSE_CHARS,
+}
 
 
 def _get_scoring_model() -> str:
     # gpt-5.4-mini is the default. It is a reasoning model, so it requires
     # `max_completion_tokens` (not `max_tokens`).
-    return os.getenv("OPENAI_SCORING_MODEL", "gpt-5.4-mini")
+    return env_text("OPENAI_SCORING_MODEL", "gpt-5.4-mini")
 
 
 def _get_scoring_timeout() -> int:
-    return int(os.getenv("OPENAI_SCORING_TIMEOUT_SECONDS", "60"))
+    return env_int("OPENAI_SCORING_TIMEOUT_SECONDS", 60)
 
 # ---------------------------------------------------------------------------
 # System prompt
@@ -285,32 +313,30 @@ def score_content(
 
     if not content_view or len(content_view.strip()) < 20:
         return _error_result("Content view is empty or too short for scoring")
+    content_view = limit_content_view(content_view)
 
-    trends = trends_result.get("trends", [])
+    trends = known_trends(trends_result.get("trends"))
 
-    # Lazy-import to avoid hard dependency at module level
     try:
-        from openai import OpenAI
+        client = openai_client(api_key, _get_scoring_timeout())
     except ImportError:
         return _error_result("openai package not installed")
 
     model = _get_scoring_model()
 
-    client = OpenAI(
-        api_key=api_key,
-        timeout=_get_scoring_timeout(),
-    )
-
     # Build the user message with both content and trends
     trends_block = json.dumps(trends, indent=2, ensure_ascii=False)
-    industry = trends_result.get("industry", "unknown")
+    industry = clip(str(trends_result.get("industry") or "unknown"), MAX_INDUSTRY_CHARS)
 
     # Build optional previous-run context block
     prev_context = ""
     if prev_scores:
+        # Runs of older versions were stored as the model wrote them.
+        prev_sufficiency = _pick(prev_scores.get("sufficiency"), _SUFFICIENCY_FIELDS)
+        prev_freshness = _pick(prev_scores.get("freshness"), _FRESHNESS_FIELDS)
         prev_overall = _band_for_optional_score(prev_scores.get("overall_score"))
-        prev_suff = _band_for_optional_score((prev_scores.get("sufficiency") or {}).get("score"))
-        prev_fresh = _band_for_optional_score((prev_scores.get("freshness") or {}).get("score"))
+        prev_suff = _band_for_optional_score(prev_sufficiency.get("score"))
+        prev_fresh = _band_for_optional_score(prev_freshness.get("score"))
         prev_band = prev_scores.get("overall_band", "")
         prev_context = (
             f"\n\n## Previous Run Context\n"
@@ -321,11 +347,10 @@ def score_content(
         )
 
         # Pass previous canonical IDs so the model can reuse them
-        prev_trend_scores = prev_scores.get("trend_scores") or []
         prev_ids = [
-            ts.get("canonical_id")
-            for ts in prev_trend_scores
-            if isinstance(ts, dict) and ts.get("canonical_id")
+            ts["canonical_id"]
+            for ts in _known_trend_scores(prev_scores.get("trend_scores"))
+            if ts.get("canonical_id")
         ]
         if prev_ids:
             prev_context += (
@@ -363,8 +388,9 @@ def score_content(
             label="OpenAI CI scoring",
         )
     except Exception as exc:
-        logger.exception("OpenAI scoring call failed")
-        return _error_result(f"OpenAI API error: {exc}")
+        error = provider_error_text(exc)
+        logger.error("OpenAI scoring call failed: %s", error)
+        return _error_result(f"OpenAI API error: {error}")
 
     elapsed = round(time.monotonic() - t0, 2)
     logger.info("Scoring completed in %.2fs", elapsed)
@@ -381,6 +407,8 @@ def score_content(
             "Failed to parse JSON from scoring response",
             raw_response=raw_content,
         )
+
+    parsed = _known_fields(parsed)
 
     # --- Validate component scores independently ---
     extracted = _validate_and_extract_scores(parsed)
@@ -405,15 +433,15 @@ def score_content(
 
     return {
         "page_type": extracted["page_type"],
-        "scope": parsed.get("scope", ""),
-        "sufficiency": parsed.get("sufficiency", {}),
-        "freshness": parsed.get("freshness", {}),
-        "trend_scores": parsed.get("trend_scores", []),
+        "scope": parsed["scope"],
+        "sufficiency": parsed["sufficiency"],
+        "freshness": parsed["freshness"],
+        "trend_scores": parsed["trend_scores"],
         "overall_score": overall["overall_score"],
         "overall_band": overall["overall_band"],
         "overall_score_note": overall["overall_score_note"],
-        "top_recommendations": parsed.get("top_recommendations", []),
-        "top_recommendation_labels": parsed.get("top_recommendation_labels", []),
+        "top_recommendations": parsed["top_recommendations"],
+        "top_recommendation_labels": parsed["top_recommendation_labels"],
         "model": model,
         "tokens_used": tokens_used,
         "elapsed_seconds": elapsed,
@@ -427,11 +455,57 @@ def score_content(
 # Helpers (same pattern as trends_service.py)
 # ---------------------------------------------------------------------------
 
+def _known_fields(parsed: Dict[str, Any]) -> Dict[str, Any]:
+    """The parts of an answer that the prompt asks for, in the expected types.
+
+    Whatever else the model adds is dropped. A page can talk the model into
+    writing anything, and the result goes to users and to their agents.
+    """
+    recommendations = parsed.get("top_recommendations")
+    return {
+        "page_type": "other",
+        "scope": "",
+        **_pick(parsed, {"page_type": 40, "scope": _MAX_PROSE_CHARS}),
+        "sufficiency": _pick(parsed.get("sufficiency"), _SUFFICIENCY_FIELDS),
+        "freshness": _pick(parsed.get("freshness"), _FRESHNESS_FIELDS),
+        "trend_scores": _known_trend_scores(parsed.get("trend_scores")),
+        "top_recommendations": [
+            item
+            for item in (recommendations if isinstance(recommendations, list) else [])
+            if isinstance(item, str)
+        ][:MAX_RECOMMENDATIONS],
+        "top_recommendation_labels": parsed.get("top_recommendation_labels"),
+    }
+
+
+def _known_trend_scores(value: Any) -> List[Dict[str, Any]]:
+    return [
+        _pick(item, _TREND_SCORE_FIELDS)
+        for item in (value if isinstance(value, list) else [])[:MAX_TRENDS]
+        if isinstance(item, dict)
+    ]
+
+
+def _pick(value: Any, fields: Mapping[str, Optional[int]]) -> Dict[str, Any]:
+    """The listed fields that value has: texts cut to size, scores from 0 to 100."""
+    picked: Dict[str, Any] = {}
+    if not isinstance(value, dict):
+        return picked
+    for field, max_chars in fields.items():
+        if max_chars is None:
+            score = _clamp(value.get(field))
+            if score is not None:
+                picked[field] = score
+        elif isinstance(value.get(field), str):
+            picked[field] = clip(value[field], max_chars)
+    return picked
+
+
 def _clamp(value: Any, lo: int = 0, hi: int = 100) -> Optional[int]:
     """Coerce *value* to an int in [lo, hi].  Return None if not numeric."""
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return max(lo, min(hi, n))
 
@@ -502,13 +576,13 @@ _USER_FACING_SCORE_LEAK_PATTERNS = [
 
 
 def _sanitize_score_leaks_in_text(value: str) -> str:
-    """Remove leaked internal score thresholds from user-facing prose."""
+    """Remove leaked internal score thresholds from user-facing prose, cut to size."""
     cleaned = value
     for pattern, replacement in _USER_FACING_SCORE_LEAK_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
     # Tidy duplicate spaces introduced by replacements.
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    return cleaned.strip()
+    return clip(cleaned.strip(), _MAX_PROSE_CHARS)
 
 
 def _sanitize_user_facing_score_text(parsed: Dict[str, Any]) -> Dict[str, Any]:
@@ -688,6 +762,6 @@ def _error_result(
         "error": message,
     }
     if raw_response is not None:
-        result["raw_response"] = raw_response
+        result["raw_response"] = clip(raw_response, MAX_RAW_RESPONSE_CHARS)
     return result
 

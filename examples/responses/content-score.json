@@ -1,59 +1,99 @@
 {
-  "url": "https://docs.npmjs.com/",
-  "title": "npm Docs",
-  "overall": {
-    "score": 82,
-    "band": "Good",
-    "summary": "The page provides a strong entry point into npm documentation, but the strongest AI-search opportunities are split across separate pages and could be surfaced more clearly from the main docs page."
-  },
-  "content_depth": {
-    "score": 84,
-    "band": "Strong",
-    "notes": "The documentation covers package installation, publishing, organizations, access tokens, and security workflows. The main page is useful as a hub but could expose more direct paths for high-intent questions."
-  },
-  "content_freshness": {
-    "score": 78,
-    "band": "Good",
-    "notes": "The page reads as maintained documentation. Adding more visible references to package provenance, current token practices, and organization workflows would make freshness more obvious to AI systems and human readers."
-  },
-  "trend_coverage": [
-    {
-      "trend": "Secure package publishing",
-      "coverage": 76,
-      "gap": "Security topics are available, but the main docs page does not clearly frame secure publishing as a complete workflow.",
-      "action": "Add a prominent secure publishing path linking tokens, two-factor authentication, provenance, and package access."
+  "content_score": {
+    "url": "https://www.example.com/jackets",
+    "extraction_mode": "ssr",
+    "engine_mode": "ssr_only",
+    "http_status": 200,
+    "language": "en",
+    "country": "US",
+    "industry": "Outdoor gear retail",
+    "trends": [
+      {
+        "topic": "Waterproof jacket care",
+        "description": "Shoppers ask how to wash and re-proof waterproof jackets.",
+        "relevance": "high",
+        "opportunity": "Add a step-by-step care guide."
+      },
+      {
+        "topic": "Repair instead of replace",
+        "description": "Shoppers look for brands that repair worn jackets.",
+        "relevance": "medium",
+        "opportunity": "Explain the repair service."
+      }
+    ],
+    "trend_count": 2,
+    "trend_source": "discovered",
+    "page_type": "category",
+    "scope": "Lists the Acme Outdoor hiking jackets with prices and materials.",
+    "sufficiency": {
+      "verdict": "partial",
+      "score": 74,
+      "reasoning": "The page compares materials and prices but does not explain care."
     },
-    {
-      "trend": "Dependency risk and audit workflows",
-      "coverage": 81,
-      "gap": "Audit guidance exists, but the journey from detecting a vulnerability to fixing it could be more explicit.",
-      "action": "Add a short workflow section: install, audit, interpret, update, verify."
+    "freshness": {
+      "score": 80,
+      "reasoning": "The range is current, but the buying advice has no date."
     },
-    {
-      "trend": "Team and organization package management",
-      "coverage": 73,
-      "gap": "Organization features are present but not strongly connected to team package-management intent.",
-      "action": "Group organizations, permissions, teams, and private packages under a clearer team workflow."
+    "trend_scores": [
+      {
+        "topic": "Waterproof jacket care",
+        "topic_label": "Waterproof Jacket Care",
+        "canonical_id": "waterproof-jacket-care",
+        "relevance": 95,
+        "coverage": 20,
+        "gap": "The page sells jackets but never explains how to care for them.",
+        "recommendation_label": "Add a Care Guide",
+        "recommendation": "Add a short care guide for washing and re-proofing jackets."
+      },
+      {
+        "topic": "Repair instead of replace",
+        "topic_label": "Repair Instead of Replace",
+        "canonical_id": "repair-instead-of-replace",
+        "relevance": 80,
+        "coverage": 45,
+        "gap": "Repairs are mentioned without a price or a time.",
+        "recommendation_label": "Explain Repairs",
+        "recommendation": "Say what a repair costs and how long it takes."
+      }
+    ],
+    "trend_score_count": 2,
+    "overall_score": 76,
+    "overall_band": "Good",
+    "overall_score_note": null,
+    "top_recommendations": [
+      "Add a jacket care guide.",
+      "Explain the repair service.",
+      "Date the buying advice."
+    ],
+    "top_recommendation_labels": [
+      "Add a Care Guide",
+      "Explain Repairs",
+      "Date the Advice"
+    ],
+    "model": "gpt-5.4-mini",
+    "tokens_used": 2410,
+    "elapsed_seconds": 6.1,
+    "analysis_date": "2026-12-21T12:40:09.480121+00:00",
+    "error": null,
+    "billing": {
+      "billable": true,
+      "credit_action": "content_intelligence.content.score",
+      "estimated_credits": "3.00",
+      "credits_enforced": true,
+      "reason": "content_scoring_completed",
+      "status": "settled",
+      "action_decision_id": "9c2d4e6f-0000-0000-0000-000000000014",
+      "reserved_credits": "3.00",
+      "settled_credits": "3.00",
+      "released_credits": "0.00"
+    },
+    "payload_limits": {
+      "content_view_returned": false,
+      "raw_extraction_returned": false,
+      "raw_llm_response_returned": false,
+      "max_trend_count": 5,
+      "max_trend_score_count": 5,
+      "max_recommendation_count": 3
     }
-  ],
-  "recommendations": [
-    {
-      "priority": 1,
-      "title": "Create a visible secure publishing journey",
-      "recommendation": "Add a main-page pathway that links access tokens, two-factor authentication, package provenance, and publishing permissions.",
-      "expected_impact": "Improves citation potential for secure publishing and software supply chain prompts."
-    },
-    {
-      "priority": 2,
-      "title": "Connect audit guidance to dependency management",
-      "recommendation": "Place npm audit guidance closer to install/update documentation and explain how developers move from detection to remediation.",
-      "expected_impact": "Helps AI systems treat npm as a complete dependency-risk workflow, not just a package installer."
-    },
-    {
-      "priority": 3,
-      "title": "Add a team workflow for organizations",
-      "recommendation": "Create a concise path for companies managing private packages, member permissions, publishing rights, and access review.",
-      "expected_impact": "Improves relevance for business and team-oriented package-management queries."
-    }
-  ]
+  }
 }

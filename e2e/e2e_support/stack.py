@@ -1,50 +1,32 @@
-"""HTTP helpers for the full app tests: Supabase Auth and PostgREST, and the engine.
+"""Helpers for the full app tests: the admin command, the HTTP API and the MCP server.
 
-Every endpoint, header and field used here comes from the code that serves it:
+Accounts, API keys and MCP tokens come from manage.py on the server, the way the
+owner of an instance makes them. Everything else goes through the engine API
+(apps/engine/engine_service.py) with "Authorization: Bearer <API key>" and through
+the MCP server with an MCP token.
 
-- Supabase Auth (GoTrue) behind the local stack's gateway: /auth/v1/admin/users,
-  /auth/v1/token?grant_type=password, /auth/v1/signup, /auth/v1/health. The
-  gateway wants the key in the apikey header; JWT keys also go in Authorization.
-- PostgREST: /rest/v1/<table>, with the user's access token so row level
-  security applies, exactly like the console (apps/console/src/App.vue inserts
-  saved tests this way).
-- The engine: apps/engine/engine_service.py. Signed-in users and API keys both
-  authenticate with "Authorization: Bearer ..." (_require_public_api_auth).
-
-Failures raise AssertionError with masked text, so a response body that echoes
-a token never reaches the report unmasked.
+Failures raise AssertionError with masked text, so output that contains a key or
+token never reaches the report unmasked.
 """
 
 from __future__ import annotations
 
+import re
+import subprocess
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
 import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 from e2e_support import redaction
 from e2e_support.checks import credit_amount
-
-
-def looks_like_jwt(value: str) -> bool:
-    return value.count(".") == 2 and value.startswith("eyJ")
-
-
-def supabase_headers(key: str, token: str | None = None) -> dict[str, str]:
-    """Headers for the Supabase gateway: the project key, plus a bearer token.
-
-    Legacy JWT keys work as the bearer too. The newer sb_publishable_ and
-    sb_secret_ keys are not JWTs, so they only go in apikey.
-    """
-
-    headers = {"apikey": key}
-    bearer = token or (key if looks_like_jwt(key) else None)
-    if bearer:
-        headers["Authorization"] = f"Bearer {bearer}"
-    return headers
+from e2e_support.settings import REPO_ROOT
 
 
 def bearer(token: str) -> dict[str, str]:
@@ -160,59 +142,89 @@ def poll_run(
         time.sleep(interval)
 
 
-@dataclass
+# The admin command --------------------------------------------------------------
+
+READ_SCOPES = ("runs:read", "tests:read")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SECRET = re.compile(r"\bsw_(?:api|mcp)_live_[A-Za-z0-9_-]{20,}")
+
+
+class Admin:
+    """Runs manage.py on the server. Keys and tokens it prints are masked from then on."""
+
+    def __init__(self, command: Sequence[str]) -> None:
+        self.command = list(command)
+
+    def _run(self, arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        done = subprocess.run(
+            [*self.command, *arguments], capture_output=True, text=True, timeout=180, cwd=str(REPO_ROOT), check=False
+        )
+        redaction.register_all(SECRET.findall(done.stdout))
+        return done
+
+    def available(self) -> tuple[bool, str]:
+        try:
+            done = self._run(["status"])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, type(exc).__name__
+        return done.returncode == 0, redaction.mask(done.stderr or done.stdout)[-300:].strip()
+
+    def run(self, *arguments: str, expect: int = 0) -> str:
+        """What the command printed. Fails when it ends with another exit code."""
+
+        done = self._run(arguments)
+        output = done.stdout + done.stderr
+        if done.returncode != expect:
+            raise AssertionError(
+                f"manage.py {' '.join(arguments)} exited with {done.returncode}, expected {expect}: "
+                f"{redaction.mask(output)[-1200:]}"
+            )
+        return output
+
+    def create_account(self, email: str, credits: str) -> str:
+        return UUID.search(self.run("accounts", "create", "--email", email, "--credits", credits))[0]
+
+    def create_credential(self, kind: str, account: str, name: str, *options: str) -> Credential:
+        """A new API key (kind "keys") or MCP token (kind "tokens")."""
+
+        secret = SECRET.search(self.run(kind, "create", "--account", account, "--name", name, *options))[0]
+        return Credential(id=UUID.search(self.row(kind, name))[0], name=name, secret=secret)
+
+    def row(self, kind: str, name: str) -> str:
+        """The line of one key or token in the list."""
+
+        rows = [line for line in self.run(kind, "list").splitlines() if f" {name} " in line]
+        if len(rows) != 1:
+            raise AssertionError(f"manage.py {kind} list has {len(rows)} lines for {name}")
+        return rows[0]
+
+
+@dataclass(frozen=True)
+class Credential:
+    id: str
+    name: str
+    secret: str
+
+
+@dataclass(frozen=True)
 class Account:
     user_id: str
     email: str
-    password: str
-    access_token: str
-    created_with: str  # "admin" or "signup"
+    credits: Decimal
 
 
-# The scopes the console requests when "Allow actions" is on
-# (apps/console/src/components/access/ApiAccessPanel.vue and McpAccessPanel.vue).
-READ_SCOPES = ["tests:read", "runs:read"]
-ACTION_SCOPES = [
-    "visibility:runs:create",
-    "content_intelligence:runs:create",
-    "pages:content:serialize",
-    "visibility:prompts:suggest",
-    "content_intelligence:trends:discover",
-    "content_intelligence:content:score",
-]
-API_KEYS_PATH = "/v1/api/keys"
-MCP_TOKENS_PATH = "/v1/mcp/tokens"
+# The MCP server -----------------------------------------------------------------
 
 
-@dataclass
-class Credential:
-    id: str
-    secret: str
-    record: dict[str, Any]
+@asynccontextmanager
+async def mcp_session(mcp_url: str, token: str) -> AsyncIterator[ClientSession]:
+    """A session of the official MCP client over HTTP, with a bearer token."""
 
-
-def create_credential(engine: Http, account: Account, path: str, name: str, scopes: list[str]) -> Credential:
-    """Create an API key or an MCP token as the signed-in user, like the console does.
-
-    engine_service.py: create_api_key returns {key, key_record} and
-    create_mcp_token returns {token, token_record}. The raw value is shown once.
-    """
-
-    body: dict[str, Any] = {"name": name, "scopes": scopes}
-    if path == API_KEYS_PATH:
-        body["expires_at"] = None
-    data = engine.json("POST", path, headers=bearer(account.access_token), json=body)
-    secret_field, record_field = ("key", "key_record") if path == API_KEYS_PATH else ("token", "token_record")
-    secret = str(data.get(secret_field) or "")
-    redaction.register(secret)
-    record = data.get(record_field) or {}
-    return Credential(id=str(record.get("id") or ""), secret=secret, record=record)
-
-
-def revoke_credential(engine: Http, account: Account, path: str, credential_id: str) -> None:
-    """POST /v1/api/keys/{id}/revoke or /v1/mcp/tokens/{id}/revoke as the owner."""
-
-    engine.request("POST", f"{path}/{credential_id}/revoke", headers=bearer(account.access_token))
+    timeout = httpx.Timeout(60, read=300)
+    async with httpx.AsyncClient(headers=bearer(token), timeout=timeout, follow_redirects=True) as http:
+        async with streamable_http_client(mcp_url, http_client=http) as (read, write, _session_id):
+            async with ClientSession(read, write) as session:
+                yield session
 
 
 def available_credits(engine: Http, token: str) -> Decimal:

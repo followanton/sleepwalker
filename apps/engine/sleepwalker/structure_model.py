@@ -51,7 +51,7 @@ class LegacyStructureModel:
         """
         Organize SSR data with legacy grouped structure.
         Sections: # Meta Information, # Headings, # Internationalization,
-        # Scripts, # Social Media, # Links, # Images, # Structured Data, # Content
+        # Scripts, # Social Media, # Links, # Images, # Content
         """
         organized = {}
 
@@ -147,10 +147,7 @@ class LegacyStructureModel:
         # 7. # Images
         organized["# Images"] = {"images": links_data.get("img", [])}
 
-        # 8. # Structured Data (JSON-LD, Microdata, RDFa, etc.)
-        organized["# Structured Data"] = raw_data.get("structured_data", {})
-
-        # 9. # Content (body text and word count)
+        # 8. # Content (body text and word count)
         organized["# Content"] = raw_data.get("body_text", {})
 
         return organized

@@ -8,6 +8,7 @@ import re
 import time
 
 from .helpers import USER_AGENT
+from .extractors.limits import MAX_HTML_CHARS
 from .extractors.normalize import _clean_robots_value
 from .url_safety import UnsafeURL, validate_public_http_url
 from .http_transport import fetch_deadline, public_http_opener
@@ -31,8 +32,11 @@ _STATIC_ACCEPT_ENCODING = _build_accept_encoding()
 # The wall clock is one absolute limit for the whole fetch (connect, TLS,
 # redirects, headers and body): see fetch_deadline in http_transport.py. The
 # body is read a little at a time, so the limit is also checked between reads.
-_MAX_FETCH_BYTES = 8 * 1024 * 1024
-_MAX_DECODED_BYTES = 24 * 1024 * 1024
+# The extractors read no more than MAX_HTML_CHARS (see there for the reason).
+# Reading more than that from the wire would not help: compressed pages only
+# get larger when they are unpacked.
+_MAX_FETCH_BYTES = MAX_HTML_CHARS
+_MAX_DECODED_BYTES = MAX_HTML_CHARS
 _FETCH_CHUNK_BYTES = 64 * 1024
 _READ_CHUNK_BYTES = 16 * 1024
 # Shortest time limit a caller can ask fetch_ssr_html for, in seconds.

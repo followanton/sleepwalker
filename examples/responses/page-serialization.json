@@ -1,55 +1,29 @@
 {
-  "url": "https://docs.npmjs.com/",
-  "final_url": "https://docs.npmjs.com/",
-  "title": "npm Docs",
-  "description": "Documentation for the npm registry, CLI, package publishing, package management, access control, and organization workflows.",
-  "language": "en",
-  "content_type": "text/html",
-  "content": {
-    "format": "markdown",
-    "title": "npm Docs",
-    "meta_description": "Documentation for the npm registry, CLI, package publishing, package management, access control, and organization workflows.",
-    "headings": [
-      {
-        "level": 1,
-        "text": "npm Docs"
-      },
-      {
-        "level": 2,
-        "text": "Getting started"
-      },
-      {
-        "level": 2,
-        "text": "Packages and modules"
-      },
-      {
-        "level": 2,
-        "text": "Organizations"
-      },
-      {
-        "level": 2,
-        "text": "Security"
-      }
-    ],
-    "content_view": "# npm Docs\n\nDocumentation for using npm as a package manager, registry, and publishing workflow.\n\n## Getting started\n\nnpm helps JavaScript developers install packages, manage dependencies, publish projects, and automate package scripts.\n\n## Packages and modules\n\nThe documentation explains how packages are named, versioned, installed, updated, deprecated, and published to the npm registry.\n\n## Organizations\n\nTeams can use npm organizations to manage members, packages, permissions, access control, and publishing workflows.\n\n## Security\n\nThe docs cover access tokens, two-factor authentication, package provenance, audit reports, and account protection.\n\n## Common tasks\n\n- Install a package\n- Create a package.json file\n- Publish a package\n- Manage access tokens\n- Configure organizations\n- Run npm audit\n"
-  },
-  "links": [
-    {
-      "text": "npm CLI",
-      "url": "https://docs.npmjs.com/cli"
+  "serialization": {
+    "url": "https://www.example.com/jackets",
+    "extraction_mode": "ssr",
+    "engine_mode": "ssr_only",
+    "http_status": 200,
+    "content_view": "## Page: Hiking jackets | Acme Outdoor\nURL: https://www.example.com/jackets\nDescription: Waterproof hiking jackets for wet trails.\n\n### Headings\n- H1: Hiking jackets\n- H2: Ridge jacket\n- H2: Repairs\n\n### Body Content (35 words)\n- Hiking jackets\n- Our jackets keep you dry on long, wet days.\n- Ridge jacket\n- Three-layer fabric with taped seams. It weighs 390 grams and costs 249 dollars.\n- Repairs\n- We repair worn jackets in our own workshop.\n\n### Page Links (2 total, 2 unique anchors shown)\n- Home\n- Tents\n\n### Images (1 total, 1 unique alts shown)\n- Ridge jacket in blue\n\n### Open Graph (differs from meta)\nOG Title: Hiking jackets\n",
+    "content_view_offset": 0,
+    "content_view_chars": 636,
+    "content_view_truncated": false,
+    "next_offset": null,
+    "billing": {
+      "billable": true,
+      "credit_action": "pages.content.serialize",
+      "estimated_credits": "1.00",
+      "credits_enforced": true,
+      "reason": "content_serialization_completed",
+      "status": "settled",
+      "action_decision_id": "9c2d4e6f-0000-0000-0000-000000000011",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "released_credits": "0.00"
     },
-    {
-      "text": "Creating and publishing packages",
-      "url": "https://docs.npmjs.com/packages-and-modules/contributing-packages-to-the-registry"
-    },
-    {
-      "text": "Access tokens",
-      "url": "https://docs.npmjs.com/creating-and-viewing-access-tokens"
+    "payload_limits": {
+      "raw_extraction_returned": false,
+      "max_chars": 4000
     }
-  ],
-  "summary": {
-    "word_count": 96,
-    "heading_count": 5,
-    "link_count": 3
   }
 }

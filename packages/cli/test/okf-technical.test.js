@@ -1,13 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { parseAttrs } from "../src/html.js";
 import {
   TECHNICAL_CAPS,
-  extractJsonLd,
   extractTechnical,
   fence,
-  maskInertHtml,
-  parseAttrs,
   renderTechnicalBody,
   technicalDescription,
   technicalTitle,
@@ -65,9 +63,10 @@ test("quote-aware tag scan survives '>' inside attribute values", () => {
   assert.equal(description.content, "Home > Products > Detail");
 });
 
-test("masking: commented-out and script-embedded tags are never reported as live", () => {
+test("commented-out and script-embedded tags are never reported as live", () => {
   const html = `<html><head>
   <!-- <meta name="robots" content="noindex"> -->
+  <!--[if lt IE 9]><script src="/old.js"></script><![endif]-->
   <script>document.write('<meta name="robots" content="noindex">');</script>
   <template><h1>Template heading</h1></template>
   <meta name="robots" content="index">
@@ -84,12 +83,12 @@ test("masking: commented-out and script-embedded tags are never reported as live
   );
   assert.equal(data.titles.length, 0); // the only <title> is inside <svg>
   assert.equal(data.links.total, 0); // the only <a> is inside <svg>
+  assert.equal(data.scripts.headTotal, 1); // the other one is commented out
 });
 
-test("masking: an unclosed script hides the rest of the document", () => {
-  const masked = maskInertHtml(`<p>before</p><script>var x = "<h1>fake</h1>"`);
-  assert.match(masked, /before/);
-  assert.doesNotMatch(masked, /fake/);
+test("an unclosed script hides the rest of the document", () => {
+  const data = extract(`<h1>before</h1><script>var x = "<h1>fake</h1>"`);
+  assert.deepEqual(data.headings, [{ level: 1, text: "before" }]);
 });
 
 test("noscript content stays visible", () => {
@@ -160,8 +159,7 @@ test("JSON-LD: comment and CDATA wrappers are stripped before parsing", () => {
   {"@type":"C"}
   //]]></script>
   </head><body></body></html>`;
-  const notes = [];
-  const { items, invalidCount } = extractJsonLd(html, notes);
+  const { items, invalidCount } = extract(html).jsonLd;
   assert.equal(invalidCount, 0);
   assert.deepEqual(
     items.map((i) => JSON.parse(i.compact)["@type"]),
@@ -171,8 +169,7 @@ test("JSON-LD: comment and CDATA wrappers are stripped before parsing", () => {
 
 test("JSON-LD: invalid JSON is flagged with a capped excerpt, never re-emitted raw", () => {
   const html = `<html><head><script type="application/ld+json">{"broken": </script></head><body></body></html>`;
-  const notes = [];
-  const { items, invalidCount } = extractJsonLd(html, notes);
+  const { jsonLd: { items, invalidCount }, notes } = extract(html);
   assert.equal(invalidCount, 1);
   assert.equal(items[0].valid, false);
   assert.ok(items[0].excerpt.length <= TECHNICAL_CAPS.jsonLdInvalidExcerpt);
@@ -183,7 +180,7 @@ test("JSON-LD: pathologically deep nesting does not crash", () => {
   const depth = 200000;
   const deep = "[".repeat(depth) + "]".repeat(depth);
   const html = `<html><head><script type="application/ld+json">${deep}</script></head><body></body></html>`;
-  const { items } = extractJsonLd(html, []);
+  const { items } = extract(html).jsonLd;
   assert.equal(items.length, 1);
   // Depending on the runtime this lands in the invalid path (parse or
   // re-serialize failure) or parses fine; either way the CLI must survive.

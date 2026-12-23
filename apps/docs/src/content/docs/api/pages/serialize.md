@@ -3,9 +3,9 @@ title: Serialize content
 description: Extract a URL into Sleepwalker's normalized page content for agents, integrations, and downstream workflows.
 ---
 
-Extracts one URL into Sleepwalker's normalized page content view.
+Reads one page and returns its content as normalized text.
 
-Use this when an agent or integration needs the cleaned page content only, not prompt suggestions, trend discovery, scoring, or a saved run.
+Use this when an agent or a script needs only the content of a page, without prompts, trends or a score.
 
 ## Endpoint
 
@@ -31,9 +31,9 @@ pages:content:serialize
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `url` | string | Yes | Page URL to serialize. |
-| `extraction_mode` | string | No | Accepts `ssr`, `csr`, or `full`. The current one-off endpoint always executes static SSR extraction; the other values remain accepted for compatibility. Defaults to `ssr`. |
+| `extraction_mode` | string | No | You can leave this out. `ssr`, `csr` and `full` are accepted, but Sleepwalker always reads the HTML that the server sends and does not run JavaScript. |
 | `max_chars` | integer | No | Maximum returned content characters. 1 to 25,000. Defaults to 12,000. |
-| `offset` | integer | No | Character offset for paginating long content. Defaults to 0. |
+| `offset` | integer | No | Character to start from, to read long content in parts. Defaults to 0. |
 
 ## Example request
 
@@ -95,6 +95,8 @@ console.log(data);
 {
   "serialization": {
     "url": "https://www.example.com",
+    "extraction_mode": "ssr",
+    "engine_mode": "ssr_only",
     "http_status": 200,
     "content_view": "## Page: Acme Outdoor | Hiking and camping gear\nURL: https://www.example.com\nDescription: ...",
     "content_view_offset": 0,
@@ -125,14 +127,16 @@ console.log(data);
 
 | Field | Type | Description |
 |---|---|---|
-| `serialization.content_view` | string | Normalized text representation of title, metadata, headings, body copy, and relevant page sections. |
-| `serialization.content_view_truncated` | boolean | Whether more content is available beyond `max_chars`. |
-| `serialization.next_offset` | integer or null | Use this value as `offset` to fetch the next slice. |
+| `serialization.content_view` | string | The content as Markdown: title, description, headings, body text, link texts and image descriptions. See [Page serialization](../../workflows/serialization.md#what-it-extracts). |
+| `serialization.content_view_chars` | integer | Length of the whole content, not only of this part. |
+| `serialization.content_view_truncated` | boolean | Whether there is more content after this part. |
+| `serialization.next_offset` | integer or null | Send this value as `offset` to read the next part. |
 | `serialization.billing` | object | Whether the response is billable, its credit cost and, when credit enforcement is on, the reservation status. |
 
-## Pagination example
+## Read long content in parts
 
-If `content_view_truncated` is `true`, request the next slice:
+If `content_view_truncated` is `true`, request the next part. Every part is a
+request of its own and costs 1 credit:
 
 ```bash
 curl -s http://localhost:8000/v1/pages/content/serialize \
@@ -147,12 +151,14 @@ curl -s http://localhost:8000/v1/pages/content/serialize \
 
 ## Credits
 
-A successful page serialization costs 1 credit. Failed validation, blocked
-pages and unsupported pages return `billing.billable: false` and cost nothing.
+A successful page serialization costs 1 credit. If the page is blocked or has
+no readable content, the response has `billing.billable: false` and costs
+nothing. See
+[Pages that cannot be analyzed](../../reference/errors.md#pages-that-cannot-be-analyzed).
 
 The engine reserves the credits before it fetches the page, returns `402`
 when the balance is too low, and settles or releases the reservation when the
-work ends. An instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
+work ends. An engine with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
 skips the balance check and only reports the estimate, with
 `credits_enforced: false`. See
 [Credits](../../self-hosting/credits.md#enforcement).
@@ -163,9 +169,9 @@ skips the balance check and only reports the estimate, with
 |---|---|
 | `400` | Invalid URL or unsupported `extraction_mode`. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. |
-| `403` | API key is missing `pages:content:serialize`. |
-| `422` | `url` is missing, or `max_chars`/`offset` has the wrong type or falls outside its declared bound. |
-| `503` | Credit storage is temporarily unavailable. Try again shortly. |
+| `402` | `insufficient_credits`: the balance does not cover the action. |
+| `403` | API key is missing `pages:content:serialize`, or page actions are turned off (`ENABLE_TOOLBOX_ACTION_ENDPOINTS=false`). |
+| `422` | `url` is missing, or `max_chars` or `offset` has the wrong type or is out of range. |
+| `429` | `too_many_active_actions`: the account already has three page actions in progress. |
 
-Extraction failures and API-key rate limits are documented in [Errors](../../reference/errors.md).
+Page failures, API-key rate limits and temporary server errors are documented in [Errors](../../reference/errors.md).

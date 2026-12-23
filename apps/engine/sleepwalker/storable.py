@@ -3,8 +3,8 @@ Storable text  (storable.py)
 
 Two characters cannot be saved. Postgres rejects NUL in text and jsonb, and a
 lone UTF-16 surrogate (half of an emoji pair, which JSON can still carry as an
-escape such as "\\ud83d") cannot be encoded as UTF-8, so Supabase, SQLite and
-the API's JSON responses all fail on it.
+escape such as "\\ud83d") cannot be encoded as UTF-8, so PostgreSQL, SQLite
+and the API's JSON responses all fail on it.
 
 AI answers, citations, error messages and page content come from outside
 Sleepwalker. One such character used to stop a result from being saved: a

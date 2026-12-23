@@ -2,12 +2,12 @@
 
 Two layers:
 
-- Known values. Provider keys, Supabase keys, shared secrets and the
-  credentials the stack tests create (passwords, access tokens, API keys, MCP
-  tokens) are registered here as soon as the suite reads or creates them.
+- Known values. Provider keys, shared secrets and the API keys and MCP tokens
+  the stack tests create are registered here as soon as the suite reads or
+  creates them.
 - Key-like patterns. Anything that looks like a provider key, a Sleepwalker
-  key or token, a JWT or a long hex secret is masked even when it was never
-  registered.
+  key or token, a password in an address or a long hex secret is masked even
+  when it was never registered.
 
 mask() applies both. conftest.py runs every test report through it, and the
 helpers use it for assertion messages and for server logs they print.
@@ -34,9 +34,9 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"),
     # Sleepwalker API keys and MCP tokens.
     re.compile(r"\bsw_(?:api|mcp)_live_[A-Za-z0-9_\-]{4,}"),
-    # Supabase publishable and secret keys.
-    re.compile(r"\bsb_(?:secret|publishable)_[A-Za-z0-9_\-]{8,}"),
-    # JSON Web Tokens, such as Supabase access tokens and the anon and service role keys.
+    # The password in an address such as postgresql://user:password@host.
+    re.compile(r"(\b[a-z][a-z0-9+.\-]*://[^\s:/@]*:)[^\s/@]+(?=@)"),
+    # JSON Web Tokens.
     re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
     # Shared secrets made with "openssl rand -hex 32", and other long hex strings.
     re.compile(r"\b[0-9a-fA-F]{40,}\b"),
@@ -55,7 +55,7 @@ _PATTERNS: tuple[re.Pattern[str], ...] = (
 # ellipsis is checked with the token-like text on either side of it.
 _ELLIPSIS = re.compile(r"\.\.\.|…")
 _FRAGMENT_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.:/+=~")
-_KEY_PREFIX = re.compile(r"\b(?:sk-|pplx-|xai-|AIza|sw_api_live_|sw_mcp_live_|sb_secret_|sb_publishable_|eyJ)")
+_KEY_PREFIX = re.compile(r"\b(?:sk-|pplx-|xai-|AIza|sw_api_live_|sw_mcp_live_|eyJ)")
 _MIN_FRAGMENT = 4
 _MAX_FRAGMENT = 96
 

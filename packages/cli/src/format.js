@@ -104,15 +104,16 @@ export function printRunSummary(stdout, payload, type, theme = createTheme({ std
   ];
   rows.push(...billingRows(run, theme));
   if (run.skipped_probe_count) {
-    rows.push(["Skipped probes", theme.warning(run.skipped_probe_count)]);
+    const reason = run.skipped_reason === "insufficient_credits" ? " (not enough credits)" : "";
+    rows.push(["Skipped probes", theme.warning(`${run.skipped_probe_count}${reason}`)]);
   }
   printKeyValue(stdout, rows, theme);
   printNextCommands(stdout, options.nextCommands, theme);
 }
 
-export function printList(stdout, items, render) {
+export function printList(stdout, items, render, emptyText = "No records found.") {
   if (!items.length) {
-    stdout.write("No records found.\n");
+    stdout.write(`${emptyText}\n`);
     return;
   }
   for (const item of items) {

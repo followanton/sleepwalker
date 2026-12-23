@@ -1,15 +1,16 @@
 ---
 title: Workflows
-description: The main Sleepwalker workflows across AI Visibility, Content Intelligence and page serialization.
+description: What you can do with Sleepwalker, from AI Visibility and Content Intelligence to saved tests and page serialization.
 ---
 
-You can run every workflow from the console, MCP, the API and the CLI.
+You can use every workflow from an MCP client, the API and the CLI.
 
 | Workflow | Use it for |
 |---|---|
-| [AI Visibility](ai-visibility.md) | Test how AI platforms answer prompts about a target entity. |
-| [Content Intelligence](content-intelligence.md) | Score how well a page covers relevant content trends. |
-| [Page serialization](serialization.md) | Extract the normalized content view of a URL. |
+| [AI Visibility](ai-visibility.md) | See how AI platforms answer your prompts, and whether they name your brand or cite your page. |
+| [Content Intelligence](content-intelligence.md) | Score how well a page covers its topic and get recommendations. |
+| [Saved tests](saved-tests.md) | Repeat a check every day or every week and get an email when a result drops. |
+| [Page serialization](serialization.md) | Read the normalized content of a page. |
 
-The workflows share the same building blocks: actions, saved runs, statuses,
-credits and scoped access.
+The workflows share the same building blocks: runs, statuses, scopes and
+credits. See [Core concepts](../core-concepts.md).

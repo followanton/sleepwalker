@@ -22,11 +22,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       engine: ${{ steps.areas.outputs.engine }}
-      database: ${{ steps.areas.outputs.database }}
-      console: ${{ steps.areas.outputs.console }}
       docs: ${{ steps.areas.outputs.docs }}
       cli: ${{ steps.areas.outputs.cli }}
-      images: ${{ steps.areas.outputs.images }}
+      stack: ${{ steps.areas.outputs.stack }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,7 +48,9 @@ jobs:
             all=true
           else
             # The pull request checkout is a merge commit; its first parent is the base branch.
-            changed=$(git diff --name-only 'HEAD^1' HEAD)
+            # Renames are listed as a deletion and an addition, so both areas count as changed,
+            # and names with special characters are printed as they are.
+            changed=$(git -c core.quotePath=off diff --name-only --no-renames 'HEAD^1' HEAD)
             printf 'Changed files:\n%s\n' "$changed"
             if grep -qE '^\.github/workflows/' <<< "$changed"; then
               echo "Workflow files changed: every job runs."
@@ -65,12 +65,10 @@ jobs:
             echo "$1=$run" >> "$GITHUB_OUTPUT"
             echo "$1: $run"
           }
-          decide engine '^(apps/engine/|supabase/|mcp/tools\.json$)'
-          decide database '^(apps/engine/tests/db/|supabase/)'
-          decide console '^apps/console/'
+          decide engine '^(apps/engine/|deploy/compose/|scripts/setup-local-env\.sh$|mcp/tools\.json$)'
           decide docs '^apps/docs/'
           decide cli '^(packages/cli/|mcp/|scripts/generate-mcp-tools\.mjs$)'
-          decide images '^(apps/engine/|apps/console/|deploy/)'
+          decide stack '^(apps/engine/|packages/cli/|deploy/|e2e/|scripts/setup-local-env\.sh$)'
 
   secret-scan:
     name: Secret scan
@@ -139,14 +137,22 @@ jobs:
           for script in scripts/*.sh; do
             bash -n "$script"
           done
-          shellcheck scripts/*.sh
+          sh -n apps/engine/serve.sh
+          shellcheck scripts/*.sh apps/engine/serve.sh
 
       - name: Validate the Compose file
         run: |
           set -euo pipefail
-          cp deploy/compose/.env.example deploy/compose/.env
-          SCHEDULER_SECRET=ci-placeholder VISIBILITY_WORKER_SECRET=ci-placeholder VITE_SUPABASE_ANON_KEY=ci-placeholder \
-            docker compose -f deploy/compose/docker-compose.yml --profile mcp config --quiet
+          scripts/setup-local-env.sh > /dev/null
+          services() {
+            docker compose -f deploy/compose/docker-compose.yml config --quiet
+            docker compose -f deploy/compose/docker-compose.yml config --services | sort | xargs
+          }
+          test "$(services)" = "db engine mcp scheduler worker"
+          # With your own database, the db service stays off.
+          sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' deploy/compose/.env
+          test "$(services)" = "engine mcp scheduler worker"
+          rm deploy/compose/.env
 
   engine:
     name: Engine
@@ -154,7 +160,21 @@ jobs:
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The version Compose starts.
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     env:
+      TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
       UV_PYTHON: "3.12"
       UV_PYTHON_DOWNLOADS: never
     defaults:
@@ -187,20 +207,49 @@ jobs:
       - name: Run the tests
         run: uv run --no-sync pytest -q
 
+      - name: Talk to the MCP server over its real protocol
+        run: uv run --no-sync python -m tests.mcp_protocol_smoke
+
   database:
     name: Database
     needs: changes
-    if: needs.changes.outputs.database == 'true'
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: apps/engine/tests/db
+    # The oldest version Sleepwalker supports.
+    services:
+      postgres:
+        image: postgres:14-alpine@sha256:e7d9e6aac7fe3232f7661da103aebc0ce38b04105b46af5e9edd5ef6bc343f20
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@127.0.0.1:5432/postgres
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.11.32"
+          # SHA-256 of the uv 0.11.32 x86_64-unknown-linux-gnu archive.
+          checksum: "aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967"
 
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -209,45 +258,21 @@ jobs:
           cache: npm
           cache-dependency-path: apps/engine/tests/db/package-lock.json
 
-      - name: Install
-        run: npm ci --no-audit --no-fund
+      - name: Migrate and use the oldest supported version
+        working-directory: apps/engine
+        run: |
+          uv sync --frozen --all-extras
+          uv run --no-sync pytest -q tests/test_database.py tests/test_manage.py
 
-      - name: Run the database tests
-        run: npm test
-
-  console:
-    name: Console
-    needs: changes
-    if: needs.changes.outputs.console == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: apps/console
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/console/package-lock.json
-
-      - name: Install
-        run: npm ci --no-audit --no-fund
-
-      - name: Unit tests
-        run: npx --no-install vitest run
-
-      - name: Type check
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
+      - name: Test the database functions
+        # Brings its own PostgreSQL. With the engine's Python it also runs the
+        # engine, the worker and the scheduler on that database.
+        working-directory: apps/engine/tests/db
+        env:
+          SW_TEST_PYTHON: ${{ github.workspace }}/apps/engine/.venv/bin/python
+        run: |
+          npm ci
+          npm test
 
   docs:
     name: Docs
@@ -315,26 +340,73 @@ jobs:
         working-directory: packages/cli
         run: npm pack --dry-run
 
-  images:
-    name: Image (${{ matrix.app }})
+  # The README quickstart, then the free part of the end-to-end tests. No provider
+  # is called: the key only makes the engine offer its platform.
+  stack:
+    name: Full app
     needs: changes
-    if: needs.changes.outputs.images == 'true'
-    runs-on: ubuntu-latest
+    if: needs.changes.outputs.stack == 'true'
+    # This image has an older Docker Compose (2.38) than ubuntu-latest, as many servers do.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        app: [engine, console]
+    env:
+      UV_PYTHON: "3.12"
+      UV_PYTHON_DOWNLOADS: never
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build the image without pushing
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.11.32"
+          # SHA-256 of the uv 0.11.32 x86_64-unknown-linux-gnu archive.
+          checksum: "aab924fd522efd06f1c5f3b93a243864fc453132c94b2dc49f1371b528a4b967"
+
+      - name: Set up Node for the CLI tests
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install the test dependencies from the lockfile
+        run: uv sync --project apps/engine --frozen
+
+      - name: Create the environment file
+        run: |
+          scripts/setup-local-env.sh
+          echo "OPENAI_API_KEY=not-a-real-key" >> deploy/compose/.env
+
+      - name: Start Sleepwalker
+        run: docker compose -f deploy/compose/docker-compose.yml up -d --build --wait --wait-timeout 300
+
+      - name: Run the tests that call no provider
         env:
-          APP: ${{ matrix.app }}
-        run: docker build --progress=plain --file "apps/$APP/Dockerfile" --tag "sleepwalker-$APP:ci" "apps/$APP"
+          SLEEPWALKER_E2E_STRICT: "1"
+          SLEEPWALKER_E2E_STACK_ENV_FILE: deploy/compose/.env
+        run: uv run --project apps/engine --frozen pytest e2e -m "stack and not providers"
+
+      - name: Restart with the same database
+        # The tables are up to date, and the accounts of the tests are still there.
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose/docker-compose.yml down
+          docker compose -f deploy/compose/docker-compose.yml up -d --wait --wait-timeout 300
+          docker compose -f deploy/compose/docker-compose.yml exec -T engine python manage.py status | tee "$RUNNER_TEMP/status.txt"
+          grep -qE '^Accounts +[1-9]' "$RUNNER_TEMP/status.txt"
+
+      - name: Show the service logs, masked
+        if: failure()
+        run: |
+          docker compose -f deploy/compose/docker-compose.yml ps --all
+          docker compose -f deploy/compose/docker-compose.yml logs --no-color --tail 200 > "$RUNNER_TEMP/compose.log" 2>&1
+          python3 e2e/redact_logs.py --env-file deploy/compose/.env --show "$RUNNER_TEMP/compose.log"
 
   # The one check to require in branch rules. Skipped jobs count as passed.
   ci-result:
@@ -347,10 +419,9 @@ jobs:
       - repo-checks
       - engine
       - database
-      - console
       - docs
       - cli
-      - images
+      - stack
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

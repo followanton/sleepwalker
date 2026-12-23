@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -238,18 +239,13 @@ def load_settings(environ: Mapping[str, str] | None = None) -> E2ESettings:
 
 # Full app ---------------------------------------------------------------------
 
-# Names read from SLEEPWALKER_E2E_STACK_ENV_FILE (deploy/compose/.env). The
-# browser-facing VITE_* addresses are used because the tests run on the host,
-# where the container addresses (host.docker.internal, engine:8000) do not resolve.
-_STACK_FILE_NAMES = (
-    "VITE_SUPABASE_URL",
-    "VITE_SUPABASE_ANON_KEY",
-    "VITE_ENGINE_API_URL",
-    "VITE_MCP_SERVER_URL",
-    "MCP_PUBLIC_BASE_URL",
-    "SUPABASE_ANON_KEY",
-    "SUPABASE_SERVICE_ROLE_KEY",
-    "SCHEDULER_SECRET",
+# Names read from SLEEPWALKER_E2E_STACK_ENV_FILE (deploy/compose/.env).
+_STACK_FILE_NAMES = ("MCP_PUBLIC_BASE_URL", "SCHEDULER_SECRET")
+
+# How the owner of a Compose stack runs manage.py (README quickstart).
+DEFAULT_MANAGE = (
+    "docker", "compose", "-f", str(REPO_ROOT / "deploy" / "compose" / "docker-compose.yml"),
+    "exec", "-T", "engine", "python", "manage.py",
 )
 
 
@@ -257,21 +253,9 @@ _STACK_FILE_NAMES = (
 class StackSettings:
     engine_url: str
     mcp_url: str
-    console_url: str
-    supabase_url: str
-    anon_key: str
-    service_role_key: str
     scheduler_secret: str
-    # What the console's config.js should contain, when known.
-    expected_console: Mapping[str, str] = field(default_factory=dict)
-
-    def missing(self) -> list[str]:
-        names = {
-            "SLEEPWALKER_E2E_SUPABASE_ANON_KEY": self.anon_key,
-            "SLEEPWALKER_E2E_SUPABASE_SERVICE_ROLE_KEY": self.service_role_key,
-            "SLEEPWALKER_E2E_SCHEDULER_SECRET": self.scheduler_secret,
-        }
-        return [name for name, value in names.items() if not value]
+    # The admin command on the server, for example "python manage.py".
+    manage: tuple[str, ...]
 
 
 def _url(value: str) -> str:
@@ -288,33 +272,19 @@ def load_stack_settings(environ: Mapping[str, str] | None = None) -> StackSettin
         except OSError as exc:
             raise SettingsError(f"{STACK_ENV_FILE_VARIABLE} could not be read: {type(exc).__name__}") from None
 
-    def pick(env_name: str, *file_names: str, default: str = "") -> str:
-        value = (env.get(env_name) or "").strip()
-        if value:
-            return value
-        for name in file_names:
-            if from_file.get(name, "").strip():
-                return from_file[name].strip()
-        return default
+    def pick(env_name: str, default: str) -> str:
+        return (env.get(env_name) or "").strip() or default
 
-    mcp_base = from_file.get("MCP_PUBLIC_BASE_URL", "").strip()
+    mcp_base = _url(from_file.get("MCP_PUBLIC_BASE_URL", "")) or "http://localhost:8002"
+    try:
+        manage = tuple(shlex.split(env.get("SLEEPWALKER_E2E_MANAGE") or ""))
+    except ValueError:
+        raise SettingsError("SLEEPWALKER_E2E_MANAGE is not a valid command line") from None
     settings = StackSettings(
-        engine_url=_url(pick("SLEEPWALKER_E2E_ENGINE_URL", "VITE_ENGINE_API_URL", default="http://localhost:8000")),
-        mcp_url=_url(
-            (env.get("SLEEPWALKER_E2E_MCP_URL") or "").strip()
-            or (f"{_url(mcp_base)}/mcp" if mcp_base else "http://localhost:8002/mcp")
-        ),
-        console_url=_url(pick("SLEEPWALKER_E2E_CONSOLE_URL", default="http://localhost:3000")),
-        supabase_url=_url(pick("SLEEPWALKER_E2E_SUPABASE_URL", "VITE_SUPABASE_URL", default="http://127.0.0.1:54321")),
-        anon_key=pick("SLEEPWALKER_E2E_SUPABASE_ANON_KEY", "SUPABASE_ANON_KEY", "VITE_SUPABASE_ANON_KEY"),
-        service_role_key=pick("SLEEPWALKER_E2E_SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_SERVICE_ROLE_KEY"),
-        scheduler_secret=pick("SLEEPWALKER_E2E_SCHEDULER_SECRET", "SCHEDULER_SECRET"),
-        expected_console={
-            name: from_file[name].strip()
-            for name in ("VITE_SUPABASE_URL", "VITE_SUPABASE_ANON_KEY", "VITE_ENGINE_API_URL", "VITE_MCP_SERVER_URL")
-            if from_file.get(name, "").strip()
-        },
+        engine_url=_url(pick("SLEEPWALKER_E2E_ENGINE_URL", "http://localhost:8000")),
+        mcp_url=_url(pick("SLEEPWALKER_E2E_MCP_URL", f"{mcp_base}/mcp")),
+        scheduler_secret=pick("SLEEPWALKER_E2E_SCHEDULER_SECRET", from_file.get("SCHEDULER_SECRET", "").strip()),
+        manage=manage or DEFAULT_MANAGE,
     )
-    redaction.register_all([settings.anon_key, settings.service_role_key, settings.scheduler_secret])
-    redaction.register_all(from_file.get(name) for name in ("SUPABASE_ANON_KEY", "VITE_SUPABASE_ANON_KEY"))
+    redaction.register(settings.scheduler_secret)
     return settings

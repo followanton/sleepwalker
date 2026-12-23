@@ -1,17 +1,18 @@
-# syntax=docker/dockerfile:1
-#
 # One image for the Sleepwalker engine API, the queue worker and the MCP
 # server. Only the command differs:
 #
-#   engine (default): uvicorn engine_service:app --host 0.0.0.0 --port 8000
+#   engine (default): sh serve.sh engine   (port 8000, updates the database first)
 #   worker:           python visibility_probe_worker.py
-#   mcp:              uvicorn mcp_server_cloud:app --host 0.0.0.0 --port 8002
+#   mcp:              sh serve.sh mcp      (port 8002)
 #
 # Configuration comes from environment variables; see .env.example.
+#
+# The base images are pinned by digest, so a changed tag cannot change the build.
+# "docker buildx imagetools inspect IMAGE:TAG" shows the current digest of a tag.
 
-FROM ghcr.io/astral-sh/uv:0.11.32 AS uv
+FROM ghcr.io/astral-sh/uv:0.11.32@sha256:df4cae8f3a96d175e2e5f992e597550000edbe78fdc2594d5cd8de1a217f504c AS uv
 
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -27,7 +28,6 @@ WORKDIR /app
 
 # Install the locked dependencies first so code changes reuse this layer.
 COPY pyproject.toml uv.lock ./
-COPY vendor/ ./vendor/
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev
 
@@ -43,4 +43,4 @@ USER sleepwalker
 
 EXPOSE 8000
 
-CMD ["uvicorn", "engine_service:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "serve.sh", "engine"]

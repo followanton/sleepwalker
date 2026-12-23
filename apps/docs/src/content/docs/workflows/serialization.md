@@ -1,34 +1,40 @@
 ---
 title: Page serialization
-description: Sleepwalker's normalized page extraction for agents and workflows.
+description: How Sleepwalker turns a page into normalized text for agents and scripts.
 ---
 
-Page serialization turns a URL into structured content that agents and
-workflows can use.
+Page serialization turns the content of a page into plain, structured text. Use
+it when an agent or a script needs to read a page without scoring it.
 
 ## What it extracts
 
 - Title and meta description.
-- Headings.
-- Main body copy.
-- FAQ sections.
-- Product, pricing and feature copy when it is visible on the page.
-- Compact content chunks for agents.
+- Headings from H1 to H6.
+- The first 2,000 words of the body text.
+- Up to 40 link texts and up to 20 image descriptions.
+- Open Graph title and description, when they differ from the page's own.
 
-Use it when you only need the normalized view of a page, without scoring,
-trend discovery, prompt generation or a saved run.
+Content Intelligence, prompt suggestions and content scoring read a page in the
+same way.
 
-## Scope
+## What it leaves out
 
-Serialization returns normalized page content. It does not return technical
-audit data. For a local snapshot of the technical layer that AI crawlers see,
-use the CLI's [OKF export](../cli/index.md#okf-export).
+The engine reads the HTML that the server sends and does not run JavaScript.
+Text that a page adds in the browser is missing.
 
-The engine fetches the page itself and only fetches public addresses. It
-rejects `localhost`, private networks and cloud metadata addresses.
+Serialization returns no technical data. For a local copy of the technical layer
+that AI crawlers see, use the [OKF export](../cli/index.md#okf-export) of the
+CLI.
 
-## Payload size
+The engine fetches only public addresses. It refuses `localhost`, private
+networks and cloud metadata addresses.
 
-Serialized content comes back in bounded chunks. Request the next chunk with
-`offset` when you need more, instead of asking for the whole page in one
-response. See [Serialize content](../api/pages/serialize.md).
+## Use it
+
+- **MCP:** `serialize_sleepwalker_page_content`
+- **CLI:** `sleepwalker page serialize https://www.example.com/jackets`
+- **API:** [Serialize content](../api/pages/serialize.md)
+
+A long page comes in parts. Request the next part with `offset`.
+
+Each request uses 1 credit.

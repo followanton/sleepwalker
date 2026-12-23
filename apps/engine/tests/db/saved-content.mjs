@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { createSavedTest, createUser } from './helpers.mjs';
 
-// Accept explicit owners so the same scenarios can run against the full schema.
-export async function testSavedContent(admin, pg, user, testId) {
+export async function testSavedContent(admin, pg) {
+  const user = await createUser(admin), testId = await createSavedTest(admin, user);
   const a = pg.getPgClient(), b = pg.getPgClient();
   await a.connect();
   try {
     await b.connect();
-    await a.query('SET ROLE service_role');
-    await b.query('SET ROLE service_role');
     const seed = async (metadata, created = new Date().toISOString()) => {
       const id = randomUUID();
       await admin.query(`INSERT INTO runs(id,test_id,user_id,status,url,ca_result,created_at)
@@ -47,6 +46,17 @@ export async function testSavedContent(admin, pg, user, testId) {
     assert.equal((await admin.query('SELECT status FROM tests WHERE id=$1', [testId])).rows[0].status, 'running');
     assert.equal((await claim(b, 'newer')).id, newer);
     await complete(newer, 'newer', 71);
-    console.log('PASS: full saved queue selection, competing claims, legacy metadata and ordered summaries');
+    // A worker that stops loses its claim after the lease, and every claim is one attempt.
+    const retried = await seed({ mcp: meta });
+    const first = await claim(a, 'first');
+    assert.deepEqual([first.id, first.ca_result.mcp.attempt_count], [retried, 1]);
+    assert.equal(await claim(b, 'second'), null, 'A live claim is not taken over');
+    await admin.query(`UPDATE runs SET ca_result = jsonb_set(ca_result, '{mcp,started_at}',
+      to_jsonb(now() - interval '16 minutes')) WHERE id = $1`, [retried]);
+    const second = await claim(b, 'second');
+    assert.deepEqual([second.id, second.ca_result.mcp.attempt_count, second.ca_result.mcp.worker_id], [retried, 2, 'second']);
+    assert.equal((await complete(retried, 'first', 10)).rows[0].ok, false, 'The first worker is too late');
+    assert.equal((await complete(retried, 'second', 64)).rows[0].ok, true);
+    console.log('PASS: full saved queue selection, competing claims, legacy metadata, attempts and ordered summaries');
   } finally { await a.end(); await b.end(); }
 }

@@ -7,7 +7,7 @@ GitHub as well as on the built site.
 
 ## Run it locally
 
-Requires Node.js 22.22 or newer, below 25.
+Requires Node.js 22.23.4 or newer, below 25.
 
 ```bash
 cd apps/docs
@@ -49,10 +49,10 @@ time. `npm run build` fails when a relative link points to a page that does not
 exist. The build caches rendered pages in `node_modules/.astro`; delete that
 folder to check every page again.
 
-Other parts of the repository link to these pages by path, for example the
-console's help links and the root README. Keep the paths of
-`index.md`, `api/index.md`, `mcp/setup.md` and the pages under `self-hosting/`
-stable, or update those links in the same change.
+Other parts of the repository link to these pages by path, for example the root
+README, the CLI README and the READMEs in `mcp/` and `examples/`. When you move a
+page, search the repository for its old path and update those links in the same
+change.
 
 ## Content rules
 

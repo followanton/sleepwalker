@@ -1,7 +1,7 @@
-"""Short UI label helpers for Content Intelligence results.
+"""Short label helpers for Content Intelligence results.
 
 These helpers do not try to infer meaning from long recommendations. They only
-sanitize/limit labels that the AI model explicitly generated for dashboard use.
+sanitize/limit the labels that the AI model wrote for compact tables.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ def sanitize_short_label(value: Any, *, max_words: int = 8, max_chars: int = 96)
 
 
 def sanitize_label_list(value: Any, *, limit: int = 3, max_words: int = 8) -> list[str]:
-    """Sanitize a list of AI-provided dashboard labels."""
+    """Sanitize a list of AI-provided labels."""
     if not isinstance(value, list):
         return []
     labels: list[str] = []

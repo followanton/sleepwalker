@@ -28,6 +28,8 @@ const contentSecurityPolicy = [
 
 const get = (slug, label) => ({ slug, label, attrs: { 'data-method': 'GET' } });
 const post = (slug, label) => ({ slug, label, attrs: { 'data-method': 'POST' } });
+const patch = (slug, label) => ({ slug, label, attrs: { 'data-method': 'PATCH' } });
+const del = (slug, label) => ({ slug, label, attrs: { 'data-method': 'DELETE' } });
 
 // https://astro.build/config
 export default defineConfig({
@@ -46,7 +48,7 @@ export default defineConfig({
     starlight({
       title: 'Sleepwalker docs',
       description:
-        'Self-host Sleepwalker and use AI Visibility and Content Intelligence from the console, API, MCP and CLI.',
+        'Self-host Sleepwalker and use AI Visibility and Content Intelligence from MCP clients, the API and the CLI.',
       favicon: '/favicon.svg',
       logo: {
         light: './public/sw_new_full_black.svg',
@@ -89,16 +91,10 @@ export default defineConfig({
           items: [
             { slug: 'self-hosting', label: 'Overview and quickstart' },
             { slug: 'self-hosting/configuration' },
-            { slug: 'self-hosting/supabase' },
+            { slug: 'self-hosting/database' },
+            { slug: 'self-hosting/administration' },
             { slug: 'self-hosting/security' },
             { slug: 'self-hosting/credits' },
-          ],
-        },
-        {
-          label: 'Console',
-          items: [
-            { slug: 'console', label: 'Console overview' },
-            { slug: 'console/activity' },
           ],
         },
         {
@@ -107,6 +103,7 @@ export default defineConfig({
             { slug: 'workflows', label: 'Workflows overview' },
             { slug: 'workflows/ai-visibility' },
             { slug: 'workflows/content-intelligence' },
+            { slug: 'workflows/saved-tests' },
             { slug: 'workflows/serialization' },
           ],
         },
@@ -129,6 +126,7 @@ export default defineConfig({
               items: [
                 { slug: 'mcp/tools', label: 'Tools overview' },
                 { slug: 'mcp/tools/read-tools', label: 'Read tools' },
+                { slug: 'mcp/tools/saved-tests', label: 'Saved tests' },
                 { slug: 'mcp/tools/serialize-content', label: 'Page serialization' },
                 { slug: 'mcp/tools/prompt-suggestions', label: 'Prompt suggestions' },
                 { slug: 'mcp/tools/visibility-runs', label: 'AI Visibility runs' },
@@ -157,6 +155,7 @@ export default defineConfig({
               items: [
                 get('api/tests/list', 'List tests'),
                 get('api/tests/get', 'Get test'),
+                get('api/tests/runs', 'Read results'),
                 get('api/tests/reports-by-url', 'Reports by URL'),
                 get('api/usage/usage', 'Usage'),
                 get('api/usage/activity', 'Activity'),
@@ -170,6 +169,8 @@ export default defineConfig({
             {
               label: 'POST',
               items: [
+                post('api/tests/create', 'Create test'),
+                post('api/tests/run', 'Run test'),
                 post('api/pages/serialize', 'Serialize content'),
                 post('api/visibility/suggest-prompts', 'Suggest prompts'),
                 post('api/visibility/create-run', 'Create visibility run'),
@@ -177,6 +178,13 @@ export default defineConfig({
                 post('api/content-intelligence/discover-trends', 'Discover trends'),
                 post('api/content-intelligence/score-content', 'Score content'),
                 post('api/content-intelligence/create-run', 'Create content run'),
+              ],
+            },
+            {
+              label: 'PATCH and DELETE',
+              items: [
+                patch('api/tests/update', 'Change test'),
+                del('api/tests/delete', 'Delete test'),
               ],
             },
           ],

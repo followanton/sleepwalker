@@ -6,8 +6,8 @@ title = "Sleepwalker gitleaks configuration"
 useDefault = true
 
 # Display prefixes and idempotency keys are not secrets by design. key_prefix
-# and token_prefix store the first characters of an API key or MCP token so the
-# console can show which one is which; idempotency_key is a retry key that the
+# and token_prefix store the first characters of an API key or MCP token so
+# lists can show which one is which; idempotency_key is a retry key that the
 # client chooses. Only the generic rule is relaxed, and only when the match
 # starts with one of these field names.
 [[allowlists]]

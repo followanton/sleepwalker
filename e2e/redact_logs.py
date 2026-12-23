@@ -28,13 +28,10 @@ from pathlib import Path
 from e2e_support import redaction
 from e2e_support.settings import PROVIDER_KEY_NAMES, read_env_file
 
-# Every secret in deploy/compose/.env (apps/docs/src/content/docs/self-hosting/security.md),
-# plus the anon keys, which are public but look like credentials.
+# Every secret in deploy/compose/.env (apps/docs/src/content/docs/self-hosting/security.md).
 SECRET_NAMES = (
-    "SUPABASE_SERVICE_ROLE_KEY",
-    "SUPABASE_JWT_SECRET",
-    "SUPABASE_ANON_KEY",
-    "VITE_SUPABASE_ANON_KEY",
+    "DATABASE_URL",
+    "POSTGRES_PASSWORD",
     "ENGINE_INTERNAL_MCP_SECRET",
     "VISIBILITY_WORKER_SECRET",
     "SCHEDULER_SECRET",

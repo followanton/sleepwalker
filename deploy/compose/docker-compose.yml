@@ -1,18 +1,19 @@
-# Sleepwalker with Docker Compose.
+# Sleepwalker with Docker Compose: the HTTP API (engine) with its worker and
+# scheduler, the MCP server, and a PostgreSQL database.
 #
 # Quickstart, from the repository root:
-#   supabase start
-#   supabase db reset
-#   scripts/setup-local-env.sh
-#   docker compose -f deploy/compose/docker-compose.yml up --build
-# Then open http://localhost:3000.
+#   1. scripts/setup-local-env.sh
+#   2. Add at least one provider key to deploy/compose/.env.
+#   3. docker compose -f deploy/compose/docker-compose.yml up -d --build --wait
+#   4. docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py setup
+# The last command creates your account and prints an API key and an MCP token.
 #
-# Optional MCP server: add --profile mcp after "docker compose".
 # Settings live in deploy/compose/.env (made from .env.example, never committed).
-# Ports are bound to 127.0.0.1. With the local Supabase stack this setup is for
-# your own computer only: that stack uses published keys. For access from other
-# machines, point it at your own Supabase project and put a reverse proxy with
-# TLS in front instead of opening the ports. See the self-hosting security docs.
+# To use your own PostgreSQL server instead of the db service, put its address in
+# DATABASE_URL there and leave COMPOSE_PROFILES empty.
+# Ports are bound to 127.0.0.1. For access from other machines, put a reverse
+# proxy with TLS in front instead of opening the ports. See the self-hosting
+# security docs.
 
 name: sleepwalker
 
@@ -22,43 +23,70 @@ name: sleepwalker
 # (pull_policy: build) and the services that reuse the engine image never try
 # to download it (pull_policy: never).
 x-engine-service: &engine-service
-  image: ghcr.io/followanton/sleepwalker-engine:0.1.0
-  # The local Supabase stack runs on the host machine.
-  extra_hosts:
-    - "host.docker.internal:host-gateway"
+  image: ghcr.io/followanton/sleepwalker-engine:0.2.0
   security_opt:
     - "no-new-privileges:true"
   restart: unless-stopped
 
 services:
+  # Runs while COMPOSE_PROFILES in .env contains "db". Only the other services
+  # can reach it: it has no published port.
+  db:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    profiles: ["db"]
+    restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      POSTGRES_DB: sleepwalker
+      POSTGRES_USER: sleepwalker
+      # Used once, when the volume is created. DATABASE_URL holds the same password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP, because the first start runs a temporary server on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sleepwalker", "-d", "sleepwalker"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
   engine:
     <<: *engine-service
     pull_policy: build
     build:
       context: ../../apps/engine
       dockerfile: Dockerfile
-    # The engine reads most of .env: Supabase, provider keys, shared secrets,
+    # The engine reads most of .env: the database, provider keys, shared secrets,
     # SMTP and its own settings. The MCP OAuth client secret belongs to the MCP
     # server alone, so the engine gets an empty value instead.
     env_file: .env
     environment:
       MCP_OAUTH_CLIENT_SECRET: ""
-    command: ["uvicorn", "engine_service:app", "--host", "0.0.0.0", "--port", "8000"]
+    # The image's own command creates or updates the database tables, then starts the API.
+    # Work in progress gets this long to finish. Without any, the engine stops at once.
+    stop_grace_period: 3m
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${ENGINE_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
-      interval: 30s
+      # Without the proxy that Docker may set for its containers.
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.build_opener(r.ProxyHandler({})).open('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 10s
       timeout: 10s
-      retries: 5
-      start_period: 30s
+      retries: 6
+      start_period: 60s
 
   worker:
     <<: *engine-service
     pull_policy: never
     command: ["python", "visibility_probe_worker.py"]
     init: true
-    # The worker only calls the engine, so it gets no Supabase or provider keys.
+    # The worker only calls the engine, so it gets no database or provider keys.
     # Empty optional values fall back to the worker's defaults.
     environment:
       VISIBILITY_WORKER_SECRET: ${VISIBILITY_WORKER_SECRET:?VISIBILITY_WORKER_SECRET is empty. Run scripts/setup-local-env.sh first.}
@@ -78,15 +106,15 @@ services:
       CONTENT_RUN_WORKER_LEASE_SECONDS: ${CONTENT_RUN_WORKER_LEASE_SECONDS:-}
       CONTENT_RUN_WORKER_TIMEOUT_SECONDS: ${CONTENT_RUN_WORKER_TIMEOUT_SECONDS:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # No health check: the worker has no port to probe, and the restart policy
+    # covers crashes. Do not write "disable: true" here: before version 5.0.2,
+    # "docker compose up --wait" ends with an error for such a container.
     depends_on:
       engine:
         condition: service_healthy
-    # The worker has no port to probe. The restart policy covers crashes.
-    healthcheck:
-      disable: true
 
   scheduler:
-    image: curlimages/curl:8.23.0
+    image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
     init: true
     restart: unless-stopped
     security_opt:
@@ -98,14 +126,15 @@ services:
       # Read from deploy/compose/.env when the stack starts.
       SCHEDULER_SECRET: ${SCHEDULER_SECRET:?SCHEDULER_SECRET is empty. Run scripts/setup-local-env.sh first.}
     # Calls the scheduler tick every 10 minutes. The secret reaches curl on
-    # stdin, so it never shows up in a command line. "$$" stops Compose from
+    # stdin, so it never shows up in a command line, and never goes through a
+    # proxy that Docker sets for its containers. "$$" stops Compose from
     # expanding the variable; the container shell reads it at run time.
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         while true; do
           printf 'x-scheduler-secret: %s\n' "$$SCHEDULER_SECRET" \
-            | curl -sS -f -X POST --max-time 900 -H @- \
+            | curl -sS -f -X POST --noproxy '*' --max-time 900 -H @- \
                 -H 'Content-Type: application/json' \
                 -o /dev/null -w 'scheduler tick: HTTP %{http_code}\n' \
                 http://engine:8000/v1/scheduler/tick \
@@ -116,17 +145,15 @@ services:
   mcp:
     <<: *engine-service
     pull_policy: never
-    profiles: ["mcp"]
     # Only the settings mcp_server_cloud.py reads. The MCP server never gets the
-    # provider keys, the JWT secret, the worker and scheduler secrets or SMTP.
-    # It refuses to start while ENGINE_INTERNAL_MCP_SECRET is empty or weak.
+    # provider keys, the worker and scheduler secrets or SMTP. It refuses to
+    # start while ENGINE_INTERNAL_MCP_SECRET is empty or weak.
     # Empty optional values fall back to the server's defaults.
     environment:
-      SUPABASE_URL: ${SUPABASE_URL:-}
-      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
-      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is empty. Run scripts/setup-local-env.sh first.}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       ENGINE_INTERNAL_BASE_URL: ${ENGINE_INTERNAL_BASE_URL:-http://engine:8000}
-      ENGINE_INTERNAL_MCP_SECRET: ${ENGINE_INTERNAL_MCP_SECRET:-}
+      ENGINE_INTERNAL_MCP_SECRET: ${ENGINE_INTERNAL_MCP_SECRET:?ENGINE_INTERNAL_MCP_SECRET is empty. Run scripts/setup-local-env.sh first.}
       ENGINE_INTERNAL_TIMEOUT_SECONDS: ${ENGINE_INTERNAL_TIMEOUT_SECONDS:-}
       MCP_ENABLE_WRITE_TOOLS: ${MCP_ENABLE_WRITE_TOOLS:-}
       MCP_RATE_LIMIT_PER_HOUR: ${MCP_RATE_LIMIT_PER_HOUR:-}
@@ -141,14 +168,11 @@ services:
       MCP_OAUTH_CLIENT_SECRET: ${MCP_OAUTH_CLIENT_SECRET:-}
       MCP_OAUTH_CLIENT_DISPLAY_NAME: ${MCP_OAUTH_CLIENT_DISPLAY_NAME:-}
       MCP_OAUTH_ALLOW_PUBLIC_CLIENT: ${MCP_OAUTH_ALLOW_PUBLIC_CLIENT:-}
-      MCP_OAUTH_ALLOW_SIGNUP: ${MCP_OAUTH_ALLOW_SIGNUP:-}
-      MCP_OAUTH_ALLOW_TOKEN_PASTE: ${MCP_OAUTH_ALLOW_TOKEN_PASTE:-}
       MCP_OAUTH_ALLOW_CIMD_CLIENTS: ${MCP_OAUTH_ALLOW_CIMD_CLIENTS:-}
       MCP_OAUTH_CIMD_ALLOWED_HOSTS: ${MCP_OAUTH_CIMD_ALLOWED_HOSTS:-}
       MCP_OAUTH_CIMD_METADATA_MAX_BYTES: ${MCP_OAUTH_CIMD_METADATA_MAX_BYTES:-}
       MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE: ${MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE:-}
       MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS: ${MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS:-}
-      MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT: ${MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT:-}
       MCP_OAUTH_LOGIN_WINDOW_SECONDS: ${MCP_OAUTH_LOGIN_WINDOW_SECONDS:-}
       MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS: ${MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS:-}
       MCP_OAUTH_CODE_TTL_SECONDS: ${MCP_OAUTH_CODE_TTL_SECONDS:-}
@@ -158,38 +182,20 @@ services:
       # Read by uvicorn: proxy addresses whose X-Forwarded-For it trusts. An
       # empty value trusts no proxy, so the default is uvicorn's own.
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1,::1}"
-    command: ["uvicorn", "mcp_server_cloud:app", "--host", "0.0.0.0", "--port", "8002"]
+    command: ["sh", "serve.sh", "mcp"]
     ports:
-      - "127.0.0.1:8002:8002"
+      - "127.0.0.1:${MCP_PORT:-8002}:8002"
+    # The engine prepares the database before it reports healthy.
     depends_on:
       engine:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=5)"]
-      interval: 30s
+      test: ["CMD", "python", "-c", "import urllib.request as r; r.build_opener(r.ProxyHandler({})).open('http://127.0.0.1:8002/health', timeout=5)"]
+      interval: 10s
       timeout: 10s
-      retries: 5
+      retries: 6
       start_period: 30s
 
-  console:
-    pull_policy: build
-    build:
-      context: ../../apps/console
-      dockerfile: Dockerfile
-    image: ghcr.io/followanton/sleepwalker-console:0.1.0
-    restart: unless-stopped
-    security_opt:
-      - "no-new-privileges:true"
-    # Only the public values the browser needs. The image writes them to
-    # config.js and the content security policy when the container starts.
-    # Empty optional values are left out.
-    environment:
-      VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:?VITE_SUPABASE_URL is empty. Run scripts/setup-local-env.sh first.}
-      VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:?VITE_SUPABASE_ANON_KEY is empty. Run scripts/setup-local-env.sh first.}
-      VITE_ENGINE_API_URL: ${VITE_ENGINE_API_URL:-http://localhost:8000}
-      VITE_MCP_SERVER_URL: ${VITE_MCP_SERVER_URL:-}
-      VITE_MCP_ENABLE_WRITE_TOOLS: ${VITE_MCP_ENABLE_WRITE_TOOLS:-}
-      VITE_DOCS_URL: ${VITE_DOCS_URL:-}
-    ports:
-      - "127.0.0.1:3000:8080"
-    # The image has its own health check on /healthz.
+volumes:
+  # Everything Sleepwalker stores. "docker compose down" keeps it, "down --volumes" deletes it.
+  db-data:

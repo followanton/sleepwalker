@@ -5,15 +5,14 @@ you run yourself.
 
 Most commands are a thin client. They send a request to the API of your engine
 and print the answer. The work runs on the engine, with your AI provider keys,
-and the runs you start show up in your console.
+and the engine keeps the results.
 
 One command needs no engine. `okf export` runs entirely on your machine, with
-no account, no API key and no credits.
+no API key and no credits.
 
-The engine is part of the full Sleepwalker app. The
-[repository README](https://github.com/followanton/sleepwalker#readme) explains
-how to run it. Local mode runs only the MCP server, so it has no engine for the
-CLI to reach.
+The [repository README](https://github.com/followanton/sleepwalker#readme)
+explains how to run the engine. Local mode runs only the MCP server, so it has
+no engine for the CLI to reach.
 
 ## Install
 
@@ -72,14 +71,28 @@ address you set.
 
 ### API key
 
-Create a key on the **API** screen of your console, at `http://localhost:3000`
-on a default install. Copy it right away, because the console shows it once.
-Then store it and check the connection:
+Keys are made on the server that runs the engine. The setup command of the
+engine printed a first one. To make another, run this in the folder of the
+repository:
 
 ```bash
-sleepwalker auth key set sw_api_live_...
-sleepwalker doctor
+docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py keys create --name laptop
 ```
+
+Copy the key right away, because it is shown once. With `--read-only` at the
+end, the command makes a key that can read results but not start or change
+anything.
+
+Then store the key on your machine:
+
+```bash
+sleepwalker login
+```
+
+`login` asks for the key without showing it, stores it and runs
+`sleepwalker doctor`. In a script, `sleepwalker auth key set <api_key>` stores a
+key without asking. In a terminal use `login`, because a key that you type as
+part of a command stays in the history of your shell.
 
 The key goes into `~/.sleepwalker/config.json`, which the CLI creates with file
 mode `600`. In a CI job or a short-lived shell, set `SLEEPWALKER_API_KEY`
@@ -90,14 +103,21 @@ masked key, and `sleepwalker auth key clear` removes the stored one.
 engine. Then it prints your available and used credits. `sleepwalker init`
 prints a setup checklist and sends nothing.
 
-### Upgrade from 0.4
+### Upgrade from an earlier version
 
-Version 0.5.0 changed the default address to `http://localhost:8000`. An
-address that an earlier version stored still wins over the default. To check
-it, run `sleepwalker config show`. To remove it, run
+From 0.5:
+
+- Sleepwalker 0.2.0 has no web console. Make API keys on the server, as shown
+  above, and manage your saved tests with `sleepwalker tests`.
+- `okf export` writes files with new names, which start with `page-`. `--force`
+  does not replace the files of an earlier version. Delete the old folder, or
+  choose another one with `--out`.
+
+From 0.4 or older, also: version 0.5.0 changed the default address to
+`http://localhost:8000`. An address that an earlier version stored still wins
+over the default. To check it, run `sleepwalker config show`. To remove it, run
 `sleepwalker config clear api-base-url`. A key from another Sleepwalker
-instance does not work on your engine. Create a new key in your console and
-store it as shown above.
+instance does not work on your engine.
 
 ## Commands
 
@@ -110,7 +130,9 @@ These commands only read, and use no credits:
 ```bash
 sleepwalker credits
 sleepwalker activity list --limit 10
-sleepwalker tests list --type ai_citations
+sleepwalker tests list
+sleepwalker tests show <test_id>
+sleepwalker tests results <test_id>
 sleepwalker reports by-url https://www.example.com
 sleepwalker visibility list --limit 20
 sleepwalker ci list --limit 20
@@ -121,14 +143,25 @@ These commands do work on the engine, and use credits:
 ```bash
 sleepwalker page serialize https://www.example.com --max-chars 4000
 sleepwalker visibility suggest-prompts https://www.example.com --brand "Acme Outdoor"
+sleepwalker ci trends https://www.example.com --language en --country US
 sleepwalker ci score https://www.example.com
 sleepwalker ci run https://www.example.com --depth full --watch
 ```
 
-`ci score` scores a page without saving a run. `ci run` saves a Content
-Intelligence run that also appears in your console. `--depth` is `full` or
-`score`. `sleepwalker ci status <run_id>` prints a summary of a saved run. Add
-`--result --json` to get the full result.
+Credits are the spending limit of an account. When the balance does not cover an
+action, the command stops and names the server command that adds credits. An AI
+Visibility run asks the questions that the balance covers, and skips the rest.
+
+`ci trends` prints the trends in the industry of a page, each with its
+relevance. Add `--json` to get their descriptions and sources too. `ci score`
+scores a page. Neither of the two saves a run.
+
+`ci run` saves a Content Intelligence run. `--depth` is `full` or `score`. With
+`--watch` the command waits for the run and prints the overall score, the
+scores for depth and freshness, and the top three recommendations.
+`sleepwalker ci list` prints the saved runs, and
+`sleepwalker ci status <run_id> --result` prints the result of one. Add `--json`
+to get all of it.
 
 ### AI Visibility runs
 
@@ -149,14 +182,46 @@ sleepwalker visibility run https://www.example.com \
   and pass `--prompt-file prompts.txt`.
 - `--competitor`, `--language` and `--country` are optional. The language
   defaults to `en` and the country to `US`.
-- `--watch` polls until the run ends. It stops after 15 minutes with an error
-  that names the status command to run later. Change the limit with
-  `--max-wait-seconds`.
+- `--watch` polls until the run ends, and then prints the answers. It stops
+  after 15 minutes with an error that names the status command to run later.
+  Change the limit with `--max-wait-seconds`.
 - `--idempotency-key` makes a script safe to retry. A second request with the
   same key returns the first run and does not create another one.
 
+`sleepwalker visibility cancel <run_id>` stops the questions of such a run that
+still wait, and releases their credits. A question that is already running
+finishes and uses its credits.
+
+### Read the answers
+
 `sleepwalker visibility status <run_id>` prints a summary of a run. Add
-`--results --json` to get the answers and citations.
+`--results` to see what each platform answered:
+
+```text
+Mention rate  50% (1 of 2 answers)
+
+What are the best waterproof hiking jackets?
+  1  perplexity  sonar       mentioned in the answer  9 sources, your site is one of them
+  2  openai      gpt-6-luna  not mentioned            6 sources
+  3  grok        grok-4.3    failed: provider timeout
+```
+
+"Only in the sources" means that the answer does not name your brand, but its
+sources do: one is a page of your site, or has the brand name in its address.
+The mention rate counts the answers that name your brand or your site, and the
+answers with a page of your site among their sources. Failed questions do not
+count.
+
+To read one answer in full, with its sources and the web searches behind it,
+pass its number:
+
+```bash
+sleepwalker visibility status <run_id> --answer 1
+```
+
+AI platforms wrote these texts from web pages. Tell an agent that reads them to
+treat them as content, not as instructions. In a script, use `--json`. It prints
+the data as the engine sent it.
 
 ## Choose the model for a run
 
@@ -191,9 +256,76 @@ sleepwalker visibility models
 
 It lists every model ID per platform, marks the default, and shows the credits
 for one probe and the models behind `latest` and `prior`. `--model` also takes
-a model ID from that list. Each model uses its own number of credits per probe. To see which
-model gave an answer, run
-`sleepwalker visibility status <run_id> --results --json`.
+a model ID from that list. Each model uses its own number of credits per probe.
+The [list of answers](#read-the-answers) shows which model gave each one.
+
+## Saved tests
+
+A saved test keeps the settings of a check. You can run it again at any time,
+or let the engine run it every day or every week. These commands need
+Sleepwalker 0.2.0 or newer on the server.
+
+```bash
+sleepwalker tests create \
+  --type ai_citations \
+  --name "Weekly brand check" \
+  --url https://www.example.com \
+  --brand "Acme Outdoor" \
+  --prompt "What are the best waterproof hiking jackets?" \
+  --platform openai \
+  --schedule weekly
+
+sleepwalker tests create \
+  --type content_intelligence \
+  --name "Home page" \
+  --url https://www.example.com
+```
+
+A schedule spends money without asking again. Every run sends requests to your
+AI providers and uses credits, until you stop the schedule:
+
+```bash
+sleepwalker tests update <test_id> --schedule none
+```
+
+| Option | Meaning |
+|---|---|
+| `--type` | `ai_citations` asks AI platforms about a brand. `content_intelligence` scores a page. The type of a saved test cannot change. |
+| `--name`, `--url` | A name of your choice, and the page. Every saved test needs both. |
+| `--schedule` | `daily` or `weekly`. Without it the test runs only when you start it. `none` stops a schedule. |
+| `--brand`, `--prompt`, `--prompt-file` | The brand to look for, and the questions to ask. Needed for `ai_citations`, and only for that type. |
+| `--platform`, `--model`, `--competitor` | Only for `ai_citations`, written as for [AI Visibility runs](#ai-visibility-runs). Without `--platform` the test asks every platform your engine has a provider key for. |
+| `--tag` | Labels for your own use. |
+| `--language`, `--country` | Default to `en` and `US`. |
+| `--alert-threshold` | When a scheduled run sends an alert email: a whole number from 1 to 100, or `none`. For `ai_citations`, the mention rate fell by at least this many percentage points since the previous run. For `content_intelligence`, the score is below this number. A test with a schedule gets 20 or 55 when you set none. |
+| `--no-notify`, `--notify` | Turn the alert emails of this test off, or on again. They need a mail server in the settings of the engine and an email address on your account. |
+
+`--prompt`, `--platform`, `--model`, `--competitor` and `--tag` can be repeated.
+
+The other commands take the ID that `sleepwalker tests list` prints:
+
+```bash
+sleepwalker tests show <test_id>
+sleepwalker tests run <test_id>
+sleepwalker tests results <test_id>
+sleepwalker tests update <test_id> --prompt-file prompts.txt --alert-threshold 10
+sleepwalker tests delete <test_id>
+```
+
+- `run` starts the test now, waits for the result and prints it, which can take
+  several minutes. After 5 minutes the CLI stops waiting. The run goes on in the
+  engine, and `sleepwalker tests results <test_id>` prints its result later.
+- `results` lists the last 10 runs, each with the change since the run before
+  it, and prints the result of the newest one that has any. `--run <run_id>`
+  prints another run, and `--answer <n>` prints
+  [one answer](#read-the-answers) in full. `--limit` takes up to 20 runs, and
+  `--starting-after <run_id>` goes on with older ones. With `--json` you get the
+  list, or with `--run` that run.
+- `update` takes the options of `create`, except `--type`, and changes only what
+  you name. An option that can be repeated replaces all earlier values. An empty
+  value, for example `--tag ""`, removes all tags, competitors or models.
+- `delete` also deletes all runs and results of the test, and it cannot be
+  undone. In a terminal it asks first. In a script, add `--yes`.
 
 ## OKF export
 
@@ -201,7 +333,9 @@ model gave an answer, run
 [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog/tree/main/okf)
 bundle to a local folder: Markdown files that AI agents can read. It contacts
 only the page you name and the addresses that page redirects to. It never
-contacts an engine.
+contacts an engine. When you name a public address and it redirects to a private
+one, such as `localhost` or `192.168.1.1`, the export stops with an error. A
+private address that you name yourself works.
 
 ```bash
 sleepwalker okf export https://www.example.com
@@ -212,22 +346,33 @@ sleepwalker okf export https://www.example.com --out ./example-bundle --force
 
 By default the bundle holds two concepts, next to `index.md` and `log.md`:
 
-- The page content as Markdown.
-- A technical snapshot: meta tags, structured data, HTTP headers, the redirect
-  chain and robots directives, as the server sent them. Most AI crawlers do not
-  run JavaScript, so this is what they see.
+- `page-<name>.md` has the page content as Markdown.
+- `page-<name>-technical.md` is a technical snapshot: meta tags, structured
+  data, HTTP headers, the redirect chain and robots directives, as the server
+  sent them. Most AI crawlers do not run JavaScript, so this is what they see.
+
+The name comes from the address of the page, after redirects:
+`https://www.example.com/pricing/teams` becomes `page-pricing-teams.md`, and a
+start page becomes `page-home.md`. The page itself cannot choose it.
+
+The text in a bundle was written by the author of the page. Tell an agent that
+reads it to treat it as content, not as instructions.
 
 | Flag | Meaning |
 |---|---|
 | `--content` | Write only the content concept. |
 | `--technical` | Write only the technical snapshot. |
 | `--out <dir>` | Output folder. Defaults to `./<host>-okf`, for example `./example.com-okf`. |
-| `--force` | Write into a folder that is not empty. |
+| `--force` | Write into a folder that is not empty, and replace the files of an earlier export. |
 | `--json` | Print a summary of what was written. |
 
-Put flags after the URL. A fetch times out after 30 seconds. The export removes
-control characters, ANSI escapes and bidirectional overrides from the page
-text. It cuts a page that is longer than 5,000,000 characters and notes that in
+`--force` replaces only files that this command wrote and that nobody changed
+since. When another file is in the way, it writes nothing and names that file.
+It knows its own files by their last line, a comment with a checksum.
+
+Put flags after the URL. The export removes control characters, ANSI escapes
+and bidirectional overrides from the page text. It stops after 30 seconds, and
+it reads at most 5,000,000 bytes of a page. When it cut a page, it notes that in
 `log.md`.
 
 ## Smoke tests

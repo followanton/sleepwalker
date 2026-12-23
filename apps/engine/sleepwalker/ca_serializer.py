@@ -17,6 +17,17 @@ Output: Markdown string (~500-2000 tokens)
 
 from typing import Any, Dict, Optional
 
+from sleepwalker.extractors.limits import clip
+
+
+# The longest content view, in characters. Every paid call that sends a view
+# applies it, so a page cannot decide how much paid text a run sends.
+MAX_CONTENT_VIEW_CHARS = 60_000
+# Headings come first and get at most half, so they cannot push out the body.
+_MAX_HEADINGS_CHARS = 30_000
+_MAX_TITLE_CHARS = 500
+_MAX_DESCRIPTION_CHARS = 2_000
+_CUT_MARK = "\n- [...truncated, the page has more]"
 
 # Maximum body text words to include (keeps token count predictable)
 _MAX_BODY_WORDS = 2000
@@ -24,6 +35,18 @@ _MAX_BODY_WORDS = 2000
 # Maximum anchor texts / alt texts to list
 _MAX_ANCHOR_TEXTS = 40
 _MAX_ALT_TEXTS = 20
+
+
+def limit_content_view(content_view: str) -> str:
+    """The view with at most MAX_CONTENT_VIEW_CHARS characters, marked when cut."""
+    return _cut(content_view, MAX_CONTENT_VIEW_CHARS)
+
+
+def _cut(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - len(_CUT_MARK)].rstrip() + _CUT_MARK
+
 
 def content_view_has_substance(
     content_view: Optional[str],
@@ -69,7 +92,8 @@ def serialize_for_content_analysis(
         url: The page URL (optional, for context)
 
     Returns:
-        Markdown string suitable for LLM consumption
+        Markdown string suitable for LLM consumption, at most
+        MAX_CONTENT_VIEW_CHARS long
     """
     if not extraction:
         return "# Empty extraction: no data available."
@@ -78,8 +102,8 @@ def serialize_for_content_analysis(
 
     # --- Title & Description ---
     mc = extraction.get("metacontent") or {}
-    title = mc.get("title") or ""
-    description = mc.get("description") or ""
+    title = clip(mc.get("title") or "", _MAX_TITLE_CHARS)
+    description = clip(mc.get("description") or "", _MAX_DESCRIPTION_CHARS)
 
     header = f"## Page: {title}" if title else "## Page: (no title)"
     parts.append(header)
@@ -103,7 +127,7 @@ def serialize_for_content_analysis(
 
     if headings_lines:
         parts.append("### Headings")
-        parts.extend(headings_lines)
+        parts.append(_cut("\n".join(headings_lines), _MAX_HEADINGS_CHARS))
         parts.append("")
 
     # --- Body Content ---
@@ -175,8 +199,8 @@ def serialize_for_content_analysis(
 
     # --- Open Graph (only if different from meta) ---
     og = extraction.get("open_graph") or {}
-    og_title = og.get("og:title", "")
-    og_desc = og.get("og:description", "")
+    og_title = clip(og.get("og:title") or "", _MAX_TITLE_CHARS)
+    og_desc = clip(og.get("og:description") or "", _MAX_DESCRIPTION_CHARS)
 
     og_lines: list[str] = []
     if og_title and og_title != title:
@@ -189,5 +213,5 @@ def serialize_for_content_analysis(
         parts.extend(og_lines)
         parts.append("")
 
-    return "\n".join(parts)
+    return limit_content_view("\n".join(parts))
 

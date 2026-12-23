@@ -15,9 +15,10 @@ body:
         - Engine API
         - Worker or scheduler
         - MCP server
-        - Console
+        - Local mode
         - CLI
         - Database or migrations
+        - Admin command (manage.py)
         - Docker Compose or deployment
         - Docs
         - Not sure

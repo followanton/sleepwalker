@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 import engine_service as engine
 import notifications
-from tests.test_engine_service import _FakeSupabaseClient
+from tests.test_engine_service import _FakeDatabase, _as_user
 
 
 OLD_TEST_ID = "00000000-0000-4000-8000-0000000000c1"
@@ -21,11 +21,19 @@ OLD_TEST_ID = "00000000-0000-4000-8000-0000000000c1"
     ("/v1/contact", "post"),
     ("/v1/public/contact", "post"),
     ("/v1/webhooks/resend", "post"),
+    # The web console and its sign-in, removed in 0.2.0. API keys and MCP tokens
+    # are managed on the server with manage.py.
+    ("/v1/api/keys", "post"),
+    ("/v1/api/keys", "get"),
+    ("/v1/mcp/tokens", "post"),
+    ("/v1/mcp/tokens", "get"),
+    ("/v1/ac/generate-prompts", "post"),
+    ("/api/provider_health", "get"),
 ])
 def test_retired_routes_are_gone_and_never_execute(monkeypatch, path, method):
     no_work = Mock(side_effect=AssertionError("Retired route attempted work"))
-    for name in ("process_url", "_build_run_dir", "_get_supabase_client", "_normalize_url",
-                 "_require_supabase_user_auth"):
+    for name in ("process_url", "_build_run_dir", "get_database", "_normalize_url",
+                 "_require_public_api_auth"):
         monkeypatch.setattr(engine, name, no_work)
     response = getattr(TestClient(engine.app), method)(path)
     assert response.status_code == 404
@@ -35,9 +43,9 @@ def test_retired_routes_are_gone_and_never_execute(monkeypatch, path, method):
 @pytest.mark.parametrize("test_type", ["technical_monitoring", "unknown", None])
 def test_retired_saved_tests_cannot_execute_or_notify(monkeypatch, test_type):
     test = {"id": OLD_TEST_ID, "user_id": "owner", "url": "http://127.0.0.1", "test_type": test_type}
-    db = _FakeSupabaseClient([test])
-    monkeypatch.setattr(engine, "_get_supabase_client", lambda: db)
-    monkeypatch.setattr(engine, "_require_supabase_user_auth", lambda request: {"user_id": "owner"})
+    db = _FakeDatabase([test])
+    monkeypatch.setattr(engine, "get_database", lambda: db)
+    _as_user(monkeypatch, "owner")
     no_work = Mock(side_effect=AssertionError("Retired test attempted work"))
     for name in ("process_url", "_normalize_url", "_reserve_managed_run_credits"):
         monkeypatch.setattr(engine, name, no_work)
@@ -50,12 +58,12 @@ def test_retired_saved_tests_cannot_execute_or_notify(monkeypatch, test_type):
 
 
 def test_retired_saved_test_requires_ownership(monkeypatch):
-    db = _FakeSupabaseClient(
+    db = _FakeDatabase(
         [{"id": OLD_TEST_ID, "user_id": "owner", "test_type": "technical_monitoring"}],
         profiles=[{"id": "other-user"}],
     )
-    monkeypatch.setattr(engine, "_get_supabase_client", lambda: db)
-    monkeypatch.setattr(engine, "_require_supabase_user_auth", lambda request: {"user_id": "other-user"})
+    monkeypatch.setattr(engine, "get_database", lambda: db)
+    _as_user(monkeypatch, "other-user")
     assert TestClient(engine.app).post(f"/v1/tests/{OLD_TEST_ID}/run").status_code == 404
 
 

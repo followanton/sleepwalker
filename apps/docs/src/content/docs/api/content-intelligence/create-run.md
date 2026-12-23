@@ -1,11 +1,11 @@
 ---
 title: Create content run
-description: Queue a saved Content Intelligence run for a URL, then poll it and review it in the console.
+description: Queue a Content Intelligence run for a URL, then poll it and read the stored result.
 ---
 
-Queues a persisted Content Intelligence run for a direct URL.
+Queues a Content Intelligence run for one page.
 
-Use this endpoint when a result should be saved, pollable, visible in Activity, and available to the account later. Use [Score content](score-content.md) for immediate one-off scoring without persistence.
+Sleepwalker stores the run, so you can poll for its result and read it again later. Use [Score content](score-content.md) for an immediate score that is not stored. To repeat the same check every day or every week, create a [saved test](../tests/create.md) instead.
 
 Successful create requests return `200 OK` with the queued run handle.
 
@@ -35,21 +35,19 @@ Use `runs:read` as well if the same key will poll the run.
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `url` | string | Yes | URL to analyze. |
-| `language` | string | No | Language code. Defaults to `en`. Maximum 20 characters. |
-| `country` | string | No | Country/market code. Defaults to `US`. Maximum 20 characters. |
+| `language` | string | No | Language code such as `en` or `de`. Defaults to `en`. |
+| `country` | string | No | Two-letter country code such as `US` or `DE`. Defaults to `US`. |
 | `analysis_depth` | string | No | `score` or `full`. Defaults to `full`. |
-| `idempotency_key` | string | No | Retry-safe key. Maximum 160 characters. |
+| `idempotency_key` | string | No | Retry-safe key. Maximum 160 characters, without line breaks or other control characters. |
 
-See [Enums](../../reference/enums.md) for analysis depth, status, and code formats.
+See [Enums](../../reference/enums.md) for statuses and code formats.
 
 ## Analysis depth
 
 | Depth | Use when | Credits |
 |---|---|---:|
 | `score` | You need the page score, trend scores, freshness, sufficiency, and top recommendations. | 3 |
-| `full` | You need the complete Content Intelligence synthesis path. | 6 |
-
-Use `score` for a compact saved analysis. Use `full` when you need the complete Content Intelligence result.
+| `full` | You also want to know which AI prompts the page could answer, how well it answers them and what is missing. The recommendations take this into account. | 6 |
 
 ## Example request
 
@@ -115,8 +113,8 @@ console.log(data);
 
 ```json
 {
-  "action_decision_id": "9c2d4e6f-...",
-  "run_id": "33333333-...",
+  "action_decision_id": "9c2d4e6f-0000-0000-0000-000000000000",
+  "run_id": "33333333-3333-3333-3333-333333333333",
   "status": "queued",
   "estimated_credits": "3.00",
   "analysis_depth": "score"
@@ -125,10 +123,10 @@ console.log(data);
 
 ## Polling
 
-Poll [Get content run](get-run.md) until the status is terminal.
+Poll [Get content run](get-run.md) until `status` is `completed` or `failed`.
 
 ```bash
-curl -s "http://localhost:8000/v1/content-intelligence/runs/33333333-0000-0000-0000-000000000000?include_result=true" \
+curl -s "http://localhost:8000/v1/content-intelligence/runs/33333333-3333-3333-3333-333333333333?include_result=true" \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
@@ -136,24 +134,24 @@ Recommended polling interval: 10 to 30 seconds.
 
 ## Credits
 
-Saved Content Intelligence runs cost credits based on `analysis_depth`.
+A run costs 3 or 6 credits, depending on `analysis_depth`.
 
 The engine reserves the credits when the run is created and returns `402`
-when the balance is too low. The run settles them when it completes and
-releases them when it fails. An instance with
+when the balance is too low. The run uses them when it returns a score, and
+releases them when it fails or the page cannot be read. An engine with
 `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT=false` skips the balance check and
 records the cost as an estimate.
 
-See [Credit Lifecycle](../../self-hosting/credits.md#credit-lifecycle) for reservation, settlement, and release behavior.
+See [Credit lifecycle](../../self-hosting/credits.md#credit-lifecycle) for reservation, settlement, and release behavior.
 
 ## Errors
 
 | Status | Meaning |
 |---|---|
-| `400` | Invalid URL or unsupported analysis depth. |
+| `400` | Invalid URL or unsupported `analysis_depth`. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. |
-| `403` | API key is missing `content_intelligence:runs:create`, or this action is unavailable. |
+| `402` | `insufficient_credits`: the balance does not cover the run. |
+| `403` | API key is missing `content_intelligence:runs:create`, or Content Intelligence endpoints are turned off (`ENABLE_TOOLBOX_ACTION_ENDPOINTS=false`). |
 | `422` | Required fields are missing, have the wrong type, or violate a declared field bound. |
 
 API-key rate limits and temporary storage errors are documented in [Errors](../../reference/errors.md).

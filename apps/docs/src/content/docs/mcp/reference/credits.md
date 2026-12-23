@@ -1,40 +1,39 @@
 ---
 title: MCP credits
-description: Credit costs and billing metadata for Sleepwalker MCP tools.
+description: What Sleepwalker's MCP tools use in credits, and how to read the billing block.
 ---
 
-MCP tools use the same credits as the console, the API and the CLI. Read tools
-do not use credits. Action tools return billing metadata.
+MCP tools use the credits of the account that the token belongs to. The API and
+the CLI share the same balance. Credits meter the work and limit what an account
+can spend. They are not money: your AI providers bill you directly.
 
-On a self-hosted instance, credits are a usage meter and, by default, a hard
-limit: an action the balance cannot cover fails before it starts. See
-[Credits](../../self-hosting/credits.md) for the default grant and how an
-administrator adds credits.
+By default, work that the balance cannot cover is refused before it starts. See
+[Credits](../../self-hosting/credits.md#enforcement).
 
 ## Credit costs
 
-| MCP action | Credits |
+| Tool | Credits |
 |---|---:|
 | `serialize_sleepwalker_page_content` | 1 |
 | `suggest_sleepwalker_visibility_prompts` | 1 |
 | `discover_sleepwalker_content_trends` | 1 |
-| `score_sleepwalker_content` with supplied trends | 2 |
-| `score_sleepwalker_content` without supplied trends | 3 |
-| `create_sleepwalker_visibility_run` | the sum of each queued probe's `credits_per_probe` |
+| `score_sleepwalker_content` with trends | 2 |
+| `score_sleepwalker_content` without trends | 3 |
 | `create_sleepwalker_content_run` with `analysis_depth: score` | 3 |
 | `create_sleepwalker_content_run` with `analysis_depth: full` | 6 |
+| `create_sleepwalker_visibility_run` | The sum of `credits_per_probe` of all queued probes |
 
-Every visibility probe uses its model's `credits_per_probe`. That number is a
-weight, not a price: heavier models use more credits per answer, roughly
-following what the provider charges for them. The platform defaults are 1
-credit for Perplexity and ChatGPT, 3 for Gemini and 6 for Grok. Call
-`list_sleepwalker_visibility_models` for each model's `credits_per_probe`.
+All other tools use no credits. That includes creating, changing and deleting
+[saved tests](../tools/saved-tests.md#credits), but not their runs: every
+scheduled run uses credits.
+
+`credits_per_probe` depends on the model. The default models use 1 credit for
+Perplexity and ChatGPT, 3 for Gemini and 6 for Grok.
+`list_sleepwalker_visibility_models` shows the number for every model.
 
 ## Billing metadata
 
-Action tools include a `billing` block or matching credit fields:
-
-Credit enforcement is on by default, so the block shows the reservation and its outcome:
+The tools that use credits return a `billing` block or credit fields:
 
 ```json
 {
@@ -53,57 +52,41 @@ Credit enforcement is on by default, so the block shows the reservation and its 
 }
 ```
 
-On an instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`, one-off
-actions only report an estimate. Their block has `credits_enforced: false` and
-no reservation fields:
+`billable: false` means that the call used no credits, for example because the
+site blocked the page. `reason` names the outcome.
 
-```json
-{
-  "billing": {
-    "billable": true,
-    "credit_action": "pages.content.serialize",
-    "estimated_credits": "1.00",
-    "credits_enforced": false,
-    "reason": "content_serialization_completed"
-  }
-}
-```
-
-`billable: false` means the action did no billable work, for example because
-the page was blocked or empty. `reason` names the outcome. See
-[Enforcement](../../self-hosting/credits.md#enforcement).
+A server with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false` only estimates
+the credits of single page actions. Their block then has
+`credits_enforced: false` and none of the fields from `status` on.
 
 ## Lifecycle
 
 | State | Meaning |
 |---|---|
-| `estimated` | Credit enforcement is off: Sleepwalker reported or recorded the expected cost without reserving credits. |
-| `reserved` | Credits were held before work started. |
-| `settled` | Credits were used after the work succeeded. |
-| `released` | Reserved credits were returned because the work did not complete. |
+| `reserved` | The credits are held while the work runs. |
+| `settled` | The work was done, and the credits are used. |
+| `released` | The work did not produce a result, and the credits went back to the account. |
+| `estimated` | Enforcement is off, so the credits were only recorded. |
 
-See [Credits](../../self-hosting/credits.md#credit-lifecycle) for the shared
-lifecycle.
+[Credit lifecycle](../../self-hosting/credits.md#credit-lifecycle) describes the
+details, which are the same for the API and the CLI.
 
-## Failures
+In an AI Visibility run, each probe settles on its own. A probe that fails
+without a usable answer gives its credits back.
 
-Work that is rejected before it starts does not use credits.
+## When the balance is too low
 
-For AI Visibility, a probe settles only when it returns a usable answer or
-citations. A probe that fails without a usable result releases its reserved
-credits.
-
-If work starts and then cannot complete, the response and the Activity entry
-show whether credits were settled or released.
-
-## Partial AI Visibility runs
-
-If a visibility run asks for more probes than the account can fund, Sleepwalker
-queues the funded probes and marks the rest as skipped. The funded probes stay
-available, and the skipped probes show as not run because of insufficient
-credits.
+A tool call that the balance cannot cover fails with `insufficient_credits` and
+changes nothing. An AI Visibility run is an exception: the server queues the
+probes that the balance covers and [skips the
+others](../tools/visibility-runs.md#partial-queueing).
 
 ## Adding credits
 
-There is no purchase flow. An administrator adds credits with
-`public.grant_admin_credits`. See [Top up an account](../../self-hosting/credits.md#top-up-an-account).
+Whoever runs the server adds credits with one command:
+
+```bash
+docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py credits add 500
+```
+
+See [Top up an account](../../self-hosting/credits.md#top-up-an-account).

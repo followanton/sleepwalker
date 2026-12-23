@@ -13,6 +13,12 @@ USER_AGENT = (
 )
 
 
+# Limit for each file of a run directory. The results of a page can be much
+# larger than the page: nested items repeat what is inside them, and every
+# nesting level adds indentation to every line.
+MAX_RUN_FILE_BYTES = 5 * 1024 * 1024
+
+
 def save_debug_html(
     url: str,
     html: str,
@@ -23,7 +29,7 @@ def save_debug_html(
     """Save fetched HTML into a run directory as <host>_<mode>[_<variant>].html.
 
     Does nothing without base_dir, so extraction never writes into the
-    process working directory.
+    process working directory. Keeps the first MAX_RUN_FILE_BYTES of the page.
     """
     if not base_dir:
         return
@@ -32,8 +38,8 @@ def save_debug_html(
         os.makedirs(base_dir, exist_ok=True)
         fname = f"{host}_{mode}_{variant}.html" if variant else f"{host}_{mode}.html"
         path = os.path.join(base_dir, os.path.basename(fname))
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(html)
+        with open(path, "wb") as f:
+            f.write(html.encode("utf-8", "replace")[:MAX_RUN_FILE_BYTES])
     except Exception:
         # Silently fail to avoid breaking the main flow
         pass

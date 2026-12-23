@@ -47,10 +47,6 @@ junit*.xml
 !*.example
 deploy/compose/.env
 
-# Supabase CLI state
-supabase/.temp/
-supabase/.branches/
-
 # Logs
 *.log
 logs/

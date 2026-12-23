@@ -12,11 +12,22 @@
 // most AI crawlers read pages. Fidelity rules that shape everything here:
 // - Document order everywhere, duplicates preserved verbatim. Duplicate
 //   titles, canonicals, and descriptions are findings, not noise.
-// - Facts are extracted from a masked document (script/style/template bodies
-//   and comments blanked) so commented-out or script-embedded tags are never
-//   reported as live. JSON-LD and script tags come from the raw source.
+// - Facts come from live tags only. A commented-out <meta name="robots"
+//   content="noindex"> or one inside a script or a template is never reported.
 
-import { absoluteUrl, decodeEntities } from "./okf.js";
+import {
+  GAP,
+  attrValue,
+  decodeEntities,
+  dropElements,
+  eachElement,
+  firstCloses,
+  hasAttr,
+  innerText,
+  parseAttrs,
+  resolveLink,
+  scanTags,
+} from "./html.js";
 import { sanitizeTerminalText } from "./theme.js";
 
 export const TECHNICAL_TYPE = "TechnicalSnapshot";
@@ -25,6 +36,7 @@ export const TECHNICAL_TYPE = "TechnicalSnapshot";
 // that fires is reported in the section heading and as a note.
 export const TECHNICAL_CAPS = {
   titles: 10,
+  bases: 10,
   metas: 200,
   canonicals: 10,
   icons: 10,
@@ -46,141 +58,53 @@ function san(value) {
 }
 
 function tidyText(value) {
-  return san(decodeEntities(String(value ?? "")))
-    .replace(/\s+/g, " ")
-    .trim();
+  return san(value).replace(/\s+/g, " ").trim();
 }
 
-// ---------------------------------------------------------------------------
-// HTML scanning primitives
-// ---------------------------------------------------------------------------
-
-// Quote-aware tag body: never stops at a ">" inside a quoted attribute value
-// (content="Home > Products" is common). Linear, no nested quantifiers.
-const TAG_BODY = `(?:[^>"']|"[^"]*"|'[^']*')*`;
-
-function tagRe(name) {
-  return new RegExp(`<${name}\\b${TAG_BODY}>`, "gi");
-}
-
-function elementRe(name) {
-  return new RegExp(`(<${name}\\b${TAG_BODY}>)([\\s\\S]*?)</${name}\\s*>`, "gi");
-}
-
-function findTags(html, name) {
-  const out = [];
-  const re = tagRe(name);
-  let m;
-  while ((m = re.exec(html))) out.push({ raw: m[0], index: m.index });
-  return out;
-}
-
-function findElements(html, name) {
-  const out = [];
-  const re = elementRe(name);
-  let m;
-  while ((m = re.exec(html))) out.push({ open: m[1], inner: m[2], index: m.index });
-  return out;
-}
-
-// Parse attributes with paired quote alternation so an apostrophe inside a
-// double-quoted value (content="It's simple") never truncates the value.
-export function parseAttrs(tag) {
-  const inner = String(tag)
-    .replace(/^<[a-zA-Z][a-zA-Z0-9-]*/, "")
-    .replace(/\/?\s*>$/, "");
-  const attrs = [];
-  const re = /([a-zA-Z_:][a-zA-Z0-9:._-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-  let m;
-  while ((m = re.exec(inner))) {
-    if (!m[1]) continue;
-    const raw = m[2] ?? m[3] ?? m[4];
-    attrs.push({
-      name: m[1].toLowerCase(),
-      value: raw === undefined ? true : san(decodeEntities(raw)),
-    });
-  }
-  return attrs;
-}
-
-function attrValue(attrs, name) {
-  const found = attrs.find((a) => a.name === name);
-  if (!found) return undefined;
-  return found.value === true ? "" : found.value;
-}
-
-function hasAttr(attrs, name) {
-  return attrs.some((a) => a.name === name);
-}
-
-// ---------------------------------------------------------------------------
-// Masking: blank inert content so scans only see live markup
-// ---------------------------------------------------------------------------
-
-function blank(match) {
-  return " ".repeat(match.length);
-}
-
-// Space-fill (never delete) so match indexes keep document order.
-export function maskInertHtml(html) {
-  let out = String(html ?? "");
-  // Comments first: a commented-out <meta name="robots" content="noindex">
-  // reported as live would be a catastrophic false positive.
-  out = out.replace(/<!--[\s\S]*?-->/g, blank);
-  out = out.replace(/<script\b[\s\S]*?<\/script\s*>/gi, blank);
-  out = out.replace(/<style\b[\s\S]*?<\/style\s*>/gi, blank);
-  out = out.replace(/<template\b[\s\S]*?<\/template\s*>/gi, blank);
-  // An unclosed <script> makes the rest of the document script content per
-  // HTML parsing rules; treat it the same way.
-  const dangling = /<script\b/i.exec(out);
-  if (dangling) out = out.slice(0, dangling.index) + " ".repeat(out.length - dangling.index);
-  // <noscript> stays visible on purpose: non-JS crawlers parse it.
-  return out;
-}
-
-function maskSvg(html) {
-  return String(html ?? "").replace(/<svg\b[\s\S]*?<\/svg\s*>/gi, blank);
+function shortText(value) {
+  return tidyText(value).slice(0, TECHNICAL_CAPS.textChars);
 }
 
 // ---------------------------------------------------------------------------
 // Section extraction
 // ---------------------------------------------------------------------------
 
-function capList(list, cap, notes, label) {
-  if (list.length <= cap) return { items: list, dropped: 0 };
-  notes.push(`${label}: showing first ${cap} of ${list.length}`);
-  return { items: list.slice(0, cap), dropped: list.length - cap };
+// Keeps the first `cap` items and only counts the others. `make` builds an
+// item, so the work for the ones that are not kept is never done.
+function cappedList(cap) {
+  const items = [];
+  let total = 0;
+  return {
+    items,
+    get total() {
+      return total;
+    },
+    add(make) {
+      total += 1;
+      if (items.length < cap) items.push(make());
+    },
+    // The items, after noting how many were left out.
+    finish(notes, label) {
+      if (total > items.length) notes.push(`${label}: showing first ${items.length} of ${total}`);
+      return items;
+    },
+  };
 }
 
-function extractMetas(masked, notes) {
-  const metas = [];
-  for (const tag of findTags(masked, "meta")) {
-    const attrs = parseAttrs(tag.raw);
-    const charset = attrValue(attrs, "charset");
-    let kind;
-    let key;
-    if (charset !== undefined) {
-      kind = "charset";
-      key = charset;
-    } else {
-      for (const candidate of ["name", "property", "http-equiv", "itemprop"]) {
-        const value = attrValue(attrs, candidate);
-        if (value !== undefined) {
-          kind = candidate;
-          key = value;
-          break;
-        }
-      }
-    }
-    if (!kind) continue;
-    metas.push({
-      kind,
-      key,
-      content: attrValue(attrs, "content"),
-      index: tag.index,
-    });
+// The attributes of every live tag with this name.
+function* attrsOfTags(html, tags, name) {
+  for (const tag of tags) {
+    if (tag.name === name && !tag.closing) yield parseAttrs(html.slice(tag.start, tag.end));
   }
-  return capList(metas, TECHNICAL_CAPS.metas, notes, "meta tags").items;
+}
+
+function extractMetas(html, tags, notes) {
+  const metas = cappedList(TECHNICAL_CAPS.metas);
+  for (const attrs of attrsOfTags(html, tags, "meta")) {
+    const kind = ["charset", "name", "property", "http-equiv", "itemprop"].find((name) => hasAttr(attrs, name));
+    if (kind) metas.add(() => ({ kind, key: attrValue(attrs, kind), content: attrValue(attrs, "content") }));
+  }
+  return metas.finish(notes, "meta tags");
 }
 
 function isSocialMeta(meta) {
@@ -193,116 +117,105 @@ function isSocialMeta(meta) {
   );
 }
 
-function extractLinkTags(masked, baseUrl, notes) {
-  const canonicals = [];
-  const hreflang = [];
-  const icons = [];
-  const feeds = [];
-  for (const tag of findTags(masked, "link")) {
-    const attrs = parseAttrs(tag.raw);
+function extractLinkTags(html, tags, notes) {
+  const canonicals = cappedList(TECHNICAL_CAPS.canonicals);
+  const hreflang = cappedList(TECHNICAL_CAPS.hreflang);
+  const icons = cappedList(TECHNICAL_CAPS.icons);
+  const feeds = cappedList(TECHNICAL_CAPS.feeds);
+  for (const attrs of attrsOfTags(html, tags, "link")) {
     const relRaw = attrValue(attrs, "rel") || "";
     const rel = relRaw.toLowerCase().split(/\s+/).filter(Boolean);
     const href = attrValue(attrs, "href");
     if (href === undefined) continue;
-    if (rel.includes("canonical")) {
-      canonicals.push({ href, resolved: absoluteUrl(href, baseUrl), index: tag.index });
-    }
+    if (rel.includes("canonical")) canonicals.add(() => ({ href }));
     const type = attrValue(attrs, "type");
     if (rel.includes("alternate")) {
       const lang = attrValue(attrs, "hreflang");
-      if (lang !== undefined) hreflang.push({ hreflang: lang, href, index: tag.index });
+      if (lang !== undefined) hreflang.add(() => ({ hreflang: lang, href }));
       // Feed autodiscovery links (RSS, Atom, JSON feed).
       if (type !== undefined && /rss|atom|feed/i.test(type)) {
-        feeds.push({ rel: relRaw, type, href, title: attrValue(attrs, "title"), index: tag.index });
+        feeds.add(() => ({ rel: relRaw, type, href, title: attrValue(attrs, "title") }));
       }
     }
     // Icons matter to AI answer engines too: citations render with favicons.
     if (rel.some((t) => t === "icon" || t.endsWith("-icon"))) {
-      icons.push({
-        rel: relRaw,
-        href,
-        sizes: attrValue(attrs, "sizes"),
-        type,
-        index: tag.index,
-      });
+      icons.add(() => ({ rel: relRaw, href, sizes: attrValue(attrs, "sizes"), type }));
     }
   }
   return {
-    canonicals: capList(canonicals, TECHNICAL_CAPS.canonicals, notes, "canonical links").items,
-    hreflang: capList(hreflang, TECHNICAL_CAPS.hreflang, notes, "hreflang links").items,
-    icons: capList(icons, TECHNICAL_CAPS.icons, notes, "icon links").items,
-    feeds: capList(feeds, TECHNICAL_CAPS.feeds, notes, "feed links").items,
+    canonicals: canonicals.finish(notes, "canonical links"),
+    hreflang: hreflang.finish(notes, "hreflang links"),
+    icons: icons.finish(notes, "icon links"),
+    feeds: feeds.finish(notes, "feed links"),
   };
 }
 
 // The <html> element's lang and dir attributes are the page's primary
 // language signal; capture them from the first <html> tag.
-function extractHtmlAttrs(masked) {
-  const tag = findTags(masked, "html")[0];
-  if (!tag) return {};
-  const attrs = parseAttrs(tag.raw);
+function extractHtmlAttrs(html, tags) {
   const out = {};
-  const lang = attrValue(attrs, "lang");
-  const dir = attrValue(attrs, "dir");
-  if (lang !== undefined) out.lang = lang;
-  if (dir !== undefined) out.dir = dir;
+  for (const attrs of attrsOfTags(html, tags, "html")) {
+    for (const name of ["lang", "dir"]) if (hasAttr(attrs, name)) out[name] = attrValue(attrs, name);
+    break;
+  }
   return out;
 }
 
-function extractTitles(maskedNoSvg, notes) {
-  const titles = findElements(maskedNoSvg, "title").map((el) => tidyText(el.inner));
-  return capList(titles, TECHNICAL_CAPS.titles, notes, "title tags").items;
+function extractBase(html, tags, notes) {
+  const bases = cappedList(TECHNICAL_CAPS.bases);
+  for (const attrs of attrsOfTags(html, tags, "base")) {
+    if (hasAttr(attrs, "href")) bases.add(() => attrValue(attrs, "href"));
+  }
+  if (bases.total > 1) notes.push(`multiple <base> tags (${bases.total}); first one applies`);
+  return bases.items;
 }
 
-function extractBase(masked) {
-  const bases = [];
-  for (const tag of findTags(masked, "base")) {
-    const href = attrValue(parseAttrs(tag.raw), "href");
-    if (href !== undefined) bases.push(href);
-  }
-  return bases;
+function extractTitles(html, tags, closes, notes) {
+  const titles = cappedList(TECHNICAL_CAPS.titles);
+  eachElement(tags, closes, new Set(["title"]), (open, close) => {
+    titles.add(() => tidyText(decodeEntities(innerText(html, tags, open, close))));
+  });
+  return titles.finish(notes, "title tags");
 }
 
-function extractHeadings(maskedNoSvg, notes) {
-  const headings = [];
-  for (let level = 1; level <= 6; level += 1) {
-    for (const el of findElements(maskedNoSvg, `h${level}`)) {
-      const text = tidyText(el.inner.replace(/<[^>]+>/g, " "));
-      headings.push({ level, text, index: el.index });
-    }
-  }
-  headings.sort((a, b) => a.index - b.index);
-  return capList(headings, TECHNICAL_CAPS.headings, notes, "headings").items;
+// The text of a heading or a link. Only its beginning is shown.
+function labelText(html, tags, open, close) {
+  const text = innerText(html, tags, open, close, { separator: " ", enough: 10 * TECHNICAL_CAPS.attrValueChars });
+  return tidyText(decodeEntities(text));
+}
+
+function extractHeadings(html, tags, closes, notes) {
+  const headings = cappedList(TECHNICAL_CAPS.headings);
+  eachElement(tags, closes, new Set(["h1", "h2", "h3", "h4", "h5", "h6"]), (open, close) => {
+    headings.add(() => ({ level: Number(tags[open].name[1]), text: labelText(html, tags, open, close) }));
+  });
+  return headings.finish(notes, "headings");
 }
 
 const JSON_LD_TYPE_RE = /^\s*application\/ld\+json\s*(?:;.*)?$/i;
 
-function extractScripts(rawHtml, notes) {
-  const headEndMatch = /<\/head\s*>/i.exec(rawHtml);
-  const headEnd = headEndMatch ? headEndMatch.index : rawHtml.length;
-  const head = [];
+function extractScripts(html, tags, notes) {
+  const closes = firstCloses(tags);
+  const headClose = tags.findIndex((tag) => tag.name === "head" && tag.closing);
+  const headEnd = headClose === -1 ? tags.length : headClose;
+  const head = cappedList(TECHNICAL_CAPS.headScripts);
   let bodyCount = 0;
   const jsonLdBlocks = [];
-  const re = elementRe("script");
-  let m;
-  while ((m = re.exec(rawHtml))) {
-    const attrs = parseAttrs(m[1]);
-    const type = attrValue(attrs, "type");
-    const isJsonLd = type !== undefined && JSON_LD_TYPE_RE.test(type);
-    if (isJsonLd) jsonLdBlocks.push({ body: m[2], index: m.index });
-    if (m.index < headEnd) {
-      head.push({ attrs, inlineBytes: m[2].length, isJsonLd, index: m.index });
-    } else if (!isJsonLd) {
-      bodyCount += 1;
-    }
-  }
-  const capped = capList(head, TECHNICAL_CAPS.headScripts, notes, "head scripts");
-  return { head: capped.items, headTotal: head.length, bodyCount, jsonLdBlocks };
+  eachElement(tags, closes, new Set(["script"]), (open, close) => {
+    const attrs = parseAttrs(html.slice(tags[open].start, tags[open].end));
+    const isJsonLd = JSON_LD_TYPE_RE.test(attrValue(attrs, "type") || "");
+    const start = tags[open].end;
+    const end = tags[close].start;
+    if (isJsonLd) jsonLdBlocks.push({ start, end });
+    if (open < headEnd) head.add(() => ({ attrs, inlineBytes: end - start, isJsonLd }));
+    else if (!isJsonLd) bodyCount += 1;
+  });
+  return { head: head.finish(notes, "head scripts"), headTotal: head.total, bodyCount, jsonLdBlocks };
 }
 
 // Strip the legacy wrappers CMSes still emit around JSON-LD payloads.
 function unwrapJsonLd(body) {
-  let text = String(body ?? "").trim();
+  let text = body.trim();
   text = text.replace(/^<!--/, "").replace(/-->$/, "").trim();
   text = text.replace(/^\/\/\s*<!\[CDATA\[/, "").replace(/\/\/\s*\]\]>$/, "").trim();
   text = text.replace(/^<!\[CDATA\[/, "").replace(/\]\]>$/, "").trim();
@@ -310,154 +223,119 @@ function unwrapJsonLd(body) {
 }
 
 function summarizeJsonLd(parsed) {
-  const types = [];
+  const types = new Set();
   const collect = (node) => {
     if (!node || typeof node !== "object") return;
-    const t = node["@type"];
-    if (typeof t === "string") types.push(t);
-    else if (Array.isArray(t)) for (const v of t) if (typeof v === "string") types.push(v);
+    for (const type of [node["@type"]].flat()) if (typeof type === "string") types.add(shortText(type));
   };
   collect(parsed);
   const graph = parsed && typeof parsed === "object" ? parsed["@graph"] : undefined;
   if (Array.isArray(graph)) for (const node of graph.slice(0, 20)) collect(node);
   else if (Array.isArray(parsed)) for (const node of parsed.slice(0, 20)) collect(node);
-  const name =
-    parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed.name || parsed["@id"] || ""
-      : "";
-  const topKeys =
-    parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? Object.keys(parsed).slice(0, 12)
-      : [];
-  return { types: [...new Set(types)].slice(0, 12), name: String(name).slice(0, 200), topKeys };
-}
-
-export function extractJsonLd(rawHtml, notes) {
-  const { jsonLdBlocks } = extractScripts(rawHtml, []);
-  const items = [];
-  let invalidCount = 0;
-  for (const block of jsonLdBlocks) {
-    const text = unwrapJsonLd(block.body);
-    if (!text) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      invalidCount += 1;
-      items.push({
-        valid: false,
-        excerpt: san(text).slice(0, TECHNICAL_CAPS.jsonLdInvalidExcerpt),
-        bytes: text.length,
-        index: block.index,
-      });
-      continue;
-    }
-    // Re-serialize from the parsed object only; raw script bodies never reach
-    // the bundle. Pathologically deep values can blow the stringify stack, so
-    // fall back to the flagged path instead of crashing the CLI.
-    let compact;
-    try {
-      compact = JSON.stringify(parsed);
-    } catch {
-      invalidCount += 1;
-      items.push({
-        valid: false,
-        excerpt: san(text).slice(0, TECHNICAL_CAPS.jsonLdInvalidExcerpt),
-        bytes: text.length,
-        note: "could not re-serialize (too deep)",
-        index: block.index,
-      });
-      continue;
-    }
-    if (compact.length > TECHNICAL_CAPS.jsonLdItemBytes) {
-      items.push({
-        valid: true,
-        oversize: true,
-        bytes: compact.length,
-        summary: summarizeJsonLd(parsed),
-        index: block.index,
-      });
-    } else {
-      items.push({ valid: true, compact: san(compact), bytes: compact.length, index: block.index });
-    }
-  }
-  const capped = capList(items, TECHNICAL_CAPS.jsonLdItems, notes, "JSON-LD items");
-  if (invalidCount) notes.push(`JSON-LD: ${invalidCount} block(s) did not parse as JSON`);
-  return { items: capped.items, total: items.length, invalidCount };
-}
-
-function extractMicrodataSummary(masked) {
-  const count = (re) => {
-    const matches = masked.match(re);
-    return matches ? matches.length : 0;
-  };
-  const values = (re) => {
-    const counter = new Map();
-    let m;
-    while ((m = re.exec(masked))) {
-      const value = tidyText(m[1] ?? m[2] ?? m[3] ?? "");
-      if (!value) continue;
-      counter.set(value, (counter.get(value) || 0) + 1);
-    }
-    return [...counter.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20);
-  };
+  const isObject = parsed && typeof parsed === "object" && !Array.isArray(parsed);
+  const name = isObject ? [parsed.name, parsed["@id"]].find((value) => value && typeof value === "string") : "";
   return {
-    itemscope: count(/\bitemscope\b/gi),
-    itemtypes: values(/\bitemtype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi),
-    roles: values(/\brole\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/gi),
+    types: [...types].slice(0, 12),
+    name: shortText(name || ""),
+    topKeys: isObject ? Object.keys(parsed).slice(0, 12).map(shortText) : [],
   };
 }
 
-function extractLinks(maskedNoSvg, baseUrl, pageHost, notes) {
-  const all = [];
-  for (const el of findElements(maskedNoSvg, "a")) {
-    const attrs = parseAttrs(el.open);
+function readJsonLd(text) {
+  const invalid = { valid: false, bytes: text.length };
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ...invalid, excerpt: san(text).slice(0, TECHNICAL_CAPS.jsonLdInvalidExcerpt) };
+  }
+  // Re-serialize from the parsed object only; raw script bodies never reach
+  // the bundle. Pathologically deep values can blow the stringify stack, so
+  // fall back to the flagged path instead of crashing the CLI.
+  let compact;
+  try {
+    compact = JSON.stringify(parsed);
+  } catch {
+    return {
+      ...invalid,
+      excerpt: san(text).slice(0, TECHNICAL_CAPS.jsonLdInvalidExcerpt),
+      note: "could not re-serialize (too deep)",
+    };
+  }
+  if (compact.length > TECHNICAL_CAPS.jsonLdItemBytes) {
+    return { valid: true, oversize: true, bytes: compact.length, summary: summarizeJsonLd(parsed) };
+  }
+  return { valid: true, compact: san(compact), bytes: compact.length };
+}
+
+function extractJsonLd(html, blocks, notes) {
+  const list = cappedList(TECHNICAL_CAPS.jsonLdItems);
+  for (const { start, end } of blocks) {
+    const text = unwrapJsonLd(html.slice(start, end));
+    if (text) list.add(() => readJsonLd(text));
+  }
+  const items = list.finish(notes, "JSON-LD items");
+  const invalidCount = items.filter((item) => !item.valid).length;
+  if (invalidCount) notes.push(`JSON-LD: ${invalidCount} of ${items.length} block(s) shown did not parse as JSON`);
+  return { items, total: list.total, invalidCount };
+}
+
+function extractMicrodataSummary(html, tags) {
+  let itemscope = 0;
+  const itemtypes = new Map();
+  const roles = new Map();
+  const count = (counter, value) => {
+    const text = shortText(value || "");
+    if (text) counter.set(text, (counter.get(text) || 0) + 1);
+  };
+  for (const { name, closing, start, end } of tags) {
+    if (closing || name === GAP) continue;
+    const tag = html.slice(start, end);
+    // Most tags have none of these, and parsing every tag of a page adds up.
+    if (!/item(?:scope|type)|role/i.test(tag)) continue;
+    const attrs = parseAttrs(tag);
+    if (hasAttr(attrs, "itemscope")) itemscope += 1;
+    count(itemtypes, attrValue(attrs, "itemtype"));
+    count(roles, attrValue(attrs, "role"));
+  }
+  const top = (counter) => [...counter.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20);
+  return { itemscope, itemtypes: top(itemtypes), roles: top(roles) };
+}
+
+function extractLinks(html, tags, closes, baseUrl, pageHost, notes) {
+  const links = cappedList(TECHNICAL_CAPS.links);
+  let internalTotal = 0;
+  eachElement(tags, closes, new Set(["a"]), (open, close) => {
+    const attrs = parseAttrs(html.slice(tags[open].start, tags[open].end));
     const href = attrValue(attrs, "href");
-    if (href === undefined || !href || href.startsWith("#")) continue;
-    const resolved = absoluteUrl(href, baseUrl);
-    let internal = false;
-    if (resolved) {
-      try {
-        internal = new URL(resolved).host === pageHost;
-      } catch {
-        internal = false;
-      }
-    }
-    all.push({
+    if (!href || href.startsWith("#")) return;
+    const internal = resolveLink(href, baseUrl)?.host === pageHost;
+    if (internal) internalTotal += 1;
+    links.add(() => ({
       href,
       rel: attrValue(attrs, "rel"),
-      text: tidyText(el.inner.replace(/<[^>]+>/g, " ")).slice(0, 200),
+      text: labelText(html, tags, open, close).slice(0, 200),
       internal,
-      index: el.index,
-    });
-  }
-  const capped = capList(all, TECHNICAL_CAPS.links, notes, "links");
+    }));
+  });
   return {
-    items: capped.items,
-    total: all.length,
-    internalTotal: all.filter((l) => l.internal).length,
-    externalTotal: all.filter((l) => !l.internal).length,
+    items: links.finish(notes, "links"),
+    total: links.total,
+    internalTotal,
+    externalTotal: links.total - internalTotal,
   };
 }
 
-function extractImages(maskedNoSvg, notes) {
-  const all = [];
-  for (const tag of findTags(maskedNoSvg, "img")) {
-    const attrs = parseAttrs(tag.raw);
+function extractImages(html, tags, notes) {
+  const images = cappedList(TECHNICAL_CAPS.images);
+  let missingAlt = 0;
+  for (const attrs of attrsOfTags(html, tags, "img")) {
     const src = attrValue(attrs, "src") ?? attrValue(attrs, "data-src");
     if (src === undefined) continue;
-    all.push({
-      src,
-      alt: hasAttr(attrs, "alt") ? attrValue(attrs, "alt") : undefined,
-      index: tag.index,
-    });
+    if (!hasAttr(attrs, "alt")) missingAlt += 1;
+    images.add(() => ({ src, alt: attrValue(attrs, "alt") }));
   }
-  const capped = capList(all, TECHNICAL_CAPS.images, notes, "images");
-  return {
-    items: capped.items,
-    total: all.length,
-    missingAlt: all.filter((img) => img.alt === undefined).length,
-  };
+  return { items: images.finish(notes, "images"), total: images.total, missingAlt };
 }
 
 // ---------------------------------------------------------------------------
@@ -471,32 +349,31 @@ export function extractTechnical(html, options = {}) {
   const { url = "", headers = {}, redirectChain = [], extraNotes = [] } = options;
   const notes = [];
   const raw = String(html ?? "");
-  const masked = maskInertHtml(raw);
-  const maskedNoSvg = maskSvg(masked);
+  const allTags = options.tags || scanTags(raw);
+  // <noscript> stays visible on purpose: non-JS crawlers parse it.
+  const tags = dropElements(allTags, firstCloses(allTags), (tag) => tag.name === "template");
+  // An inline icon can have a <title> and links of its own.
+  const pageTags = dropElements(tags, firstCloses(tags), (tag) => tag.name === "svg");
+  const closes = firstCloses(pageTags);
 
-  let pageHost = "";
-  try {
-    pageHost = new URL(url).host;
-  } catch {
-    pageHost = "";
-  }
+  const baseHrefs = extractBase(raw, tags, notes);
+  const pageHost = resolveLink(url)?.host || "";
+  // Only the host of a link is looked at, so its base can be cut to the origin.
+  // Resolving every link against a very long address would be slow.
+  const effectiveBase = (resolveLink(baseHrefs[0], url) || resolveLink(url))?.origin;
 
-  const baseHrefs = extractBase(masked);
-  const effectiveBase = (baseHrefs.length && absoluteUrl(baseHrefs[0], url)) || url;
-  if (baseHrefs.length > 1) notes.push(`multiple <base> tags (${baseHrefs.length}); first one applies`);
-
-  const metasAll = extractMetas(masked, notes);
+  const metasAll = extractMetas(raw, tags, notes);
   const metas = metasAll.filter((m) => !isSocialMeta(m));
   const socials = metasAll.filter(isSocialMeta);
-  const { canonicals, hreflang, icons, feeds } = extractLinkTags(masked, effectiveBase, notes);
-  const htmlAttrs = extractHtmlAttrs(masked);
-  const titles = extractTitles(maskedNoSvg, notes);
-  const headings = extractHeadings(maskedNoSvg, notes);
-  const scripts = extractScripts(raw, notes);
-  const jsonLd = extractJsonLd(raw, notes);
-  const micro = extractMicrodataSummary(masked);
-  const links = extractLinks(maskedNoSvg, effectiveBase, pageHost, notes);
-  const images = extractImages(maskedNoSvg, notes);
+  const { canonicals, hreflang, icons, feeds } = extractLinkTags(raw, tags, notes);
+  const htmlAttrs = extractHtmlAttrs(raw, tags);
+  const titles = extractTitles(raw, pageTags, closes, notes);
+  const headings = extractHeadings(raw, pageTags, closes, notes);
+  const scripts = extractScripts(raw, tags, notes);
+  const jsonLd = extractJsonLd(raw, scripts.jsonLdBlocks, notes);
+  const micro = extractMicrodataSummary(raw, tags);
+  const links = extractLinks(raw, pageTags, closes, effectiveBase, pageHost, notes);
+  const images = extractImages(raw, pageTags, notes);
 
   // Header values get the same visible "..." truncation marker as attribute
   // values; a bare slice would make a long CSP look like corrupted output.
@@ -526,7 +403,7 @@ export function extractTechnical(html, options = {}) {
   const declaredCharset =
     metaCharsetEntry?.key || /charset=([^;\s]+)/i.exec(httpEquivType?.content || "")?.[1] || "";
   const charset = { header: headerCharset, declared: declaredCharset };
-  const effective = (declaredCharset || headerCharset || "").toLowerCase();
+  const effective = shortText(declaredCharset || headerCharset).toLowerCase();
   if (effective && effective !== "utf-8" && effective !== "utf8") {
     notes.push(`declared charset is ${effective}; exporter decodes utf-8, text may be mis-decoded`);
   }
@@ -544,7 +421,7 @@ export function extractTechnical(html, options = {}) {
     charset,
     htmlAttrs,
     titles,
-    baseHrefs: baseHrefs.map((h) => san(h)),
+    baseHrefs,
     metas,
     socials,
     canonicals,
@@ -570,9 +447,9 @@ export function extractTechnical(html, options = {}) {
 // page bytes can never terminate the block early. Never mutate content.
 export function fence(content, lang = "") {
   const text = String(content ?? "");
-  const runs = text.match(/`+/g);
-  const size = Math.max(3, (runs ? Math.max(...runs.map((r) => r.length)) : 0) + 1);
-  const marks = "`".repeat(size);
+  let longestRun = 2;
+  for (const [run] of text.matchAll(/`+/g)) longestRun = Math.max(longestRun, run.length);
+  const marks = "`".repeat(longestRun + 1);
   return `${marks}${lang}\n${text}\n${marks}`;
 }
 

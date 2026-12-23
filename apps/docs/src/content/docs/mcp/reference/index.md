@@ -3,10 +3,11 @@ title: MCP reference
 description: Credits, limits and troubleshooting for the Sleepwalker MCP server.
 ---
 
-Use the MCP reference pages when you build or debug an MCP connection.
+Look here when you build a client, or when a connection or a tool call does not
+work.
 
 | Page | Use it for |
 |---|---|
-| [Credits](credits.md) | Credit costs and the `billing` block that MCP action tools return. |
-| [Limits](limits.md) | Payload, polling, batch and rate limits. |
-| [Troubleshooting](troubleshooting.md) | Connection failures, missing tools, auth errors and credit issues. |
+| [Credits](credits.md) | What each tool uses, and the `billing` block in the answers. |
+| [Limits](limits.md) | Result sizes, rate limits and polling. |
+| [Troubleshooting](troubleshooting.md) | Connection problems, missing tools and error messages. |

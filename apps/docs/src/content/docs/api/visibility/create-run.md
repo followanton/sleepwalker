@@ -1,13 +1,13 @@
 ---
 title: Create visibility run
-description: Queue a persisted AI Visibility run across prompts, platforms, models, and markets for a target entity.
+description: Queue an AI Visibility run across prompts, platforms, models and markets for a target entity.
 ---
 
-Queues a persisted AI Visibility run.
+Queues an AI Visibility run.
 
 An AI Visibility run is made of probes. One probe is one prompt sent to one supported platform and market for one target entity.
 
-Use this endpoint when you want results that are saved, metered in credits, pollable and visible in the console.
+Sleepwalker stores the run, so you can poll for its results and read them again later. To repeat the same check every day or every week, create a [saved test](../tests/create.md) instead.
 
 Successful create requests return `200 OK` with the queued run handle.
 
@@ -43,9 +43,9 @@ Use `runs:read` as well if the same key will poll the run.
 | `probes` | object[] | Conditional | Explicit probe list. Use instead of `prompts` x `platforms` when each probe needs custom metadata. |
 | `models` | object | No | Per-platform model overrides for matrix mode, for example `{"openai": "gpt-6.1-sol"}`. Platforms not listed use their default model. Not allowed together with `probes`. |
 | `competitors` | string[] | No | Competitor names to detect in responses and summaries. Maximum 10. |
-| `language` | string | No | Default language for matrix probes. Defaults to `en`. |
-| `country` | string | No | Default country/market for matrix probes. Defaults to `US`. |
-| `idempotency_key` | string | No | Retry-safe key. Maximum 160 characters. |
+| `language` | string | No | Language code such as `en` or `de`, for every probe without its own. Defaults to `en`. |
+| `country` | string | No | Two-letter country code such as `US` or `DE`, for every probe without its own. Defaults to `US`. |
+| `idempotency_key` | string | No | Retry-safe key. Maximum 160 characters, without line breaks or other control characters. |
 
 You must provide either:
 
@@ -197,8 +197,8 @@ curl -s http://localhost:8000/v1/visibility/runs \
 
 ```json
 {
-  "action_decision_id": "9c2d4e6f-...",
-  "run_id": "22222222-...",
+  "action_decision_id": "9c2d4e6f-0000-0000-0000-000000000000",
+  "run_id": "22222222-2222-2222-2222-222222222222",
   "status": "queued",
   "estimated_credits": "4.00",
   "reserved_credits": "4.00",
@@ -213,7 +213,7 @@ curl -s http://localhost:8000/v1/visibility/runs \
 
 ## Partial queueing
 
-If the account has enough credits for only part of a requested run, Sleepwalker can queue the funded probes and mark the rest as skipped.
+If the balance covers only part of a requested run, Sleepwalker queues the probes it covers and skips the rest.
 
 ```json
 {
@@ -225,9 +225,9 @@ If the account has enough credits for only part of a requested run, Sleepwalker 
 }
 ```
 
-The queued probes stay available. Skipped probes show as not run because of insufficient credits.
+The example is shortened. The queued probes run as usual, and the run ends as `partially_completed`. Skipped probes have the status `cancelled` and the error code `insufficient_credits`.
 
-See [Credit Lifecycle](../../self-hosting/credits.md#credit-lifecycle) for reservation, settlement, and release behavior.
+See [Credit lifecycle](../../self-hosting/credits.md#credit-lifecycle) for reservation, settlement, and release behavior.
 
 ## Credits
 
@@ -246,7 +246,7 @@ Examples with the catalog prices of this release (check the endpoint on your ins
 
 ## Polling
 
-Poll [Get visibility run](get-run.md) until `status` is `completed`, `failed` or another terminal state. Sleepwalker does not send webhooks: polling is the supported way to detect completion.
+Poll [Get visibility run](get-run.md) until `status` is `completed`, `partially_completed`, `failed` or `cancelled`. Sleepwalker does not send webhooks: polling is the supported way to detect completion.
 
 Recommended polling interval: 10 to 30 seconds.
 
@@ -259,7 +259,7 @@ Most small runs complete within a few minutes. Larger runs depend on probe count
 | `400` | Invalid URL, whitespace-only target entity, or invalid probe or model combination. A platform without a provider key on the engine fails with `detail.reason = "platform_not_configured"`. |
 | `401` | Missing or invalid API key. |
 | `402` | No probes can be queued because credits are insufficient. |
-| `403` | API key is missing `visibility:runs:create`, or this action is unavailable. |
+| `403` | API key is missing `visibility:runs:create`, or AI Visibility endpoints are turned off (`ENABLE_VISIBILITY_ACTION_ENDPOINTS=false`). |
 | `422` | Required fields are missing, have the wrong type, or violate a declared field bound. |
 
 API-key rate limits and temporary server errors are documented in [Errors](../../reference/errors.md).

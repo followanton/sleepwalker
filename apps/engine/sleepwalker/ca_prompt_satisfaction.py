@@ -23,7 +23,17 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sleepwalker import perplexity_agent
-from sleepwalker.ca_utils import call_llm_with_retry, parse_json_response, build_i18n_language_only_prompt
+from sleepwalker.ca_serializer import limit_content_view
+from sleepwalker.ca_utils import (
+    MAX_RAW_RESPONSE_CHARS,
+    build_i18n_language_only_prompt,
+    call_llm_with_retry,
+    parse_json_response,
+)
+from sleepwalker.env_settings import env_int, env_text
+from sleepwalker.extractors.limits import clip
+from sleepwalker.provider_clients import perplexity_client
+from sleepwalker.redaction import provider_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -32,17 +42,19 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 PERPLEXITY_API_KEY_ENV = "PERPLEXITY_API_KEY"
-PERPLEXITY_BASE_URL = perplexity_agent.PERPLEXITY_AGENT_BASE_URL
 PERPLEXITY_MAX_TOKENS = 2000
 MAX_PROMPTS = 5
+MAX_PROMPT_CHARS = 500
+# Longest text of each field in an answer. The recommendation prompt repeats them.
+MAX_ANSWER_CHARS = 2_000
 
 
 def _get_model() -> str:
-    return os.getenv("PERPLEXITY_MODEL", "sonar")
+    return env_text("PERPLEXITY_MODEL", "sonar")
 
 
 def _get_timeout() -> int:
-    return int(os.getenv("PERPLEXITY_TIMEOUT_SECONDS", "45"))
+    return env_int("PERPLEXITY_TIMEOUT_SECONDS", 45)
 
 
 _CITATION_RE = re.compile(r"\[(?:web:)?\d+\]")
@@ -128,6 +140,7 @@ def analyze_prompt_satisfaction(
 
     if not content_view or len(content_view.strip()) < 20:
         return _error_result("Content view is empty or too short")
+    content_view = limit_content_view(content_view)
 
     if not prompts:
         return _error_result("No prompts provided for analysis")
@@ -136,18 +149,13 @@ def analyze_prompt_satisfaction(
     prompts = prompts[:MAX_PROMPTS]
 
     try:
-        from openai import OpenAI
+        client = perplexity_client(api_key, _get_timeout())
     except ImportError:
         return _error_result("openai package not installed")
 
     model = _get_model()
-    client = OpenAI(
-        api_key=api_key,
-        base_url=PERPLEXITY_BASE_URL,
-        timeout=_get_timeout(),
-    )
 
-    prompts_text = "\n".join(f"- {p}" for p in prompts)
+    prompts_text = "\n".join(f"- {clip(str(p), MAX_PROMPT_CHARS)}" for p in prompts)
     user_message = (
         f"Page URL: {url or 'N/A'}\n\n"
         f"Prompts to analyze:\n{prompts_text}\n\n"
@@ -171,8 +179,9 @@ def analyze_prompt_satisfaction(
             label="Prompt satisfaction analysis",
         )
     except Exception as exc:
-        logger.exception("Prompt satisfaction analysis failed")
-        return _error_result(f"Perplexity API error: {exc}")
+        error = provider_error_text(exc)
+        logger.error("Prompt satisfaction analysis failed: %s", error)
+        return _error_result(f"Perplexity API error: {error}")
 
     elapsed = round(time.monotonic() - t0, 2)
     raw_content = perplexity_agent.response_text(response)
@@ -188,15 +197,13 @@ def analyze_prompt_satisfaction(
 
     # Clean citation markers from text fields
     cleaned = []
-    for item in prompt_analysis:
+    for item in prompt_analysis[:MAX_PROMPTS]:
         if isinstance(item, dict):
             cleaned.append({
-                "prompt": _strip_citations(str(item.get("prompt", ""))),
-                "match_reason": _strip_citations(str(item.get("match_reason", ""))),
-                "gap": _strip_citations(str(item.get("gap", ""))),
-                "action": _strip_citations(str(item.get("action", ""))),
+                field: clip(_strip_citations(str(item.get(field, ""))), MAX_ANSWER_CHARS)
+                for field in ("prompt", "match_reason", "gap", "action")
             })
-    
+
     logger.info("Analyzed %d prompts in %.2fs", len(cleaned), elapsed)
 
     return {
@@ -218,6 +225,6 @@ def _error_result(message: str, raw_response: Optional[str] = None) -> Dict[str,
         "error": message,
     }
     if raw_response is not None:
-        result["raw_response"] = raw_response
+        result["raw_response"] = clip(raw_response, MAX_RAW_RESPONSE_CHARS)
     return result
 

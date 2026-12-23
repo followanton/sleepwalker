@@ -1,72 +1,66 @@
 ---
 title: MCP setup
-description: Connect an MCP client to your Sleepwalker instance with a bearer token or, when configured, OAuth.
+description: Connect Claude Code, Cursor, Claude Desktop, hosted connectors and other MCP clients to your Sleepwalker server.
 ---
 
-## Start the MCP server
+This page connects MCP clients to the full app. To run the MCP server only on
+your own computer, without Docker, see [Local mode](local.md).
 
-The MCP server is optional. Start it in one of two ways:
+## Before you start
 
-- With Docker Compose, add the `mcp` profile:
+You need the [full app](../self-hosting/index.md) and an MCP token. Its MCP
+server is up when `http://localhost:8002/health` answers.
 
-  ```bash
-  docker compose -f deploy/compose/docker-compose.yml --profile mcp up --build
-  ```
+`manage.py setup` printed your first token. Create another one for each further
+client, so that you can revoke them one by one:
 
-- On your machine, from `apps/engine`:
-
-  ```bash
-  uv run uvicorn mcp_server_cloud:app --port 8002
-  ```
-
-The server needs `SUPABASE_URL`, `SUPABASE_ANON_KEY`,
-`SUPABASE_SERVICE_ROLE_KEY` and the same `ENGINE_INTERNAL_MCP_SECRET` as the
-engine. See [Configuration](../self-hosting/configuration.md#mcp-server).
-
-## Endpoint
-
-```text
-http://localhost:8002/mcp
+```bash
+docker compose -f deploy/compose/docker-compose.yml exec engine \
+  python manage.py tokens create --name "Cursor on my laptop"
 ```
 
-On a server, use the public HTTPS address you configured in
-`MCP_PUBLIC_BASE_URL` followed by `/mcp`. The console's **MCP** screen shows the
-endpoint.
+Add `--read-only` for a client that should read results and not start anything.
+The token is shown once. If you lose it, revoke it and create a new one.
+[Administration](../self-hosting/administration.md#mcp-tokens) has all options.
 
-## Choose an auth method
+The examples below use the address of a server on your own computer,
+`http://localhost:8002/mcp`. For a server elsewhere, use its public HTTPS
+address followed by `/mcp`.
 
-| Method | Best for | Notes |
-|---|---|---|
-| Bearer token | Local clients, proxies, scripts and custom automation. | You create a revocable token in the console and send it as an `Authorization` header. |
-| OAuth | Hosted clients that support remote MCP sign-in. | Needs a public HTTPS address and configuration on your instance. |
+## Claude Code
 
-Bearer tokens work on every instance, including `localhost`. OAuth stays off
-until you set it up.
-
-## Bearer token connection
-
-1. Sign in to the console.
-2. Open **MCP**.
-3. Enter a token name. Keep **Allow actions** on if the agent should start
-   runs, or turn it off for a read-only token.
-4. Select **Generate** and copy the token right away.
-5. Store the token in the client, a password manager or a local secret store.
-
-Tokens start with `sw_mcp_live_`. The console shows the raw token once. If you
-lose it, revoke it and create a new one.
-
-Send it as:
-
-```http
-Authorization: Bearer $SLEEPWALKER_MCP_TOKEN
+```bash
+claude mcp add --transport http sleepwalker http://localhost:8002/mcp \
+  --header "Authorization: Bearer sw_mcp_live_..."
 ```
 
-Do not put MCP tokens in URLs, screenshots, issue trackers or shared logs.
+This adds the server to the current project. Add `--scope user` for all your
+projects. `claude mcp list` checks the connection.
 
-## Desktop clients with mcp-remote
+## Cursor
 
-Some desktop MCP clients only start local stdio servers. For those clients, use
-the `mcp-remote` proxy and pass the bearer token as a header:
+Add the server to `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "sleepwalker": {
+      "url": "http://localhost:8002/mcp",
+      "headers": {
+        "Authorization": "Bearer <your MCP token>"
+      }
+    }
+  }
+}
+```
+
+## Claude Desktop
+
+Claude Desktop starts local programs from its configuration file. The program
+`mcp-remote` connects it to your server and sends the token. It needs Node.js.
+Add this to `claude_desktop_config.json`, which is in
+`~/Library/Application Support/Claude/` on macOS and in `%APPDATA%\Claude\` on
+Windows:
 
 ```json
 {
@@ -91,53 +85,62 @@ the `mcp-remote` proxy and pass the bearer token as a header:
 }
 ```
 
-Replace the address with your HTTPS endpoint when the server is not on your
-machine. Keep the token in the environment block or a local secret store, not
-in a file you share.
+Restart Claude Desktop after you save the file. Other clients that only start
+local servers work the same way.
+
+## Other clients
+
+Any client that supports the Streamable HTTP transport and custom headers can
+connect. It needs the endpoint and this header:
+
+```http
+Authorization: Bearer $SLEEPWALKER_MCP_TOKEN
+```
+
+Keep the token in the client's settings, an environment variable or a password
+manager. Do not put it into URLs, screenshots, issues or shared files.
 
 ## OAuth connection
 
-OAuth needs a public HTTPS address for the MCP server and the client's callback
-URL in `MCP_OAUTH_REDIRECT_URIS`. Set it up first as described in
-[Security](../self-hosting/security.md#mcp-oauth). Then:
+Connectors that run in the cloud, such as those of Claude on the web and
+ChatGPT, connect with OAuth. They cannot reach `localhost`, so the MCP server
+needs a public HTTPS address. Set that up first, as
+[Security](../self-hosting/security.md#mcp-oauth) describes. Then:
 
-1. Open the MCP or connector settings in your client.
-2. Add your MCP endpoint, for example `https://mcp.sleepwalker.example.com/mcp`.
-3. Enter the client ID and client secret you configured.
-4. Start the authorization flow. The client opens your instance's sign-in
-   page.
-5. Sign in with your Sleepwalker account, review the requested access and
-   authorize the connection.
+1. Open the connector settings of your client and add a connector with your
+   endpoint, for example `https://mcp.sleepwalker.example.com/mcp`.
+2. Enter the client ID and the client secret from your settings.
+3. Connect. Your browser opens the approval page of your server. It shows which
+   app asks and what it asks for.
+4. Paste one of your MCP tokens and select **Authorize**.
 
-The easiest way to get an account is to sign up in the console first. The
-sign-in page only has a sign-up form when the MCP server has
-`MCP_OAUTH_ALLOW_SIGNUP` turned on, and it is off by default. With email
-confirmation on in Supabase Auth, the form asks for the confirmation code from
-the sign-up email, so the confirmation email template must include the code
-(`{{ .Token }}`).
-
-After authorization, the client can read reports and run the action tools.
-Actions use the account's credits.
+The app never sees the token you paste. It gets a token of its own, with the
+access it asked for and at most the access of yours. Paste a read-only token to
+let it only read. The app's token works for 30 days, but never longer than the
+token you paste. Then you approve the app again.
 
 ## First test
 
-After connecting, ask your client to call:
+Ask your client:
 
 ```text
-list_sleepwalker_tests
+Use Sleepwalker to list my saved tests.
 ```
 
-A working connection returns the account's own saved tests. A new account has
-none yet, so an empty list is a success.
+It calls `list_sleepwalker_tests`. A new account has no saved tests yet, so an
+empty list means that the connection works. If it does not,
+[Troubleshooting](reference/troubleshooting.md) explains the messages.
 
-If the tool list is empty or only shows read tools, check the token's access on
-the **MCP** screen, check that `MCP_ENABLE_WRITE_TOOLS` is on, and reconnect
-the client.
+## Take access away
 
-## Revocation
+List the tokens and revoke the one that belongs to the client:
 
-Revoke bearer tokens on the console's **MCP** screen. Each OAuth connection is
-also stored as an MCP token, so it appears on the same screen and you can
-revoke it there. You can also remove the connector in the MCP client.
+```bash
+docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py tokens list
+docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py tokens revoke <id>
+```
 
-Revocation applies to the next tool call.
+An app that connected with OAuth has its own token in this list. It starts with
+`sw_mcp_live_app_` and shows the name of the app. Revoke that one to stop this
+app. If you revoke the token you pasted on the approval page, every app it
+approved stops. The next call of the client fails.

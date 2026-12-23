@@ -17,11 +17,14 @@ guaranteed response time, but questions and reports are read.
 - Read the [self-hosting guide](apps/docs/src/content/docs/self-hosting/index.md)
   and the [configuration reference](apps/docs/src/content/docs/self-hosting/configuration.md).
 - Search the existing issues and discussions.
+- Check the state of your instance:
+  `docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py status`.
 - Check the service logs:
-  `docker compose -f deploy/compose/docker-compose.yml logs engine worker`.
+  `docker compose -f deploy/compose/docker-compose.yml logs engine worker mcp`.
 
 ## A good question or bug report
 
-- says which version you run (release tag or commit) and how you run it;
+- says which version you run (release tag or commit), how you run it, and which
+  database you use;
 - lists the steps that lead to the problem, and what you expected instead;
 - includes the relevant log lines, with API keys, tokens and passwords removed.

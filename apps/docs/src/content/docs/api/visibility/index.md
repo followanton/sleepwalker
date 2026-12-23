@@ -3,7 +3,7 @@ title: AI Visibility API
 description: Create and read AI Visibility runs through the Sleepwalker API.
 ---
 
-AI Visibility endpoints queue prompt/platform probe runs and read their status and results.
+AI Visibility endpoints queue runs of prompts on AI platforms and read their status and results. To repeat a run every day or every week, use the [saved tests API](../tests/index.md).
 
 | Endpoint | Page |
 |---|---|

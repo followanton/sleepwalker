@@ -5,17 +5,13 @@ maintained when time allows, so this list shows direction, not dates.
 
 ## Next
 
-- The first tagged release, 0.1.0: engine and console images on the GitHub
-  container registry, with a software bill of materials and build provenance.
-- A CI smoke test that starts the Docker Compose stack against a fresh local
-  Supabase stack and calls the engine.
-- An MCP registry entry that points to the self-hosted MCP server image.
+- The app image on the GitHub container registry, with a software bill of
+  materials and build provenance.
+- An MCP registry entry that points to that image.
 - A published docs site.
 
 ## Soon
 
-- A setup command that creates the first user, grants credits and creates an
-  API key and an MCP token in one step.
 - Deployment templates for common hosting platforms.
 - Higher-fidelity and multi-page OKF export (crawl and `okf validate`).
 
@@ -26,11 +22,18 @@ maintained when time allows, so this list shows direction, not dates.
 
 ## Shipped
 
+- Version 0.2.0: MCP server, API and CLI only, without a web console, on any
+  PostgreSQL 14 or newer.
+- A setup command that creates the first account with its credits, an API key and
+  an MCP token in one step.
+- Saved tests that are created, changed and deleted through the API, the MCP
+  server and the CLI.
+- A CI job that follows the quickstart and tests the running app.
 - A CLI default that points at a local engine: CLI 0.5.0 and newer talk to
   `http://localhost:8000`, so `SLEEPWALKER_API_BASE_URL` is only needed for an
   engine somewhere else.
-- The full app is open source: engine, worker, scheduler, MCP server, console
-  and docs, with a Docker Compose setup that runs on your own AI provider keys.
+- The full app is open source: engine, worker, scheduler, MCP server and docs,
+  with a Docker Compose setup that runs on your own AI provider keys.
 - Page content serialization as part of the open-source engine.
 - Technical snapshot in every free, local `sleepwalker okf export`
   (`--technical` exports it alone).

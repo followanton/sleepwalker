@@ -8,7 +8,7 @@ import engine_service as engine
 from tests.test_engine_service import _VisibilityFakeClient, _normalize_public_test_url
 
 
-@pytest.mark.parametrize('source,depth,price', [('scheduler', 'score', 3), ('dashboard', 'full', 6)])
+@pytest.mark.parametrize('source,depth,price', [('scheduler', 'score', 3), ('api', 'full', 6)])
 def test_ci_reservation_matches_execution_depth(monkeypatch, source, depth, price):
     reserve = Mock(return_value={})
     monkeypatch.setattr(engine, '_reserve_one_off_action_credits', reserve)
@@ -44,6 +44,8 @@ def test_scheduler_failed_result_write_holds_claim_without_refund(monkeypatch):
     calls = []
     def rpc(name, params):
         calls.append((name, params))
+        if name in ('close_interrupted_scheduled_tests', 'release_interrupted_actions'):
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=0))
         if name == 'claim_due_scheduled_test':
             return SimpleNamespace(execute=lambda: SimpleNamespace(data=row))
         if name == 'complete_scheduled_test_claim':
@@ -52,7 +54,7 @@ def test_scheduler_failed_result_write_holds_claim_without_refund(monkeypatch):
         assert name == 'finish_scheduled_test_claim'
         return SimpleNamespace(execute=lambda: SimpleNamespace(data=True))
     db = SimpleNamespace(rpc=rpc)
-    monkeypatch.setattr(engine, '_get_supabase_client', lambda: db)
+    monkeypatch.setattr(engine, 'get_database', lambda: db)
     monkeypatch.setattr(engine, 'SCHEDULER_BATCH_SIZE', 1)
     monkeypatch.setattr(engine, '_reconcile_credit_settlements', lambda *a: None)
     monkeypatch.setattr(engine, '_cleanup_old_run_dirs', lambda: None)
@@ -68,7 +70,9 @@ def test_scheduler_failed_result_write_holds_claim_without_refund(monkeypatch):
     monkeypatch.setattr(engine, '_release_one_off_action_credits_safely', refund)
     result = engine._scheduler_tick_locked()
     assert result.results[0]['reason'] == 'scheduled_work_interrupted'
-    assert [n for n, _ in calls] == ['claim_due_scheduled_test', 'complete_scheduled_test_claim', 'finish_scheduled_test_claim']
+    assert [n for n, _ in calls] == [
+        'close_interrupted_scheduled_tests', 'release_interrupted_actions', 'claim_due_scheduled_test',
+        'complete_scheduled_test_claim', 'finish_scheduled_test_claim']
     assert calls[-1][1]['p_claim_token'] == 'claim'
     assert calls[-1][1]['p_reason'] == 'scheduled_work_interrupted'
     refund.assert_not_called()

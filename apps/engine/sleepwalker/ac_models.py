@@ -5,13 +5,13 @@ per platform, and what each choice costs. Everything that needs model names
 or model prices derives from this catalog:
 
 - ``actions.py`` builds its per-platform allowlist from it, so run creation
-  (public API probes/matrix, MCP, dashboard) validates against one list, and
+  (API and MCP, as probes or as a matrix) validates against one list, and
   prices probes through ``model_credit_units``.
 - ``ac_query.py`` falls back to the catalog default when neither a per-run
   override nor a ``*_MODEL`` env var is set, and applies per-model timeouts.
 - ``GET /v1/visibility/models`` and MCP model discovery serve
   ``visibility_model_catalog_payload()`` so consumers do not hardcode model ids
-  or prices. Dashboard and CLI support must be verified independently.
+  or prices.
 
 Model resolution precedence at query time (see ac_query._query_platform):
 

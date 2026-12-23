@@ -19,7 +19,17 @@ import os
 import time
 from typing import Any, Dict, Optional
 
-from sleepwalker.ca_utils import call_llm_with_retry, parse_json_response, build_i18n_language_only_prompt
+from sleepwalker.ca_serializer import limit_content_view
+from sleepwalker.ca_utils import (
+    MAX_RAW_RESPONSE_CHARS,
+    build_i18n_language_only_prompt,
+    call_llm_with_retry,
+    parse_json_response,
+)
+from sleepwalker.env_settings import env_int, env_text
+from sleepwalker.extractors.limits import clip
+from sleepwalker.provider_clients import openai_client
+from sleepwalker.redaction import provider_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -29,15 +39,17 @@ logger = logging.getLogger(__name__)
 
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 NUM_PROMPTS = 5
+MAX_PROMPT_CHARS = 500  # AI Visibility refuses longer prompts
+MAX_BRAND_CHARS = 200
 MAX_TOKENS = 4000  # covers reasoning tokens as well as the JSON answer
 
 
 def _get_model() -> str:
-    return os.getenv("AC_PROMPT_MODEL", "gpt-6-luna")
+    return env_text("AC_PROMPT_MODEL", "gpt-6-luna")
 
 
 def _get_timeout() -> int:
-    return int(os.getenv("AC_PROMPT_TIMEOUT_SECONDS", "30"))
+    return env_int("AC_PROMPT_TIMEOUT_SECONDS", 30)
 
 
 # ---------------------------------------------------------------------------
@@ -108,17 +120,17 @@ def generate_prompts(
 
     if not content_view or len(content_view.strip()) < 20:
         return _error_result("Content view is empty or too short")
+    content_view = limit_content_view(content_view)
 
     try:
-        from openai import OpenAI
+        client = openai_client(api_key, _get_timeout())
     except ImportError:
         return _error_result("openai package not installed")
 
     model = _get_model()
-    client = OpenAI(api_key=api_key, timeout=_get_timeout())
 
     user_message = (
-        f"Brand/Company: {brand_name}\n"
+        f"Brand/Company: {clip(brand_name or '', MAX_BRAND_CHARS)}\n"
         f"Page URL: {url or 'N/A'}\n\n"
         f"Page content:\n{content_view}"
     )
@@ -143,8 +155,9 @@ def generate_prompts(
             label="AC prompt generation",
         )
     except Exception as exc:
-        logger.exception("Prompt generation failed")
-        return _error_result(f"OpenAI API error: {exc}")
+        error = provider_error_text(exc)
+        logger.error("Prompt generation failed: %s", error)
+        return _error_result(f"OpenAI API error: {error}")
 
     elapsed = round(time.monotonic() - t0, 2)
     raw_content = response.choices[0].message.content or ""
@@ -160,8 +173,10 @@ def generate_prompts(
     if not isinstance(prompts, list):
         return _error_result("Invalid prompts format in response")
 
-    # Ensure all items are strings and cap at NUM_PROMPTS
-    prompts = [str(p).strip() for p in prompts if isinstance(p, str) and p.strip()]
+    # Ensure all items are short strings and cap at NUM_PROMPTS
+    prompts = [
+        clip(p.strip(), MAX_PROMPT_CHARS) for p in prompts if isinstance(p, str) and p.strip()
+    ]
     prompts = prompts[:NUM_PROMPTS]
 
     logger.info("Generated %d prompts in %.2fs", len(prompts), elapsed)
@@ -185,6 +200,6 @@ def _error_result(message: str, raw_response: Optional[str] = None) -> Dict[str,
         "error": message,
     }
     if raw_response is not None:
-        result["raw_response"] = raw_response
+        result["raw_response"] = clip(raw_response, MAX_RAW_RESPONSE_CHARS)
     return result
 

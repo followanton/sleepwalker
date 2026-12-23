@@ -11,24 +11,19 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 MCP_TOKEN_PREFIX = "sw_mcp_live_"
+# Tokens that apps get through OAuth. The stored hash covers the whole token, so an
+# app cannot take the mark off.
+MCP_APP_TOKEN_PREFIX = MCP_TOKEN_PREFIX + "app_"
 DEFAULT_MCP_SCOPES = ("tests:read", "runs:read")
-MCP_RUNS_WRITE_SCOPE = "runs:write"
+MCP_TESTS_WRITE_SCOPE = "tests:write"
 MCP_PAGES_CONTENT_SERIALIZE_SCOPE = "pages:content:serialize"
 MCP_VISIBILITY_PROMPTS_SUGGEST_SCOPE = "visibility:prompts:suggest"
 MCP_VISIBILITY_RUNS_CREATE_SCOPE = "visibility:runs:create"
 MCP_CONTENT_TRENDS_DISCOVER_SCOPE = "content_intelligence:trends:discover"
 MCP_CONTENT_SCORE_SCOPE = "content_intelligence:content:score"
 MCP_CONTENT_RUNS_CREATE_SCOPE = "content_intelligence:runs:create"
-MCP_WRITE_SCOPES = (
-    MCP_RUNS_WRITE_SCOPE,
-    MCP_PAGES_CONTENT_SERIALIZE_SCOPE,
-    MCP_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
-    MCP_VISIBILITY_RUNS_CREATE_SCOPE,
-    MCP_CONTENT_TRENDS_DISCOVER_SCOPE,
-    MCP_CONTENT_SCORE_SCOPE,
-    MCP_CONTENT_RUNS_CREATE_SCOPE,
-)
 MCP_ACTION_SCOPES = (
+    MCP_TESTS_WRITE_SCOPE,
     MCP_PAGES_CONTENT_SERIALIZE_SCOPE,
     MCP_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
     MCP_VISIBILITY_RUNS_CREATE_SCOPE,
@@ -36,8 +31,7 @@ MCP_ACTION_SCOPES = (
     MCP_CONTENT_SCORE_SCOPE,
     MCP_CONTENT_RUNS_CREATE_SCOPE,
 )
-MCP_LEGACY_WRITE_ALIAS_SCOPES = (MCP_RUNS_WRITE_SCOPE,)
-SUPPORTED_MCP_SCOPES = tuple(sorted((*DEFAULT_MCP_SCOPES, *MCP_WRITE_SCOPES)))
+SUPPORTED_MCP_SCOPES = tuple(sorted((*DEFAULT_MCP_SCOPES, *MCP_ACTION_SCOPES)))
 
 
 class McpAuthError(Exception):
@@ -49,6 +43,13 @@ class McpAuthError(Exception):
         self.status_code = status_code
 
 
+class McpScopeError(McpAuthError):
+    """The token is fine, but it does not have the access that the work needs."""
+
+    def __init__(self):
+        super().__init__("MCP token is missing required scope", status_code=403)
+
+
 @dataclass(frozen=True)
 class McpTokenRecord:
     token_id: str
@@ -58,10 +59,10 @@ class McpTokenRecord:
     expires_at: Optional[str] = None
 
 
-def generate_mcp_token() -> str:
+def generate_mcp_token(prefix: str = MCP_TOKEN_PREFIX) -> str:
     """Generate a high-entropy opaque token. Show it once; never store raw."""
 
-    return MCP_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    return prefix + secrets.token_urlsafe(32)
 
 
 def hash_mcp_token(token: str) -> str:
@@ -71,7 +72,7 @@ def hash_mcp_token(token: str) -> str:
 
 
 def token_display_prefix(token: str) -> str:
-    """Safe token hint for UI display and lookup debugging."""
+    """The first characters, which lists may show."""
 
     return token[: min(len(token), len(MCP_TOKEN_PREFIX) + 8)]
 
@@ -87,17 +88,6 @@ def normalize_scopes(scopes: Optional[Iterable[str]]) -> tuple[str, ...]:
     return normalized or DEFAULT_MCP_SCOPES
 
 
-def mcp_scope_grants(actual: Iterable[str], required_scope: str) -> bool:
-    """Return whether an MCP token scope set grants a specific required scope."""
-
-    actual_set = set(actual)
-    if required_scope in actual_set:
-        return True
-    if required_scope in MCP_WRITE_SCOPES and any(scope in actual_set for scope in MCP_LEGACY_WRITE_ALIAS_SCOPES):
-        return True
-    return False
-
-
 def _parse_timestamptz(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
@@ -111,25 +101,54 @@ def _parse_timestamptz(value: Optional[str]) -> Optional[datetime]:
 
 
 def _require_scopes(actual: Iterable[str], required: Iterable[str]) -> None:
-    missing = [scope for scope in required if not mcp_scope_grants(actual, scope)]
-    if missing:
-        raise McpAuthError("MCP token is missing required scope", status_code=403)
+    if set(required) - set(actual):
+        raise McpScopeError()
+
+
+def _require_usable(row: dict[str, Any]) -> None:
+    # Revoked, expired and broken tokens must stay 401 (RFC 6750 invalid_token):
+    # MCP clients only restart the OAuth flow on 401, never on 403.
+    if row.get("status") != "active" or row.get("revoked_at"):
+        raise McpAuthError("MCP token has been revoked")
+    expires_at = _parse_timestamptz(row.get("expires_at"))
+    if expires_at and expires_at <= datetime.now(timezone.utc):
+        raise McpAuthError("MCP token has expired")
+
+
+def approval_end(db: Any, token_id: Optional[str]) -> Optional[datetime]:
+    """When the token that approved an app expires, or None if it never does.
+
+    Refuses a token that was revoked or has expired since it approved the app.
+    """
+
+    rows = (
+        db.table("mcp_tokens")
+        .select("id,status,expires_at,revoked_at")
+        .eq("id", token_id)
+        .limit(1)
+        .execute()
+        .data
+    )
+    if not rows:
+        raise McpAuthError("Invalid MCP token record")
+    _require_usable(rows[0])
+    return _parse_timestamptz(rows[0].get("expires_at"))
 
 
 def validate_mcp_token(
-    supabase_client: Any,
+    db: Any,
     token: str,
     *,
     required_scopes: Iterable[str] = (),
 ) -> McpTokenRecord:
-    """Validate a bearer MCP token against hashed Supabase storage."""
+    """Validate a bearer MCP token against the stored hashes."""
 
     if not is_plausible_mcp_token(token):
         raise McpAuthError("Invalid MCP bearer token")
 
     candidate_hash = hash_mcp_token(token)
     response = (
-        supabase_client.table("mcp_tokens")
+        db.table("mcp_tokens")
         .select("id,user_id,name,token_hash,scopes,status,expires_at,revoked_at")
         .eq("token_hash", candidate_hash)
         .limit(1)
@@ -143,15 +162,7 @@ def validate_mcp_token(
     stored_hash = str(row.get("token_hash") or "")
     if not hmac.compare_digest(stored_hash, candidate_hash):
         raise McpAuthError("Invalid MCP bearer token")
-    # Revoked, expired and broken tokens must stay 401 (RFC 6750 invalid_token):
-    # MCP clients only restart the OAuth flow on 401, never on 403.
-    if row.get("status") != "active" or row.get("revoked_at"):
-        raise McpAuthError("MCP token has been revoked")
-
-    expires_at = row.get("expires_at")
-    expires_dt = _parse_timestamptz(expires_at)
-    if expires_dt and expires_dt <= datetime.now(timezone.utc):
-        raise McpAuthError("MCP token has expired")
+    _require_usable(row)
 
     scopes = normalize_scopes(row.get("scopes"))
     _require_scopes(scopes, required_scopes)
@@ -162,7 +173,7 @@ def validate_mcp_token(
         raise McpAuthError("Invalid MCP token record")
 
     try:
-        supabase_client.table("mcp_tokens").update({
+        db.table("mcp_tokens").update({
             "last_used_at": datetime.now(timezone.utc).isoformat(),
         }).eq("id", token_id).execute()
     except Exception:
@@ -173,7 +184,7 @@ def validate_mcp_token(
         user_id=user_id,
         name=str(row.get("name") or "MCP token"),
         scopes=scopes,
-        expires_at=expires_at,
+        expires_at=row.get("expires_at"),
     )
 
 
@@ -274,7 +285,7 @@ def sanitize_audit_metadata(metadata: Optional[dict[str, Any]]) -> dict[str, Any
 
 
 def record_mcp_audit_event(
-    supabase_client: Any,
+    db: Any,
     *,
     token_id: Optional[str],
     user_id: Optional[str],
@@ -290,7 +301,7 @@ def record_mcp_audit_event(
     """
 
     try:
-        supabase_client.table("mcp_audit_events").insert({
+        db.table("mcp_audit_events").insert({
             "token_id": token_id,
             "user_id": user_id,
             "tool_name": str(tool_name)[:AUDIT_METADATA_MAX_KEY_CHARS],

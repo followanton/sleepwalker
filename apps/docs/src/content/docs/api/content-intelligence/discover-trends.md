@@ -3,9 +3,9 @@ title: Discover trends
 description: Discover industry and content trends for a URL before scoring it or using the trends in another API request.
 ---
 
-Discovers compact industry/content trends for one URL.
+Discovers the industry of a page and the content trends that matter for it.
 
-Use this before scoring when you want to inspect the trends or reuse the same trends in a separate score call.
+Use this before scoring when you want to look at the trends first, or use the same trends to score several pages.
 
 ## Endpoint
 
@@ -31,9 +31,9 @@ content_intelligence:trends:discover
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `url` | string | Yes | Page URL to analyze. |
-| `extraction_mode` | string | No | Accepts `ssr`, `csr`, or `full`. The current one-off endpoint always executes static SSR extraction; the other values remain accepted for compatibility. Defaults to `ssr`. |
-| `language` | string | No | Language code. Defaults to `en`. |
-| `country` | string | No | Country/market code. Defaults to `US`. |
+| `extraction_mode` | string | No | You can leave this out. `ssr`, `csr` and `full` are accepted, but Sleepwalker always reads the HTML that the server sends and does not run JavaScript. |
+| `language` | string | No | Language code such as `en` or `de`. Defaults to `en`. |
+| `country` | string | No | Two-letter country code such as `US` or `DE`. Defaults to `US`. |
 
 See [Enums](../../reference/enums.md) for language and country code formats.
 
@@ -97,6 +97,8 @@ console.log(data);
 {
   "trend_discovery": {
     "url": "https://www.example.com",
+    "extraction_mode": "ssr",
+    "engine_mode": "ssr_only",
     "http_status": 200,
     "language": "en",
     "country": "US",
@@ -110,9 +112,13 @@ console.log(data);
       }
     ],
     "trend_count": 1,
-    "citations": [],
-    "citation_count": 0,
-    "analysis_date": "2026-06-10",
+    "citations": ["https://www.example.org/guides/jacket-care"],
+    "citation_count": 1,
+    "model": "sonar",
+    "tokens_used": 812,
+    "elapsed_seconds": 3.2,
+    "analysis_date": "2026-12-21T12:40:03.118224+00:00",
+    "error": null,
     "billing": {
       "billable": true,
       "credit_action": "content_intelligence.trends.discover",
@@ -138,19 +144,19 @@ console.log(data);
 
 ## Notes
 
-- Trend discovery returns up to 5 trends.
-- Citations are compact and capped.
+- Trend discovery returns up to 5 trends and up to 10 citations.
 - To reuse the result with [Score content](score-content.md), copy `trend_discovery.industry` and `trend_discovery.trends` into the score request's top-level `industry` and `trends` fields.
 
 ## Credits
 
 A successful trend discovery costs 1 credit. If the page is blocked,
-unavailable or has too little content, the response includes
-`billing.billable: false` and costs nothing.
+unavailable or has too little content, the response has
+`billing.billable: false` and costs nothing. See
+[Pages that cannot be analyzed](../../reference/errors.md#pages-that-cannot-be-analyzed).
 
 The engine reserves the credits before it fetches the page, returns `402`
 when the balance is too low, and settles or releases the reservation when the
-work ends. An instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
+work ends. An engine with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
 skips the balance check and only reports the estimate, with
 `credits_enforced: false`. See
 [Credits](../../self-hosting/credits.md#enforcement).
@@ -161,9 +167,9 @@ skips the balance check and only reports the estimate, with
 |---|---|
 | `400` | Invalid URL or unsupported `extraction_mode`. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. |
-| `403` | API key is missing `content_intelligence:trends:discover`. |
+| `402` | `insufficient_credits`: the balance does not cover the action. |
+| `403` | API key is missing `content_intelligence:trends:discover`, or page actions are turned off (`ENABLE_TOOLBOX_ACTION_ENDPOINTS=false`). |
 | `422` | `url` is missing, or a request field has the wrong type. |
-| `503` | Credit storage is temporarily unavailable. Try again shortly. |
+| `429` | `too_many_active_actions`: the account already has three page actions in progress. |
 
-Extraction/provider failures and API-key rate limits are documented in [Errors](../../reference/errors.md).
+Page and provider failures, API-key rate limits and temporary server errors are documented in [Errors](../../reference/errors.md).

@@ -1,23 +1,23 @@
 """Fixtures for the full app tests.
 
-The stack's addresses and secrets come from the environment, or from the
-compose settings file named by SLEEPWALKER_E2E_STACK_ENV_FILE (see
-e2e_support/settings.py). Defaults are the README's local addresses.
+The stack's addresses, the scheduler secret and the admin command come from the
+environment, or from the compose settings file named by
+SLEEPWALKER_E2E_STACK_ENV_FILE (see e2e_support/settings.py). The defaults fit
+the README quickstart.
 
-One throwaway account is created per session and deleted at the end. Its API
-key and MCP token are revoked before the account is deleted.
+One throwaway account is created per session with the admin command. At the end
+its API key and MCP token are revoked and the account is suspended.
 """
 
 from __future__ import annotations
 
-import secrets
 import uuid
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 import pytest
 
-from e2e_support import redaction
 from e2e_support.prereq import skip_or_fail
 from e2e_support.settings import (
     PLATFORM_COST_ORDER,
@@ -26,20 +26,9 @@ from e2e_support.settings import (
     StackSettings,
     load_stack_settings,
 )
-from e2e_support.stack import (
-    ACTION_SCOPES,
-    API_KEYS_PATH,
-    MCP_TOKENS_PATH,
-    READ_SCOPES,
-    Account,
-    Credential,
-    Http,
-    bearer,
-    create_credential,
-    reachable,
-    revoke_credential,
-    supabase_headers,
-)
+from e2e_support.stack import Account, Admin, Credential, Http, bearer, reachable
+
+ACCOUNT_CREDITS = "500"
 
 
 @pytest.fixture(scope="session")
@@ -66,18 +55,25 @@ def engine(stack: StackSettings) -> Iterator[Http]:
 
 
 @pytest.fixture(scope="session")
-def supabase(stack: StackSettings, e2e_settings: E2ESettings) -> Iterator[Http]:
-    if not stack.anon_key:
-        skip_or_fail(
-            e2e_settings,
-            "needs the Supabase anon key: set SLEEPWALKER_E2E_SUPABASE_ANON_KEY or SLEEPWALKER_E2E_STACK_ENV_FILE",
-        )
-    ok, reason = reachable(f"{stack.supabase_url}/auth/v1/health", headers=supabase_headers(stack.anon_key))
+def mcp_base(stack: StackSettings, e2e_settings: E2ESettings) -> str:
+    """The address of the MCP server without /mcp, once it answers."""
+
+    base = stack.mcp_url.removesuffix("/mcp")
+    ok, reason = reachable(f"{base}/health")
     if not ok:
-        skip_or_fail(e2e_settings, f"Supabase Auth does not answer at {stack.supabase_url}/auth/v1/health ({reason})")
-    client = Http(stack.supabase_url, timeout=60)
-    yield client
-    client.close()
+        skip_or_fail(e2e_settings, f"the MCP server does not answer at {base}/health ({reason})")
+    return base
+
+
+@pytest.fixture(scope="session")
+def admin(stack: StackSettings, e2e_settings: E2ESettings) -> Admin:
+    """manage.py on the server of this stack."""
+
+    command = Admin(stack.manage)
+    ok, reason = command.available()
+    if not ok:
+        skip_or_fail(e2e_settings, f"the admin command does not work ({reason}). Set SLEEPWALKER_E2E_MANAGE")
+    return command
 
 
 @pytest.fixture(scope="session")
@@ -87,106 +83,29 @@ def stack_state() -> dict[str, Any]:
     return {}
 
 
-def _create_with_admin_api(supabase: Http, stack: StackSettings, email: str, password: str) -> tuple[str | None, str]:
-    """POST /auth/v1/admin/users with email_confirm, as a service role caller."""
-
-    response = supabase.request(
-        "POST",
-        "/auth/v1/admin/users",
-        headers=supabase_headers(stack.service_role_key),
-        json={"email": email, "password": password, "email_confirm": True},
-        expect=(200, 201, 400, 401, 403, 422),
-    )
-    if response.status_code in (200, 201):
-        return str(response.json()["id"]), ""
-    return None, f"HTTP {response.status_code}: {redaction.mask(response.text)[:300]}"
-
-
-def _create_with_signup(supabase: Http, stack: StackSettings, email: str, password: str) -> str | None:
-    """POST /auth/v1/signup with the anon key. Returns the user id when the account is usable now."""
-
-    data = supabase.json(
-        "POST",
-        "/auth/v1/signup",
-        headers=supabase_headers(stack.anon_key),
-        json={"email": email, "password": password},
-    )
-    redaction.register_all([data.get("access_token"), data.get("refresh_token")])
-    user = data.get("user") or data
-    if not data.get("access_token"):
-        return None
-    return str(user["id"])
-
-
 @pytest.fixture(scope="session")
-def account(stack: StackSettings, supabase: Http, e2e_settings: E2ESettings) -> Iterator[Account]:
-    """A throwaway account: created confirmed through the Auth admin API, or by sign-up."""
+def account(admin: Admin) -> Iterator[Account]:
+    """A throwaway account with a small credit balance."""
 
     email = f"sleepwalker-e2e-{uuid.uuid4().hex[:16]}@example.com"
-    password = secrets.token_urlsafe(24)
-    redaction.register(password)
-
-    user_id: str | None = None
-    created_with = "admin"
-    admin_problem = "no service role key is set"
-    if stack.service_role_key:
-        user_id, admin_problem = _create_with_admin_api(supabase, stack, email, password)
-    if user_id is None:
-        created_with = "signup"
-        print(f"Creating the test account by sign-up instead of the Auth admin API ({admin_problem}).")
-        user_id = _create_with_signup(supabase, stack, email, password)
-        if user_id is None:
-            skip_or_fail(
-                e2e_settings,
-                "could not create a usable test account: the Auth admin API was not available "
-                f"({admin_problem}) and sign-up needs email confirmation",
-            )
-
-    session = supabase.json(
-        "POST",
-        "/auth/v1/token",
-        params={"grant_type": "password"},
-        headers=supabase_headers(stack.anon_key),
-        json={"email": email, "password": password},
-    )
-    redaction.register_all([session.get("access_token"), session.get("refresh_token")])
-    assert session.get("access_token"), "sign-in returned no access token"
-    assert str(session["user"]["id"]) == user_id, "sign-in returned another user"
-
-    yield Account(
-        user_id=user_id,
-        email=email,
-        password=password,
-        access_token=session["access_token"],
-        created_with=created_with,
-    )
-
-    if stack.service_role_key:
-        # Deleting the auth user removes the profile, its keys, tokens, tests and runs.
-        supabase.request(
-            "DELETE",
-            f"/auth/v1/admin/users/{user_id}",
-            headers=supabase_headers(stack.service_role_key),
-            expect=(200, 204),
-        )
-    else:
-        print("The test account was left in place: deleting it needs the service role key.")
+    user_id = admin.create_account(email, ACCOUNT_CREDITS)
+    yield Account(user_id=user_id, email=email, credits=Decimal(ACCOUNT_CREDITS))
+    # Its data stays in the database of this throwaway stack, but nothing can use it.
+    admin.run("accounts", "update", "--account", user_id, "--suspend")
 
 
 @pytest.fixture(scope="session")
-def api_key(engine: Http, account: Account) -> Iterator[Credential]:
-    key = create_credential(engine, account, API_KEYS_PATH, "e2e api key", READ_SCOPES + ACTION_SCOPES)
+def api_key(admin: Admin, account: Account) -> Iterator[Credential]:
+    key = admin.create_credential("keys", account.user_id, f"e2e key {uuid.uuid4().hex[:8]}")
     yield key
-    if key.id:
-        revoke_credential(engine, account, API_KEYS_PATH, key.id)
+    admin.run("keys", "revoke", key.id)
 
 
 @pytest.fixture(scope="session")
-def mcp_token(engine: Http, account: Account) -> Iterator[Credential]:
-    token = create_credential(engine, account, MCP_TOKENS_PATH, "e2e mcp token", READ_SCOPES + ACTION_SCOPES)
+def mcp_token(admin: Admin, account: Account) -> Iterator[Credential]:
+    token = admin.create_credential("tokens", account.user_id, f"e2e token {uuid.uuid4().hex[:8]}")
     yield token
-    if token.id:
-        revoke_credential(engine, account, MCP_TOKENS_PATH, token.id)
+    admin.run("tokens", "revoke", token.id)
 
 
 @pytest.fixture(scope="session")
@@ -213,3 +132,11 @@ def stack_platforms(stack_models: dict[str, Any], e2e_settings: E2ESettings) -> 
             "or change SLEEPWALKER_E2E_PLATFORMS",
         )
     return platforms
+
+
+@pytest.fixture(scope="session")
+def openai_key(stack_models: dict[str, Any], e2e_settings: E2ESettings) -> None:
+    """Prompt suggestions and content scores come from OpenAI."""
+
+    if "openai" not in (stack_models.get("platforms") or {}):
+        skip_or_fail(e2e_settings, "the engine has no OPENAI_API_KEY; prompt suggestions and content scores need it")

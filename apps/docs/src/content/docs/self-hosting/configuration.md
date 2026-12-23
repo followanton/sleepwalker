@@ -1,40 +1,86 @@
 ---
 title: Configuration
-description: Every environment variable for the Sleepwalker engine, worker, scheduler, MCP server, console and docs, with defaults.
+description: Every environment variable for the Sleepwalker database, engine, worker, scheduler, MCP server and docs, with defaults.
 ---
 
-Sleepwalker reads its settings from environment variables. Defaults point at a
-local setup or are empty. Nothing defaults to a hosted service.
+Sleepwalker reads its settings from environment variables. Nothing defaults to a
+hosted service.
 
 | Where you run it | Where the settings live |
 |---|---|
-| Docker Compose | `deploy/compose/.env`. With the local Supabase stack, `scripts/setup-local-env.sh` creates it. With your own Supabase project, copy `deploy/compose/.env.example` and fill it in as [Supabase](supabase.md#your-own-supabase-project) explains. The engine reads the whole file except the MCP OAuth client secret. The worker, scheduler, MCP server and console containers get only the variables their service in `deploy/compose/docker-compose.yml` lists, so a setting for one of them that is not listed there needs a line there too. |
-| Engine, worker or MCP server on your machine | `apps/engine/.env`. The engine, the worker and the MCP server load it on start. |
-| Console development server | `apps/console/.env.local`. |
-| Any other host | The host's environment or secret manager. |
+| Docker Compose | `deploy/compose/.env`. `scripts/setup-local-env.sh` creates it. The engine reads the whole file except the MCP OAuth client secret. The other containers get only the settings they use, which `deploy/compose/docker-compose.yml` lists. |
+| On your machine, without Docker | `apps/engine/.env`. The engine, the worker, the MCP server and `manage.py` read it when they start. Copy it from `apps/engine/.env.example`. |
+| Any other host | The environment or secret manager of the host. |
 
-Values marked as secrets must never be committed, logged or sent to a browser.
-See [Security](security.md).
+After a change, run
+`docker compose -f deploy/compose/docker-compose.yml up -d --wait` again. It
+replaces the containers whose settings changed. `docker compose restart` does
+not.
 
-## Engine
+- Settings with `true` or `false` also accept `1`, `yes` and `on` for true.
+  Anything else means false.
+- An empty value counts as not set, so the default applies.
+- Never commit or log a value marked as secret. See [Security](security.md).
 
-The engine runs with `uvicorn engine_service:app --host 0.0.0.0 --port 8000`
-from `apps/engine` (or `/app` in the image).
+## Database
 
-### Supabase and sign-in tokens
+The engine, the MCP server and `manage.py` use these. See
+[Database](database.md).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SUPABASE_URL` | required | Supabase API URL as the engine reaches it. In compose: `http://host.docker.internal:54321`. On your machine: `http://127.0.0.1:54321`. For a hosted project: `https://<project-ref>.supabase.co`. |
-| `SUPABASE_SERVICE_ROLE_KEY` | required | Secret. The service role key. It bypasses row level security, so only the engine and the MCP server may hold it. |
-| `SUPABASE_JWT_SECRET` | empty | Secret. Turns on HS256 verification of Supabase access tokens, for the local stack and for projects that still use the legacy JWT secret. At least 32 characters. When empty, the engine only accepts ES256 or RS256 tokens verified through the project's JWKS. The engine logs a security warning at startup when this is the local stack's default secret, which is published. See [Supabase](supabase.md#jwt-verification). |
-| `SUPABASE_JWT_ISSUER` | empty | When set, the `iss` claim of every access token must equal it, for example `http://127.0.0.1:54321/auth/v1`. The engine does not derive it from `SUPABASE_URL`, because containers and browsers reach Supabase through different hosts. |
+| `DATABASE_URL` | required | Secret. The address of a PostgreSQL 14 or newer: `postgresql://user:password@host:5432/database`. Percent-encode special characters in the password. |
+| `DATABASE_POOL_SIZE` | `10` | How many connections the engine and the MCP server may each keep open, 1 to 100. |
+
+Two more settings belong to the PostgreSQL server that Docker Compose starts:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMPOSE_PROFILES` | `db` in `.env.example` | `db` starts the server. Leave it empty when you use your own. |
+| `POSTGRES_PASSWORD` | none, the setup script creates it | Secret. The password of the server, used once when its volume is created. `DATABASE_URL` must contain the same one. |
+
+## Ports
+
+With Docker Compose, the API and the MCP server each use a port of your machine.
+Both listen on `127.0.0.1` only.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ENGINE_PORT` | `8000` | Port of the API. The CLI then needs the new address: `sleepwalker config set api-base-url http://localhost:<port>`. |
+| `MCP_PORT` | `8002` | Port of the MCP server. Put it into [`MCP_PUBLIC_BASE_URL`](#mcp-server) too. |
+
+Without Docker, the `--port` option of each start command sets the port.
+
+## Shared secrets
+
+The engine, worker, scheduler and MCP server prove to each other who they are
+with shared secrets. Each one must have at least 32 random characters. A service
+refuses to start when a value is short or a placeholder. The setup script
+creates them. To make one yourself:
+
+```bash
+openssl rand -hex 32
+```
+
+| Variable | On the engine | Who else needs it |
+|---|---|---|
+| `VISIBILITY_WORKER_SECRET` | Optional. The routes for the worker stay closed while it is empty. | The worker (required). |
+| `SCHEDULER_SECRET` | Optional. `POST /v1/scheduler/tick` stays closed while it is empty. | The scheduler, which sends it as the `x-scheduler-secret` header. |
+| `ENGINE_INTERNAL_MCP_SECRET` | Optional. The routes for the MCP server stay closed while it is empty. | The MCP server (required). |
+
+Use a different value for each of them.
+
+## Engine
+
+The image starts the engine with `sh serve.sh engine`, which first updates the
+database tables with `python manage.py migrate`. Without the image, the command
+is `uvicorn engine_service:app --port 8000` in `apps/engine`.
 
 ### AI provider keys
 
-All provider keys are optional, and all of them are secrets. The model catalog
-lists only the platforms whose key is set. A run on a platform without a
-key fails with `400` and the reason `platform_not_configured`.
+All of them are secrets, and you need at least one. The model catalog lists only
+the platforms whose key is set. A run on a platform without a key fails with
+`400` and the reason `platform_not_configured`.
 
 | Variable | Enables |
 |---|---|
@@ -67,9 +113,9 @@ You rarely need these. AI Visibility probes record the model they ran on, and
 
 ### Search traces
 
-AI Visibility answers keep the web searches the platform reported. See
-[Search traces](../workflows/ai-visibility.md#search-traces). ChatGPT,
-Perplexity and Grok searches are always recorded.
+AI Visibility answers keep the web searches the platform reported. See [Search
+traces](../workflows/ai-visibility.md#search-traces). ChatGPT, Perplexity and
+Grok searches are always recorded.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -79,30 +125,9 @@ Perplexity and Grok searches are always recorded.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ENGINE_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated browser origins that may call the API. Add your console's public origin, for example `https://sleepwalker.example.com`. |
-| `PUBLIC_APP_URL` | `http://localhost:3000` | Console URL used in links inside alert emails. |
+| `ENGINE_CORS_ORIGINS` | empty | Web pages that may call the API from a browser: their origins, separated by commas, for example `https://reports.example.com`. Empty means none. MCP clients, the CLI and scripts do not need it. |
 | `SLEEPWALKER_REFERER` | empty | Optional `Referer` header for page fetches. When empty, fetches send no referer. |
-| `MAX_REQUEST_BODY_BYTES` | `2097152` | Largest accepted request body (2 MiB). Larger bodies get `413`. |
-
-### Shared secrets
-
-The engine, worker, scheduler and MCP server authenticate to each other with
-shared secrets. Every shared secret must be at least 32 characters, random and
-not a placeholder. A service refuses to start when a value it uses is weak.
-Generate each one with:
-
-```bash
-openssl rand -hex 32
-```
-
-| Variable | Engine | Used by |
-|---|---|---|
-| `VISIBILITY_WORKER_SECRET` | Optional. The internal worker routes stay closed while it is empty. | The worker (required). |
-| `SCHEDULER_SECRET` | Optional. `POST /v1/scheduler/tick` stays closed while it is empty. | The scheduler, sent as the `x-scheduler-secret` header. |
-| `ENGINE_INTERNAL_MCP_SECRET` | Optional. The MCP delegation routes stay closed while it is empty. | The MCP server (required). |
-
-Use the same value on both sides of each pair, and a different value for each
-pair.
+| `MAX_REQUEST_BODY_BYTES` | `2097152` | Largest accepted request body (2 MiB). Larger bodies get `413`. `0` turns the limit off. |
 
 ### Feature gates
 
@@ -111,17 +136,14 @@ pair.
 | `ENABLE_VISIBILITY_ACTION_ENDPOINTS` | `true` | AI Visibility run and model endpoints under `/v1/visibility/`, and their MCP tools. |
 | `ENABLE_TOOLBOX_ACTION_ENDPOINTS` | `true` | One-off actions (serialization, prompt suggestions, trend discovery, scoring) and direct Content Intelligence runs, and their MCP tools. |
 | `ENABLE_VISIBILITY_PROBE_WORKER` | `true` | The internal routes the worker calls to run probes and Content Intelligence runs. |
-| `ENABLE_API_KEY_WRITE_SCOPES` | `true` | API keys can carry action scopes. When `false`, keys are read-only. |
-| `ENABLE_MCP_WRITE_TOKEN_SCOPES` | `true` | MCP tokens can carry action scopes. |
 | `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT` | `true` | One-off actions and saved test runs (manual and scheduled) check the balance, reserve credits and settle them. When `false`, they run without a balance check, except that a scheduled run still needs a balance above 0. See [Credits](credits.md#enforcement). |
 | `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` | `true` | Direct Content Intelligence runs check the balance and reserve credits. When `false`, they run without a balance check. |
 | `ENABLE_API_DOCS` | `false` | Serves the generated OpenAPI docs at `/docs`, `/redoc` and `/openapi.json`. |
 
 ### Email alerts
 
-The engine can email alerts about saved tests over SMTP. Alerts go to the
-account's sign-up email when the user has email alerts turned on. When
-`SMTP_HOST` is empty, the engine skips alerts.
+The engine can send an email when a scheduled test gets worse. It needs an SMTP
+server. While `SMTP_HOST` is empty, it sends none.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -129,171 +151,172 @@ account's sign-up email when the user has email alerts turned on. When
 | `SMTP_PORT` | `587` | SMTP server port. |
 | `SMTP_USERNAME` | empty | SMTP user name. |
 | `SMTP_PASSWORD` | empty | Secret. SMTP password. |
-| `SMTP_FROM` | required when `SMTP_HOST` is set | Sender address, for example `Sleepwalker <alerts@example.com>`. In an `.env` file, put a value like this in double quotes: `SMTP_FROM="Sleepwalker <alerts@example.com>"`. Without the quotes, a shell that runs `source .env` fails at that line. |
+| `SMTP_FROM` | required when `SMTP_HOST` is set | Sender address, for example `alerts@example.com`. Put a name and address in double quotes: `SMTP_FROM="Sleepwalker <alerts@example.com>"`. |
 | `SMTP_STARTTLS` | `true` | Upgrade the connection with STARTTLS. |
 | `SMTP_SSL` | `false` | Connect with TLS from the start, usually on port 465. |
 
-These settings are for engine alerts only. Sign-up and password emails come
-from Supabase Auth, which has its own SMTP settings. See
-[Supabase](supabase.md#auth-emails).
+Alerts go to the email address of the account. Set it with the [admin
+command](administration.md#change-an-account):
 
-### Operations
+```bash
+docker compose -f deploy/compose/docker-compose.yml exec engine \
+  python manage.py accounts update --email you@example.com
+```
+
+An alert is plain text. It names the test, its page and the numbers that
+changed, and never contains text from web pages or AI answers. [Saved
+tests](../workflows/saved-tests.md#get-alerts-by-email) explains when a test
+sends one.
+
+### Limits and housekeeping
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `API_KEY_RATE_LIMIT_PER_HOUR` | `300` | Authenticated requests per API key per hour. |
-| `SCHEDULER_BATCH_SIZE` | `5` | Saved tests claimed per scheduler tick. |
-| `MAX_ACTIVE_MANAGED_RUNS_PER_USER` | `3` | Saved test runs one user can have in progress at the same time. |
-| `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` | `3` | One-off actions that fetch a page (serialization, prompt suggestions, trend discovery and content scoring) one user can have in progress at the same time, from the console, API keys and MCP together. More get `429` with the reason `too_many_active_actions`. `0` turns the limit off. |
-| `AUDIT_RETENTION_DAYS` | `90` | Days to keep API and MCP audit events. The scheduler tick prunes older rows at most once a day. |
-| `RUN_DIR_RETENTION_DAYS` | `7` | Days to keep run output folders under `SW_OUTPUT_BASE`. |
+| `API_KEY_RATE_LIMIT_PER_HOUR` | `300` | Requests per API key per hour. `0` turns the limit off. |
+| `MAX_ACTIVE_MANAGED_RUNS_PER_USER` | `3` | Saved test runs that one account can start by hand and have in progress at the same time. More get `429` with the reason `too_many_active_runs`. `0` turns the limit off. |
+| `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` | `3` | One-off actions that fetch a page (serialization, prompt suggestions, trend discovery and content scoring) that one account can have in progress at the same time, from API keys and MCP together. More get `429` with the reason `too_many_active_actions`. `0` turns the limit off. |
+| `SCHEDULER_BATCH_SIZE` | `5` | Saved tests that run per scheduler tick, one after the other. |
+| `AUDIT_RETENTION_DAYS` | `90` | Days to keep the logs in the database: API requests, MCP tool calls, security events and refused actions. The scheduler tick deletes older entries once a day. `0` keeps them forever. |
+| `RUN_DIR_RETENTION_DAYS` | `7` | Days to keep the working files of runs under `SW_OUTPUT_BASE`. |
 | `SW_OUTPUT_BASE` | a folder in the system temp directory | Where runs write their working files. |
 | `SW_LOG_FILE` | empty | Optional log file. When empty, logs go to standard output only. |
-| `LOG_LEVEL` | `INFO` | Log level. |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 
 The two in-progress limits are counted in each engine process. With several
 engine processes, each one allows that many.
 
+### Settings in the database
+
+Two settings are not environment variables. They are columns of the table
+`sleepwalker.instance_settings`, which has a single row:
+
+| Column | Default | Meaning |
+|---|---|---|
+| `max_tests_per_user` | `100` | Saved tests that one account can keep. `NULL` removes the limit. |
+| `starting_credits` | `1000000` | Credits of a new account when you give `manage.py` no number. |
+
+Change them with SQL. With the database in the stack, for example:
+
+```bash
+docker compose -f deploy/compose/docker-compose.yml exec db \
+  psql -U sleepwalker -d sleepwalker \
+  -c 'update sleepwalker.instance_settings set max_tests_per_user = 250 where id'
+```
+
+The new value applies at once. Existing tests and balances do not change.
+
 ## Worker
 
-The worker runs with `python visibility_probe_worker.py` from `apps/engine`
-and loops until stopped.
+The worker runs with `python visibility_probe_worker.py` in `apps/engine` and
+loops until you stop it. It gets no database address and no provider keys: it
+tells the engine what to run, and the engine does the work. AI Visibility probes
+and Content Intelligence runs are two queues, which it works on side by side. A
+value outside the range in the table keeps the worker from starting.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `VISIBILITY_WORKER_SECRET` | required | Secret. Same value as on the engine. |
-| `ENGINE_INTERNAL_BASE_URL` | `http://localhost:8000` | Engine address as the worker reaches it. In compose, the engine's service address. |
-| `VISIBILITY_WORKER_URL` | `${ENGINE_INTERNAL_BASE_URL}/v1/internal/visibility/probes/process` | Full URL of the probe route, if you need to override it. |
-| `CONTENT_RUN_WORKER_URL` | `${ENGINE_INTERNAL_BASE_URL}/v1/internal/content-intelligence/runs/process` | Full URL of the Content Intelligence route. |
-| `VISIBILITY_WORKER_ONCE` | `false` | Process one batch and exit instead of looping. |
-| `VISIBILITY_WORKER_INTERVAL_SECONDS` | `30` | Pause between batches. |
-| `VISIBILITY_WORKER_LIMIT` | `5` | Probes claimed per batch, 1 to 50. |
-| `VISIBILITY_WORKER_LEASE_SECONDS` | `300` | How long a claimed probe stays reserved for this worker. |
-| `VISIBILITY_WORKER_MAX_ATTEMPTS` | `3` | Attempts per probe before it fails. |
-| `VISIBILITY_WORKER_TIMEOUT_SECONDS` | `120` | Timeout for one call to the probe route. |
-| `VISIBILITY_WORKER_PLATFORM` | empty | Process only one platform, for example `gemini`. |
-| `VISIBILITY_WORKER_ID` | host name and process ID | Name recorded on claimed work. |
-| `CONTENT_RUN_WORKER_ENABLED` | `true` | Also process queued Content Intelligence runs. |
-| `CONTENT_RUN_WORKER_LIMIT` | `2` | Content Intelligence runs claimed per batch. |
-| `CONTENT_RUN_WORKER_LEASE_SECONDS` | `900` | Lease for a claimed Content Intelligence run. |
-| `CONTENT_RUN_WORKER_TIMEOUT_SECONDS` | `600` | Timeout for one call to the Content Intelligence route. |
+| `ENGINE_INTERNAL_BASE_URL` | `http://localhost:8000` | Engine address as the worker reaches it. In Compose: `http://engine:8000`. |
+| `VISIBILITY_WORKER_INTERVAL_SECONDS` | `30` | Pause between two batches of a queue, 1 to 3,600. |
+| `VISIBILITY_WORKER_LIMIT` | `5` | Probes per batch, 1 to 50. |
+| `VISIBILITY_WORKER_LEASE_SECONDS` | `300` | How long a probe stays reserved for this worker, 30 to 1,800. |
+| `VISIBILITY_WORKER_MAX_ATTEMPTS` | `3` | Attempts per probe before it fails, 1 to 10. |
+| `VISIBILITY_WORKER_TIMEOUT_SECONDS` | `600` | Timeout for one batch of probes, 5 to 900. |
+| `VISIBILITY_WORKER_PLATFORM` | empty | Work on one platform only, for example `gemini`. |
+| `VISIBILITY_WORKER_ONCE` | `false` | Work on one batch of each queue and exit. |
+| `VISIBILITY_WORKER_ID` | host name and process ID | Name recorded on the work this worker took. |
+| `CONTENT_RUN_WORKER_ENABLED` | `true` | Also work on queued Content Intelligence runs. |
+| `CONTENT_RUN_WORKER_LIMIT` | `2` | Content Intelligence runs per batch, 1 to 20. |
+| `CONTENT_RUN_WORKER_LEASE_SECONDS` | `900` | How long such a run stays reserved, 60 to 3,600. |
+| `CONTENT_RUN_WORKER_TIMEOUT_SECONDS` | `600` | Timeout for one batch of these runs, 5 to 900. |
+| `VISIBILITY_WORKER_URL` | `${ENGINE_INTERNAL_BASE_URL}/v1/internal/visibility/probes/process` | Full URL of the route for probes, if you need another one. |
+| `CONTENT_RUN_WORKER_URL` | `${ENGINE_INTERNAL_BASE_URL}/v1/internal/content-intelligence/runs/process` | Full URL of the route for Content Intelligence runs. |
 | `LOG_LEVEL` | `INFO` | Log level. |
-
-The worker needs no Supabase keys or provider keys: the engine does the work
-when the worker calls it.
 
 ## Scheduler
 
-Any process that sends this request every 10 minutes works as the scheduler:
+Anything that sends this request every 10 minutes works as the scheduler. The
+secret goes to `curl` on standard input, so it does not show up in the list of
+processes:
 
 ```bash
-curl -s -X POST http://localhost:8000/v1/scheduler/tick \
-  -H "x-scheduler-secret: $SCHEDULER_SECRET"
+printf 'x-scheduler-secret: %s\n' "$SCHEDULER_SECRET" |
+  curl -sS -f -X POST -H @- http://localhost:8000/v1/scheduler/tick
 ```
 
-Each tick claims due saved tests (`SCHEDULER_BATCH_SIZE` at a time) and prunes
-old audit events once a day. Without a scheduler, saved tests only run when you
-start them. A saved test whose balance cannot cover its run is skipped and
-tried again on a later tick. A saved test outside the
-[run limits](../reference/limits.md#saved-tests) gets a failed run that names
-the limit, without using credits or calling a provider.
+Each tick runs the saved tests that are due, `SCHEDULER_BATCH_SIZE` at most, and
+the rest wait for the next tick. A test is due one day or one week after its
+last run. When the balance cannot cover a test, or its account is suspended, it
+is tried again on a later tick. A test outside the [run
+limits](../reference/limits.md#saved-tests) gets a failed run that names the
+limit. That uses no credits and calls no provider.
+
+Without a scheduler, saved tests run only when you start them.
 
 ## MCP server
 
-The MCP server runs with `uvicorn mcp_server_cloud:app --host 0.0.0.0 --port 8002`
-from `apps/engine`. It is optional.
+The image starts the MCP server with `sh serve.sh mcp`. Without the image, the
+command is `uvicorn mcp_server_cloud:app --port 8002` in `apps/engine`. It also
+needs the [database settings](#database).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SUPABASE_URL` | required | Same as the engine. |
-| `SUPABASE_ANON_KEY` | required | The anon (publishable) key. The OAuth sign-in page uses it. |
-| `SUPABASE_SERVICE_ROLE_KEY` | required | Secret. Same as the engine. |
-| `ENGINE_INTERNAL_BASE_URL` | `http://localhost:8000` | Engine address as the MCP server reaches it. |
+| `ENGINE_INTERNAL_BASE_URL` | `http://localhost:8000` | Engine address as the MCP server reaches it. In Compose: `http://engine:8000`. |
 | `ENGINE_INTERNAL_MCP_SECRET` | required | Secret. Same value as on the engine. |
 | `ENGINE_INTERNAL_TIMEOUT_SECONDS` | `180` | Timeout for calls to the engine. |
-| `MCP_ENABLE_WRITE_TOOLS` | `true` | Advertise the action tools. When `false`, the server only offers read tools. |
-| `MCP_PUBLIC_BASE_URL` | `http://localhost:8002` | Public address of the MCP server. OAuth metadata and redirects use it. |
-| `MCP_RESOURCE_URL` | `${MCP_PUBLIC_BASE_URL}/mcp` | Protected resource URL in OAuth metadata. |
-| `MCP_OAUTH_ISSUER_URL` | `${MCP_PUBLIC_BASE_URL}` | OAuth issuer. |
-| `MCP_ALLOWED_HOSTS` | `localhost:*,127.0.0.1:*` | Accepted `Host` headers. Add your public host, for example `mcp.example.com`. |
-| `MCP_ALLOWED_ORIGINS` | `http://localhost:*,http://127.0.0.1:*` | Accepted browser origins. |
-| `MCP_RATE_LIMIT_PER_HOUR` | `60` | Tool calls per user per hour, not counting run status polls. `0` turns the limit off. |
-| `MCP_STATUS_RATE_LIMIT_PER_HOUR` | `1200` | Run status polls per user per hour. |
-| `FORWARDED_ALLOW_IPS` | `127.0.0.1,::1` | A uvicorn setting: the reverse proxies whose `X-Forwarded-For` header uvicorn trusts. The OAuth sign-in limits count per client address. Behind a proxy, list the proxy's address as the MCP server sees it, or every client shares the proxy's count. Never use `*` when clients can reach the MCP server without the proxy. |
-
-For the settings the MCP server reads itself, here and in the next table, an
-empty value counts as unset. An empty `FORWARDED_ALLOW_IPS` trusts no proxy.
+| `MCP_PUBLIC_BASE_URL` | `http://localhost:8002` | The address that MCP clients use, without `/mcp`. OAuth and the commands that `manage.py` prints use it. |
+| `MCP_ENABLE_WRITE_TOOLS` | `true` | Offer the tools that start work or change saved tests. When `false`, seven tools that read tests and results remain. |
+| `MCP_ALLOWED_HOSTS` | `localhost:*,127.0.0.1:*` | `Host` headers the server accepts, separated by commas. For a public address, set its host, for example `mcp.example.com`. Your value replaces the default, so list the local ones again if you still use them. |
+| `MCP_ALLOWED_ORIGINS` | `http://localhost:*,http://127.0.0.1:*` | Browser origins the server accepts. Your value replaces the default too. |
+| `MCP_RATE_LIMIT_PER_HOUR` | `60` | Tool calls per MCP token per hour, not counting run status checks. `0` turns the limit off. |
+| `MCP_STATUS_RATE_LIMIT_PER_HOUR` | `1200` | Run status checks per MCP token per hour. `0` turns the limit off. |
+| `MCP_RESOURCE_URL` | `${MCP_PUBLIC_BASE_URL}/mcp` | The URL of the MCP endpoint in the OAuth metadata. |
+| `MCP_OAUTH_ISSUER_URL` | `${MCP_PUBLIC_BASE_URL}` | The OAuth issuer. |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1,::1` | A setting of uvicorn: the reverse proxies whose `X-Forwarded-For` header it believes. Behind a proxy, set the proxy's address as the MCP server sees it. Otherwise all clients share one limit on approval attempts. Never use `*` when clients can reach the server without the proxy. |
 
 ### MCP OAuth
 
-OAuth lets clients such as Claude connect through a sign-in page instead of a
-pasted token. It stays off until you configure it, and it needs a public HTTPS
-address. See [Security](security.md#mcp-oauth).
+Hosted connectors, such as those of Claude and ChatGPT, connect with OAuth
+instead of a pasted header. OAuth stays off until you set
+`MCP_OAUTH_REDIRECT_URIS`, and it needs a public HTTPS address.
+[Security](security.md#mcp-oauth) explains the steps.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MCP_OAUTH_REDIRECT_URIS` | empty | Comma-separated callback URLs of the clients you allow. While it is empty, OAuth connectors stay off. |
-| `MCP_OAUTH_CLIENT_ID` | `sleepwalker-local` | Client ID you enter in the MCP client. |
-| `MCP_OAUTH_CLIENT_SECRET` | empty | Secret. Client secret you enter in the MCP client. At least 32 random characters when set. |
-| `MCP_OAUTH_CLIENT_DISPLAY_NAME` | empty | Name shown on the sign-in page. When empty, the page uses neutral wording. |
-| `MCP_OAUTH_ALLOW_PUBLIC_CLIENT` | `false` | Allow the client to exchange codes without a client secret (PKCE only). |
-| `MCP_OAUTH_ALLOW_CIMD_CLIENTS` | `false` | Accept clients that identify themselves with a client ID metadata document URL. |
-| `MCP_OAUTH_CIMD_ALLOWED_HOSTS` | empty | Hosts allowed to serve client ID metadata documents, for example `claude.ai`. The server fetches a document only over HTTPS on port 443 and only from a public address, without a proxy, without following redirects, and gives up after 10 seconds. |
-| `MCP_OAUTH_CIMD_METADATA_MAX_BYTES` | `32768` | Largest client ID metadata document the server reads. |
-| `MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE` | `30` | Authorization requests per minute from one client address for client ID metadata document clients. `0` turns the limit off. |
-| `MCP_OAUTH_ALLOW_TOKEN_PASTE` | `false` | Let the sign-in page accept an existing MCP token instead of an account sign-in. |
-| `MCP_OAUTH_ALLOW_SIGNUP` | `false` | Show a sign-up form on the sign-in page, so people without an account can create one there. When `false`, the page only signs in existing accounts. This does not change whether Supabase Auth itself accepts sign-ups. |
-| `MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS` | `30` | Sign-in attempts per client address in each window: passwords, email codes, sign-ups and pasted tokens. `0` turns the limit off. |
-| `MCP_OAUTH_LOGIN_FAILURES_PER_ACCOUNT` | `10` | Wrong passwords or email codes for one account in each window. After that, the page refuses that account until the window has passed, even with the right password. `0` turns the limit off. |
-| `MCP_OAUTH_LOGIN_WINDOW_SECONDS` | `900` | Length of the window for both sign-in limits (15 minutes). |
-| `MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS` | `2592000` | Lifetime of OAuth access tokens (30 days). |
-| `MCP_OAUTH_CODE_TTL_SECONDS` | `300` | Lifetime of authorization codes. |
-| `MCP_OAUTH_CODE_STORE` | `database` | Where authorization codes live. `memory` only works with a single server process. |
-| `MCP_OAUTH_DEFAULT_SCOPES` | read scopes, plus action scopes when write tools are on | Scopes granted when a client asks for none. |
-| `MCP_OAUTH_SUPPORTED_SCOPES` | same as the defaults | Scopes a client may request. |
+| `MCP_OAUTH_REDIRECT_URIS` | empty | Callback URLs of the clients you allow, separated by commas. |
+| `MCP_OAUTH_CLIENT_ID` | `sleepwalker-local` | Client ID that you enter in the client. |
+| `MCP_OAUTH_CLIENT_SECRET` | empty | Secret. Client secret that you enter in the client, at least 32 random characters. While it is empty, the client cannot connect unless `MCP_OAUTH_ALLOW_PUBLIC_CLIENT` is on. |
+| `MCP_OAUTH_CLIENT_DISPLAY_NAME` | empty | Name of the client on the approval page. When empty, the page says "Connected app". |
+| `MCP_OAUTH_ALLOW_PUBLIC_CLIENT` | `false` | Let the client connect without a client secret, with PKCE only. |
+| `MCP_OAUTH_ALLOW_CIMD_CLIENTS` | `false` | Accept clients whose client ID is the URL of a client ID metadata document. They need no entry in `MCP_OAUTH_REDIRECT_URIS` and no secret. |
+| `MCP_OAUTH_CIMD_ALLOWED_HOSTS` | empty | Hosts that may serve such documents, for example `claude.ai` or `*.example.com`. The server fetches them only over HTTPS on port 443 and only from public addresses. It follows no redirects, uses no proxy and gives up after 10 seconds. |
+| `MCP_OAUTH_CIMD_METADATA_MAX_BYTES` | `32768` | Largest such document the server reads. |
+| `MCP_OAUTH_CIMD_PREAUTH_LIMIT_PER_MINUTE` | `30` | Requests per minute and client address that name such a document. `0` turns the limit off. |
+| `MCP_OAUTH_LOGIN_ATTEMPTS_PER_ADDRESS` | `30` | Attempts on the approval page per client address in each window. `0` turns the limit off. |
+| `MCP_OAUTH_LOGIN_WINDOW_SECONDS` | `900` | Length of that window (15 minutes). |
+| `MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS` | `2592000` | How long the token of a connected app works (30 days). |
+| `MCP_OAUTH_CODE_TTL_SECONDS` | `300` | How long an authorization code works. |
+| `MCP_OAUTH_CODE_STORE` | `database` | Where authorization codes are kept. `memory` works only with a single server process. |
+| `MCP_OAUTH_DEFAULT_SCOPES` | all scopes, or the read scopes when write tools are off | Scopes for a client that asks for none. |
+| `MCP_OAUTH_SUPPORTED_SCOPES` | same as the default scopes | Scopes that a client may ask for. |
 
-The sign-in limits live in the memory of one MCP server process. A restart
-clears them, and several processes each keep their own counts. Supabase Auth
-also limits sign-ins per address, but it sees every sign-in from the MCP
-server's address, so its limit works as one shared count for all of them.
+The attempts are counted in the memory of one MCP server process. A restart
+clears them, and several processes each keep their own count.
 
 ## Local mode
 
 [Local mode](../mcp/local.md) runs the MCP server on its own, started by your
-MCP client with `uv run sleepwalker_mcp.py` from `apps/engine`. It reads the
-[AI provider keys](#ai-provider-keys) and the
-[model and timeout overrides](#model-and-timeout-overrides) above, plus these
-settings. It needs no Supabase, engine or shared secrets.
+MCP client. It reads no `.env` file: the client passes the settings. It uses the
+[AI provider keys](#ai-provider-keys), the [model and timeout
+overrides](#model-and-timeout-overrides), `GEMINI_SEARCH_TRACE` and
+`SLEEPWALKER_REFERER` from above, and these:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SLEEPWALKER_DATA_DIR` | `~/.sleepwalker` | Folder for the local SQLite database. Use an absolute path: a relative path is taken from `apps/engine`, the folder the server runs in. |
 | `SLEEPWALKER_MAX_WORKERS` | `4` | How many AI Visibility probes and Content Intelligence runs local mode works on at the same time, 1 to 16. The one-off tools, such as content scoring, call the providers directly and do not count. |
-| `MCP_ENABLE_WRITE_TOOLS` | `true` | When `false`, local mode only offers the eight tools that read stored runs: the model list, the run lists and status tools, `get_sleepwalker_prompt_response`, `get_sleepwalker_summaries` and `get_sleepwalker_reports_by_url`. |
+| `MCP_ENABLE_WRITE_TOOLS` | `true` | When `false`, local mode offers only the eight tools that read stored runs. |
 | `LOG_LEVEL` | `WARNING` | Set it to `INFO` to log the start and each request to stderr. |
-
-## Console
-
-The console reads these values at build time (Vite) and, in the console image,
-at container start. The image writes them to `config.js`, so one image works
-for any address.
-
-The console runs in the browser, so every URL here must be an address the
-browser can reach, such as `http://127.0.0.1:54321` and `http://localhost:8000`.
-This is also true in the console container: never use `host.docker.internal`
-or a Compose service name like `http://engine:8000` here.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `VITE_SUPABASE_URL` | required | Supabase API URL as the browser reaches it, for example `http://127.0.0.1:54321`. |
-| `VITE_SUPABASE_ANON_KEY` | required | The anon (publishable) key. It is public by design and protected by row level security. |
-| `VITE_ENGINE_API_URL` | required | Engine URL as the browser reaches it, for example `http://localhost:8000`. |
-| `VITE_MCP_SERVER_URL` | empty | MCP endpoint shown on the **MCP** screen. With a local engine on port 8000, the console assumes `http://localhost:8002/mcp`. |
-| `VITE_MCP_ENABLE_WRITE_TOOLS` | `true` | Show the **Allow actions** option when you create an MCP token. |
-| `VITE_DOCS_URL` | the docs folder on GitHub | Where the console's **Docs** links point. Set it to your docs site address when you host the docs. |
-
-The console's content security policy allows connections only to the
-Supabase, engine and MCP addresses above.
 
 ## Docs site
 
@@ -307,5 +330,5 @@ The [CLI](../cli/index.md) and the scripts in `examples/` read:
 
 | Variable | Meaning |
 |---|---|
-| `SLEEPWALKER_API_BASE_URL` | Engine address, for example `http://localhost:8000`. The examples and CLI 0.5.0 or newer default to it. |
-| `SLEEPWALKER_API_KEY` | Secret. An API key from the console. |
+| `SLEEPWALKER_API_BASE_URL` | Engine address. The default is `http://localhost:8000`. |
+| `SLEEPWALKER_API_KEY` | Secret. An API key from `manage.py setup` or `manage.py keys create`. |

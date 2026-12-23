@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
@@ -13,6 +14,8 @@ API_KEY_PREFIX = "sw_api_live_"
 
 API_RUNS_READ_SCOPE = "runs:read"
 API_TESTS_READ_SCOPE = "tests:read"
+API_TESTS_WRITE_SCOPE = "tests:write"
+API_TESTS_RUN_SCOPE = "tests:run"
 API_PAGES_CONTENT_SERIALIZE_SCOPE = "pages:content:serialize"
 API_VISIBILITY_PROMPTS_SUGGEST_SCOPE = "visibility:prompts:suggest"
 API_VISIBILITY_RUNS_CREATE_SCOPE = "visibility:runs:create"
@@ -22,6 +25,8 @@ API_CONTENT_RUNS_CREATE_SCOPE = "content_intelligence:runs:create"
 
 API_READ_SCOPES = (API_RUNS_READ_SCOPE, API_TESTS_READ_SCOPE)
 API_WRITE_SCOPES = (
+    API_TESTS_WRITE_SCOPE,
+    API_TESTS_RUN_SCOPE,
     API_PAGES_CONTENT_SERIALIZE_SCOPE,
     API_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
     API_VISIBILITY_RUNS_CREATE_SCOPE,
@@ -83,7 +88,7 @@ def hash_api_key(key: str) -> str:
 
 
 def api_key_display_prefix(key: str) -> str:
-    """Safe key hint for UI display and lookup debugging."""
+    """The first characters, which lists may show."""
 
     return key[: min(len(key), len(API_KEY_PREFIX) + 8)]
 
@@ -139,19 +144,19 @@ def _require_api_scopes(
 
 
 def validate_api_key(
-    supabase_client: Any,
+    db: Any,
     key: str,
     *,
     required_scopes: Iterable[str] = (),
 ) -> ApiKeyRecord:
-    """Validate a Sleepwalker API key against hashed Supabase storage."""
+    """Validate a Sleepwalker API key against the stored hashes."""
 
     if not is_plausible_api_key(key):
         raise ApiAuthError("Invalid API key")
 
     candidate_hash = hash_api_key(key)
     response = (
-        supabase_client.table("api_keys")
+        db.table("api_keys")
         .select("id,user_id,name,key_hash,scopes,status,expires_at,revoked_at")
         .eq("key_hash", candidate_hash)
         .limit(1)
@@ -182,7 +187,7 @@ def validate_api_key(
     _require_api_scopes(scopes, required_scopes, key_id=key_id, user_id=user_id)
 
     try:
-        supabase_client.table("api_keys").update({
+        db.table("api_keys").update({
             "last_used_at": datetime.now(timezone.utc).isoformat(),
         }).eq("id", key_id).execute()
     except Exception:
@@ -220,8 +225,26 @@ def bounded_audit_metadata(
     return {"truncated": True, "original_chars": len(encoded)}
 
 
+# A client whose calls are refused, for example over its rate limit or with a revoked
+# key, is written down once per key, reason and minute, so it cannot fill the audit table.
+_REJECTION_AUDIT_SECONDS = 60.0
+_rejection_audited_at: dict[tuple[str, str], float] = {}
+
+
+def should_audit_rejection(credential_id: str, reason: str) -> bool:
+    now = time.monotonic()
+    key = (credential_id, reason)
+    last = _rejection_audited_at.get(key)
+    if last is not None and now - last < _REJECTION_AUDIT_SECONDS:
+        return False
+    if len(_rejection_audited_at) >= 1000:
+        _rejection_audited_at.clear()
+    _rejection_audited_at[key] = now
+    return True
+
+
 def record_api_audit_event(
-    supabase_client: Any,
+    db: Any,
     *,
     key_id: Optional[str],
     user_id: Optional[str],
@@ -238,7 +261,7 @@ def record_api_audit_event(
     """
 
     try:
-        supabase_client.table("api_audit_events").insert({
+        db.table("api_audit_events").insert({
             "key_id": key_id,
             "user_id": user_id,
             "endpoint": _truncate(endpoint, AUDIT_ENDPOINT_MAX_CHARS),

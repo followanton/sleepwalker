@@ -4,6 +4,8 @@ import ipaddress
 import socket
 from urllib.parse import urlsplit, urlunsplit
 
+from .dns_lookup import look_up
+
 
 class UnsafeURL(ValueError):
     """Raised when a user-provided URL is not safe for backend fetching."""
@@ -16,6 +18,22 @@ _BLOCKED_HOSTNAMES = {
     "metadata.google.internal",
 }
 
+# Special ranges that Python counts as public, in every version or in some.
+_SPECIAL_NETWORKS = tuple(
+    ipaddress.ip_network(network)
+    for network in (
+        "168.63.129.16/32",  # Azure: platform services that every VM can reach
+        "192.0.0.0/24",  # protocol assignments
+        "192.88.99.0/24",  # 6to4 relays
+        "2001::/23",  # protocol assignments, including Teredo
+        "2002::/16",  # 6to4, which can contain a private IPv4 address
+        "3fff::/20",  # documentation
+        "fec0::/10",  # site-local, the old private range
+    )
+)
+# Networks without IPv4 reach public IPv4 addresses through this range.
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+
 
 def _is_forbidden_ip(value: str) -> bool:
     try:
@@ -25,11 +43,8 @@ def _is_forbidden_ip(value: str) -> bool:
 
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         return _is_forbidden_ip(str(ip.ipv4_mapped))
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.sixtofour or ip.teredo:
-            return True
-        if ip in ipaddress.ip_network("64:ff9b::/96"):
-            return _is_forbidden_ip(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))
+    if ip in _NAT64_NETWORK:
+        return _is_forbidden_ip(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))
 
     return any(
         (
@@ -39,13 +54,16 @@ def _is_forbidden_ip(value: str) -> bool:
             ip.is_multicast,
             ip.is_reserved,
             ip.is_unspecified,
+            *(ip in network for network in _SPECIAL_NETWORKS),
         )
     )
 
 
 def _resolve_host(hostname: str, port: int) -> tuple[str, ...]:
     try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        infos = look_up(hostname, port)
+    except TimeoutError as exc:
+        raise UnsafeURL("URL hostname could not be resolved in time") from exc
     except socket.gaierror as exc:
         raise UnsafeURL("URL hostname could not be resolved") from exc
     except OSError as exc:

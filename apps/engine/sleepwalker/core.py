@@ -11,9 +11,10 @@ import re
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, TextIO
 from urllib.parse import urlsplit
 
+from .helpers import MAX_RUN_FILE_BYTES
 from .runner.run_url import run_url as _run_url
 from .url_safety import UnsafeURL, validate_public_http_url
 from .version import get_engine_version
@@ -75,6 +76,40 @@ def _resolve_run_dir(
     return create_proper_run_dir(base_url, run_dir, test_id)
 
 
+class _RunFileTooLarge(Exception):
+    pass
+
+
+class _LimitedWriter:
+    """Passes text on to a file until the file would get too large."""
+
+    def __init__(self, file: TextIO, max_bytes: int):
+        self._file = file
+        self._room = max_bytes
+
+    def write(self, text: str) -> None:
+        self._room -= len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
+        if self._room < 0:
+            raise _RunFileTooLarge
+        self._file.write(text)
+
+
+def _write_json_file(path: str, data: Any) -> None:
+    """Write data as JSON, or a short note when the file would be too large."""
+
+    def open_file() -> TextIO:
+        return open(path, "w", encoding="utf-8", errors="replace")
+
+    try:
+        with open_file() as f:
+            writer = _LimitedWriter(f, MAX_RUN_FILE_BYTES)
+            json.dump(data, writer, indent=2, ensure_ascii=False, default=str)
+    except (_RunFileTooLarge, RecursionError):
+        note = f"Not saved: larger than {MAX_RUN_FILE_BYTES} bytes or nested too deep."
+        with open_file() as f:
+            json.dump({"omitted": note}, f, indent=2)
+
+
 def save_structured_results(result: Dict[str, Any], run_dir: str) -> None:
     """Save results in the legacy file layout using the structure model."""
     from .structure_model import LegacyStructureModel, StructureConverter
@@ -82,10 +117,7 @@ def save_structured_results(result: Dict[str, Any], run_dir: str) -> None:
     legacy_result = StructureConverter.convert_current_to_legacy(result)
     legacy_combined = LegacyStructureModel.create_combined_output([legacy_result])
 
-    with open(
-        os.path.join(run_dir, "combined_results.json"), "w", encoding="utf-8"
-    ) as f:
-        json.dump(legacy_combined, f, indent=2, ensure_ascii=False, default=str)
+    _write_json_file(os.path.join(run_dir, "combined_results.json"), legacy_combined)
 
     if "ssr" in legacy_result:
         ssr_only_result = {
@@ -94,32 +126,19 @@ def save_structured_results(result: Dict[str, Any], run_dir: str) -> None:
             "run_data": legacy_result.get("run_data", {}),
             "ssr": legacy_result["ssr"],
         }
-        with open(
-            os.path.join(run_dir, "results_ssr.json"), "w", encoding="utf-8"
-        ) as f:
-            json.dump(
-                {"ssr_results": [ssr_only_result]},
-                f,
-                indent=2,
-                ensure_ascii=False,
-                default=str,
-            )
+        _write_json_file(
+            os.path.join(run_dir, "results_ssr.json"), {"ssr_results": [ssr_only_result]}
+        )
 
     if "headers" in legacy_result:
         headers_only_result = {
             "requested_url": legacy_result["requested_url"],
             "headers": legacy_result["headers"],
         }
-        with open(
-            os.path.join(run_dir, "results_headers.json"), "w", encoding="utf-8"
-        ) as f:
-            json.dump(
-                {"headers_results": [headers_only_result]},
-                f,
-                indent=2,
-                ensure_ascii=False,
-                default=str,
-            )
+        _write_json_file(
+            os.path.join(run_dir, "results_headers.json"),
+            {"headers_results": [headers_only_result]},
+        )
 
     summary = result.get("summary", {})
     facts_entry = {

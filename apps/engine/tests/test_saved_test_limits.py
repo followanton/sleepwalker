@@ -1,9 +1,9 @@
 """Saved AI Visibility tests get the same action limits as runs created through the API.
 
-Saved tests are rows that users write through the database API, so a test can
-hold more prompts, platforms or competitors than the console allows. Both the
-manual run route and the scheduler check the default action limits
-(sleepwalker/actions.py) before any credit reservation or provider call.
+New tests are checked when they are saved (test_saved_tests.py). Rows can still be
+over the limits: an older version stored them, or the limits were lowered. So the
+manual run route and the scheduler check the action limits (sleepwalker/actions.py)
+again, before any credit reservation or provider call.
 """
 
 from types import SimpleNamespace
@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 import engine_service
 from sleepwalker.actions import DEFAULT_ACTION_LIMITS, validate_saved_visibility_test
-from tests.test_engine_service import _FakeSupabaseClient, _normalize_public_test_url
+from tests.test_engine_service import _FakeDatabase, _as_user, _normalize_public_test_url
 
 TEST_ID = "00000000-0000-4000-8000-000000000301"
 
@@ -77,17 +77,15 @@ def manual_run(monkeypatch):
     """The manual run route for one stored test, with every expensive step replaced."""
 
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-limits", "email": "limits@example.com",
-    })
+    _as_user(monkeypatch, "user-limits")
     executed = Mock(side_effect=AssertionError("a run over the limits must not reach a provider"))
     reserve = Mock(side_effect=AssertionError("a run over the limits must not reserve credits"))
     monkeypatch.setattr(engine_service, "_execute_ac_run", executed)
     monkeypatch.setattr(engine_service, "_reserve_one_off_action_credits", reserve)
 
     def run(**overrides):
-        fake_db = _FakeSupabaseClient([_saved_test(**overrides)])
-        monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+        fake_db = _FakeDatabase([_saved_test(**overrides)])
+        monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
         response = TestClient(engine_service.app).post(
             f"/v1/tests/{TEST_ID}/run", headers={"Authorization": "Bearer any-token"},
         )

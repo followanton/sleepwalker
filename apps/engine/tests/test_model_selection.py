@@ -9,7 +9,7 @@ Covers:
   sanitizing, run persistence, and the GET /v1/visibility/models endpoint
 
 No external calls: provider entry points are monkeypatched and the engine
-tests reuse the in-memory Supabase fakes from test_engine_service.
+tests reuse the in-memory database of test_engine_service.
 """
 
 import json
@@ -47,7 +47,7 @@ from sleepwalker.actions import (
     probe_credit_units,
 )
 
-from tests.test_engine_service import _VisibilityFakeClient
+from tests.test_engine_service import _VisibilityFakeClient, _as_user
 
 
 def _matrix_request(**overrides):
@@ -786,18 +786,7 @@ class TestEnginePlumbing:
         monkeypatch.setattr(
             engine_service, "ENABLE_VISIBILITY_ACTION_ENDPOINTS", True, raising=False
         )
-        monkeypatch.setattr(
-            engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False
-        )
-        monkeypatch.setattr(
-            engine_service,
-            "_validate_supabase_jwt",
-            lambda token: {
-                "sub": "user-1",
-                "email": "user@example.com",
-                "role": "authenticated",
-            },
-        )
+        _as_user(monkeypatch, "user-1")
 
         client = TestClient(engine_service.app)
         resp = client.get(

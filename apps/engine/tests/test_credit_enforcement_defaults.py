@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import engine_service
-from tests.test_engine_service import _VisibilityFakeClient, _normalize_public_test_url
+from tests.test_engine_service import _VisibilityFakeClient, _as_user, _normalize_public_test_url
 
 SAVED_TEST_ID = "00000000-0000-4000-8000-000000000401"
 INTERNAL_HEADERS = {"x-internal-mcp-secret": engine_service.ENGINE_INTERNAL_MCP_SECRET}
@@ -23,7 +23,7 @@ def _client_with_balance(monkeypatch, remaining, **tables):
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": remaining}],
         **tables,
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
     return fake_db
 
@@ -82,9 +82,7 @@ def test_direct_content_run_reserves_and_refuses_without_balance_by_default(monk
 
 
 def test_manual_saved_run_without_balance_is_refused_by_default(monkeypatch):
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-1", "email": "user@example.com",
-    })
+    _as_user(monkeypatch, "user-1")
     provider = Mock(side_effect=AssertionError("no provider call without credits"))
     monkeypatch.setattr(engine_service, "_execute_ac_run", provider)
     fake_db = _client_with_balance(monkeypatch, "0.00", tests=[{

@@ -1,10 +1,11 @@
 ---
 title: Serialize content with MCP
-description: Use MCP to extract Sleepwalker's normalized content view for a URL.
+description: Use MCP to read a page the way Sleepwalker reads it, as normalized text.
 ---
 
-`serialize_sleepwalker_page_content` returns Sleepwalker's normalized content
-view of a URL.
+`serialize_sleepwalker_page_content` returns the content of a page as plain,
+structured text: title, description, headings, body text, link texts and image
+descriptions.
 
 Use it when the agent needs to see what is on a page before it decides what to
 do next.
@@ -25,23 +26,22 @@ pages:content:serialize
 
 Use this tool when the user asks for:
 
-- page content extraction;
-- visible headings and body content;
-- normalized copy for agent analysis;
-- a lightweight page view without scoring.
+- the text or the structure of a page;
+- the content an AI crawler sees on a page;
+- normalized text for the agent's own analysis.
 
-Do not use it when the user wants a Content Intelligence score, AI Visibility
-prompt suggestions or a saved run. Use the narrower action that matches the
-request.
+For a score or recommendations, use the [Content Intelligence
+tools](content-intelligence.md). For prompt ideas, use [prompt
+suggestions](prompt-suggestions.md).
 
 ## Inputs
 
 | Input | Type | Required | Notes |
 |---|---|---:|---|
-| `url` | string | Yes | Public page URL to serialize. |
-| `extraction_mode` | string | No | Optional extraction profile. Omit it unless instructed otherwise. |
-| `max_chars` | integer | No | 1 to 25,000. Defaults to a bounded chunk. |
-| `offset` | integer | No | Use it to page through long content. |
+| `url` | string | Yes | Address of a public page. |
+| `max_chars` | integer | No | 1 to 25,000. Defaults to 12,000. |
+| `offset` | integer | No | Where to continue in a long page. Defaults to 0. |
+| `extraction_mode` | string | No | Leave it out. The server fetches the HTML once and does not run its scripts, whatever the value is. |
 
 ## Output shape
 
@@ -54,9 +54,9 @@ The response contains a `serialization` object:
     "http_status": 200,
     "content_view": "## Page: ...",
     "content_view_offset": 0,
-    "content_view_chars": 9025,
+    "content_view_chars": 21840,
     "content_view_truncated": true,
-    "next_offset": 1200,
+    "next_offset": 12000,
     "billing": {
       "billable": true,
       "credit_action": "pages.content.serialize",
@@ -73,25 +73,25 @@ The response contains a `serialization` object:
 }
 ```
 
+[Page serialization](../../workflows/serialization.md) describes what the text
+contains and what it leaves out.
+
+When the site blocks the request, the answer has `blocked: true` with a
+`blocked_message` instead of the content. When the page has too little text, it
+has `serialization_issue: true` with an `issue_message`.
+
+## Long pages
+
+When `content_view_truncated` is `true`, call the tool again with `next_offset`
+as the `offset`. Each call fetches the page again and uses 1 credit, so an agent
+should stop when it has what it needs.
+
 ## Credits
 
-Page content serialization costs 1 credit when it completes. If the page is
-blocked, unavailable or rejected before work starts, no credits are used.
+Each call that returns content uses 1 credit. A page that is blocked, empty or
+not reachable uses none.
 
 See [MCP credits](../reference/credits.md) for the `billing` fields.
-
-## Pagination
-
-If `content_view_truncated` is `true`, call the tool again with
-`offset: next_offset`.
-
-Example:
-
-```text
-Fetch the next page serialization chunk using next_offset.
-```
-
-Agents should not request the largest possible chunk unless the user needs it.
 
 ## Example prompt
 
@@ -103,8 +103,7 @@ Serialize https://www.example.com and summarize the page structure.
 
 | Error | Meaning |
 |---|---|
-| Missing `url` | The tool requires a URL. |
-| Invalid `extraction_mode` | Omit the field or use a supported profile. |
-| Insufficient credits | The account needs more credits. |
-| Page blocked | The target site blocked or denied the fetch. |
-| Unsafe URL | The URL points to `localhost`, a private network or another address the engine does not fetch. |
+| `Unsafe or unsupported URL` | The address points to `localhost`, a private network or something else that the server does not fetch. |
+| `insufficient_credits` | The balance of the account does not cover the call. |
+| `too_many_active_actions` | Too many page actions run at the same time. See [Rate limits](../reference/limits.md#rate-limits). |
+| `Page extraction failed` | The server could not fetch or read the page. |

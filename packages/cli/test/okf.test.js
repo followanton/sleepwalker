@@ -1,14 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
+import { decodeEntities } from "../src/html.js";
 import {
   buildBundle,
-  decodeEntities,
   defaultOutDir,
   extractConcept,
+  pageFileName,
   renderConcept,
   renderIndex,
-  slugForUrl,
 } from "../src/okf.js";
 
 const SAMPLE = `<!doctype html><html><head>
@@ -28,14 +28,48 @@ test("decodeEntities handles named, decimal, and hex entities", () => {
   assert.equal(decodeEntities("&#39;x&#39;"), "'x'");
   assert.equal(decodeEntities("&#x27;y&#x27;"), "'y'");
   assert.equal(decodeEntities("A &mdash; B"), "A — B");
+  // Names that every object has are not entities.
+  assert.equal(decodeEntities("&constructor; &toString;"), "&constructor; &toString;");
 });
 
-test("slugForUrl maps paths and avoids reserved names", () => {
-  assert.equal(slugForUrl("https://x.com/"), "home");
-  assert.equal(slugForUrl("https://x.com/pricing"), "pricing");
-  assert.equal(slugForUrl("https://x.com/docs/getting-started.html"), "docs-getting-started");
-  assert.equal(slugForUrl("https://x.com/index"), "index-page");
-  assert.equal(slugForUrl("https://x.com/log"), "log-page");
+test("pageFileName maps addresses to a fixed, safe pattern", () => {
+  const name = (path) => pageFileName(`https://x.com${path}`);
+  assert.equal(name("/"), "page-home");
+  assert.equal(name("/pricing"), "page-pricing");
+  assert.equal(name("/docs/getting-started.html"), "page-docs-getting-started");
+  assert.equal(name("/index"), "page-index");
+  assert.equal(name("/../../etc/passwd"), "page-etc-passwd");
+  assert.equal(name(`/${"long-".repeat(2000)}`).length, 104);
+  for (const path of ["/CLAUDE", "/claude.md", "/AGENTS.html", "/log", "/.cursorrules", "/%2e%2e%2f.ssh%2fconfig", "/ä/ö"]) {
+    assert.match(name(path), /^page-[a-z0-9-]+$/);
+  }
+});
+
+test("the page itself never decides the name of a file", () => {
+  // Coding agents read CLAUDE.md and AGENTS.md as instructions, and macOS and
+  // Windows treat claude.md as the same file.
+  for (const target of ["/claude", "/CLAUDE.md", "/agents", "https://other.example/AGENTS", "/index", "/log"]) {
+    const { files } = buildBundle({
+      url: "https://acme.example/plans",
+      html: SAMPLE.replace("https://acme.example/pricing", target),
+      technical: { headers: {}, redirectChain: [] },
+    });
+    assert.deepEqual(
+      Object.keys(files).sort(),
+      ["index.md", "log.md", "page-plans-technical.md", "page-plans.md"],
+      target,
+    );
+    // The page's own address stays as information inside the file.
+    const canonical = new URL(target, "https://acme.example/plans").href;
+    assert.ok(files["page-plans.md"].includes(`\nresource: "${canonical}"\n`), target);
+  }
+});
+
+test("a canonical address that is not a usable web address is ignored", () => {
+  for (const target of ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "", `/${"x".repeat(5000)}`]) {
+    const html = SAMPLE.replace("https://acme.example/pricing", target);
+    assert.equal(extractConcept(html, "https://acme.example/plans").resource, "https://acme.example/plans", target);
+  }
 });
 
 test("extractConcept pulls title/description/canonical, cleans body, drops chrome", () => {
@@ -79,6 +113,46 @@ test("htmlToMarkdown drops empty heading markers and decodes common named entiti
   assert.match(c.body, /Go → now — fast €5/);
 });
 
+test("tags are read the way a browser reads them", () => {
+  const read = (inner) => extractConcept(`<html><body><main>${inner}</main></body></html>`, "https://x.com/a").body;
+  for (const [inner, expected] of [
+    // Quotes hide a ">" and the other kind of quote.
+    [`<p title="a > b">one</p>`, "one"],
+    [`<a title='say "hi" > now' href="/x">one</a>`, "[one](https://x.com/x)"],
+    ["<a href=/x>no quotes</a>", "[no quotes](https://x.com/x)"],
+    ["<A HREF='/x?a=1&amp;b=2'>upper case</A >", "[upper case](https://x.com/x?a=1&b=2)"],
+    // Text that only looks like a tag, and entities that look like one.
+    ["<p>1 < 2 and 3 > 2</p>", "1 < 2 and 3 > 2"],
+    ["<p>use &lt;main&gt; and &amp;lt;</p>", "use <main> and &lt;"],
+    ["<a href='/x'>&lt;ctype.h&gt;</a>", "[<ctype.h>](https://x.com/x)"],
+    // Names that only begin like one of the removed blocks.
+    ["<nav-title>kept</nav-title><header-x>too</header-x>", "kepttoo"],
+    ["one<nav>two</nav >three", "one three"],
+    // Comments, also the short forms, and tags inside them.
+    ["one<!-- <p>two</p> > -->three<!-->four<!--->five", "one three four five"],
+    ["<script>if (a < b) { '</p>' }</script>after", "after"],
+    // Every kind of line break.
+    ["a<br>b<br/>c<br class='x' />d", "a\nb\nc\nd"],
+    // What is never closed is shown rather than lost.
+    ["<p>one</p><nav><p>two</p>", "one\n\ntwo"],
+    [`<p>one</p><a href="/x>two</a> <p>three</p>`, "one\n\n[two](https://x.com/x) three"],
+    ["<p>one</p><b", "one"],
+  ]) {
+    assert.equal(read(inner).replace(/\n+$/, ""), expected, inner);
+  }
+});
+
+test("quotes in a description do not cut it short", () => {
+  for (const [tag, expected] of [
+    [`<meta name="description" content="It's 5 > 4, isn't it?">`, "It's 5 > 4, isn't it?"],
+    [`<meta content='The "best" one' name=description>`, 'The "best" one'],
+    [`<META PROPERTY="og:description" CONTENT="From &quot;og&quot;">`, 'From "og"'],
+    [`<!-- <meta name="description" content="old"> --><meta name="description" content="new">`, "new"],
+  ]) {
+    assert.equal(extractConcept(`<html><head>${tag}</head><body>x</body></html>`, "https://x.com/a").description, expected);
+  }
+});
+
 test("renderConcept emits conformant frontmatter with a non-empty type", () => {
   const md = renderConcept({
     type: "WebPage",
@@ -113,7 +187,7 @@ test("buildBundle produces a conformant single-page bundle at 0 credits", () => 
   });
   assert.equal(summary.credits, 0);
   assert.equal(summary.conceptCount, 1);
-  assert.deepEqual(Object.keys(files).sort(), ["index.md", "log.md", "pricing.md"]);
+  assert.deepEqual(Object.keys(files).sort(), ["index.md", "log.md", "page-pricing.md"]);
 
   // Conformance: every non-reserved .md has frontmatter with a non-empty type.
   for (const [name, content] of Object.entries(files)) {
@@ -134,7 +208,7 @@ test("buildBundle degrades gracefully on empty/garbage HTML", () => {
   });
   assert.equal(summary.conceptCount, 1);
   assert.ok(summary.notes.some((n) => /no readable content/.test(n)));
-  assert.match(files["home.md"], /\ntype: "WebPage"\n/); // still conformant
+  assert.match(files["page-home.md"], /\ntype: "WebPage"\n/); // still conformant
   assert.match(files["index.md"], /okf_version: "0.1"/);
 });
 
@@ -259,7 +333,7 @@ test("buildBundle with technical input emits a conformant, cross-linked second c
   assert.equal(summary.credits, 0);
   assert.deepEqual(
     Object.keys(files).sort(),
-    ["index.md", "log.md", "pricing-technical.md", "pricing.md"],
+    ["index.md", "log.md", "page-pricing-technical.md", "page-pricing.md"],
   );
 
   // Conformance: every non-reserved .md still has a non-empty type.
@@ -267,20 +341,20 @@ test("buildBundle with technical input emits a conformant, cross-linked second c
     if (name === "index.md" || name === "log.md") continue;
     assert.match(content, /\ntype: "[^"]+"\n/, `${name} needs a non-empty type`);
   }
-  assert.match(files["pricing-technical.md"], /\ntype: "TechnicalSnapshot"\n/);
-  assert.match(files["pricing-technical.md"], /\ntags: \["technical"\]\n/);
-  assert.match(files["pricing-technical.md"], /\ntimestamp: 2026-07-18T00:00:00Z\n/);
+  assert.match(files["page-pricing-technical.md"], /\ntype: "TechnicalSnapshot"\n/);
+  assert.match(files["page-pricing-technical.md"], /\ntags: \["technical"\]\n/);
+  assert.match(files["page-pricing-technical.md"], /\ntimestamp: 2026-07-18T00:00:00Z\n/);
 
   // Cross-links run in both directions; index lists the content concept first.
-  assert.match(files["pricing.md"], /## See also\n- \[Technical snapshot: Acme — Pricing\]\(\/pricing-technical\.md\)/);
-  assert.match(files["pricing-technical.md"], /## See also\n- \[Acme — Pricing\]\(\/pricing\.md\)/);
-  const contentPos = files["index.md"].indexOf("(/pricing.md)");
-  const technicalPos = files["index.md"].indexOf("(/pricing-technical.md)");
+  assert.match(files["page-pricing.md"], /## See also\n- \[Technical snapshot: Acme — Pricing\]\(\/page-pricing-technical\.md\)/);
+  assert.match(files["page-pricing-technical.md"], /## See also\n- \[Acme — Pricing\]\(\/page-pricing\.md\)/);
+  const contentPos = files["index.md"].indexOf("(/page-pricing.md)");
+  const technicalPos = files["index.md"].indexOf("(/page-pricing-technical.md)");
   assert.ok(contentPos !== -1 && technicalPos !== -1 && contentPos < technicalPos);
 
   // The technical body made it through: headers and robots surfaces present.
-  assert.match(files["pricing-technical.md"], /server: acme-edge/);
-  assert.match(files["pricing-technical.md"], /Meta robots: none\./);
+  assert.match(files["page-pricing-technical.md"], /server: acme-edge/);
+  assert.match(files["page-pricing-technical.md"], /Meta robots: none\./);
   assert.match(files["log.md"], /- concepts: 2/);
 });
 
@@ -293,8 +367,8 @@ test("buildBundle without technical input is unchanged", () => {
   });
   assert.equal(plain.summary.content, true);
   assert.equal(plain.summary.technical, false);
-  assert.deepEqual(Object.keys(plain.files).sort(), ["index.md", "log.md", "pricing.md"]);
-  assert.doesNotMatch(plain.files["pricing.md"], /## See also/);
+  assert.deepEqual(Object.keys(plain.files).sort(), ["index.md", "log.md", "page-pricing.md"]);
+  assert.doesNotMatch(plain.files["page-pricing.md"], /## See also/);
 });
 
 test("buildBundle can emit a technical-only bundle", () => {
@@ -312,12 +386,12 @@ test("buildBundle can emit a technical-only bundle", () => {
   assert.equal(summary.content, false);
   assert.equal(summary.technical, true);
   assert.equal(summary.conceptCount, 1);
-  assert.deepEqual(Object.keys(files).sort(), ["index.md", "log.md", "pricing-technical.md"]);
-  assert.match(files["pricing-technical.md"], /\ntype: "TechnicalSnapshot"\n/);
+  assert.deepEqual(Object.keys(files).sort(), ["index.md", "log.md", "page-pricing-technical.md"]);
+  assert.match(files["page-pricing-technical.md"], /\ntype: "TechnicalSnapshot"\n/);
   // No content sibling, so no See also and a single index entry.
-  assert.doesNotMatch(files["pricing-technical.md"], /## See also/);
-  assert.doesNotMatch(files["index.md"], /\(\/pricing\.md\)/);
-  assert.match(files["index.md"], /\(\/pricing-technical\.md\)/);
+  assert.doesNotMatch(files["page-pricing-technical.md"], /## See also/);
+  assert.doesNotMatch(files["index.md"], /\(\/page-pricing\.md\)/);
+  assert.match(files["index.md"], /\(\/page-pricing-technical\.md\)/);
   assert.match(files["log.md"], /- concepts: 1/);
 });
 
@@ -330,7 +404,7 @@ test("buildBundle never emits an empty bundle: content wins when both are off", 
     includeContent: false,
   });
   assert.equal(summary.content, true);
-  assert.deepEqual(Object.keys(files).sort(), ["index.md", "log.md", "pricing.md"]);
+  assert.deepEqual(Object.keys(files).sort(), ["index.md", "log.md", "page-pricing.md"]);
 });
 
 test("hostile titles cannot inject links into index.md or See also labels", () => {
@@ -347,7 +421,7 @@ test("hostile titles cannot inject links into index.md or See also labels", () =
   // Nav and See also link lines must only ever target bundle concepts; the
   // hostile title's brackets are stripped from every link label. (The H1
   // heading may carry the raw title, like any page-derived body text.)
-  const linkLines = [files["index.md"], files["a.md"], files["a-technical.md"]]
+  const linkLines = [files["index.md"], files["page-a.md"], files["page-a-technical.md"]]
     .flatMap((content) => content.split("\n"))
     .filter((line) => /^[*-] \[/.test(line));
   assert.ok(linkLines.length >= 4, "expected nav and See also link lines");
@@ -355,8 +429,8 @@ test("hostile titles cannot inject links into index.md or See also labels", () =
     assert.doesNotMatch(line, /\]\(http/, `link line escapes the bundle: ${line}`);
     assert.match(line, /\]\(\/[a-z0-9-]+\.md\)/, `link line has no bundle target: ${line}`);
   }
-  assert.match(files["index.md"], /\(\/a\.md\)/);
-  assert.match(files["index.md"], /\(\/a-technical\.md\)/);
+  assert.match(files["index.md"], /\(\/page-a\.md\)/);
+  assert.match(files["index.md"], /\(\/page-a-technical\.md\)/);
 });
 
 test("buildBundle surfaces extraNotes in log.md and sanitizes them", () => {

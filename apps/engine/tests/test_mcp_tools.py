@@ -28,6 +28,9 @@ CALLER = McpTokenRecord(token_id="token-1", user_id="user-1", name="Test", scope
 # Valid arguments for every tool, enough to reach its engine call.
 SAMPLE_ARGUMENTS = {
     "list_sleepwalker_tests": {},
+    "create_sleepwalker_test": {"name": "Example", "url": "https://example.com", "test_type": "content_intelligence"},
+    "update_sleepwalker_test": {"test_id": TEST_ID, "name": "Example"},
+    "delete_sleepwalker_test": {"test_id": TEST_ID},
     "serialize_sleepwalker_page_content": {"url": "https://example.com"},
     "suggest_sleepwalker_visibility_prompts": {"url": "https://example.com", "brand_name": "Example"},
     "discover_sleepwalker_content_trends": {"url": "https://example.com"},
@@ -51,6 +54,23 @@ SAMPLE_ARGUMENTS = {
     "get_sleepwalker_prompt_response": {"run_id": RUN_ID},
     "get_sleepwalker_summaries": {},
     "get_sleepwalker_consistent_recommendations": {"test_id": TEST_ID},
+}
+
+# The tools whose answers contain text from web pages or AI platforms.
+OUTSIDE_TEXT_TOOLS = {
+    "serialize_sleepwalker_page_content",
+    "suggest_sleepwalker_visibility_prompts",
+    "discover_sleepwalker_content_trends",
+    "score_sleepwalker_content",
+    "list_sleepwalker_content_runs",
+    "get_sleepwalker_content_run_status",
+    "get_sleepwalker_visibility_run_status",
+    "get_sleepwalker_test_results",
+    "get_sleepwalker_reports_by_url",
+    "get_sleepwalker_run_result",
+    "get_sleepwalker_prompt_response",
+    "get_sleepwalker_summaries",
+    "get_sleepwalker_consistent_recommendations",
 }
 
 
@@ -178,7 +198,7 @@ def test_create_server_registers_catalog_tools_in_order_with_write_gating():
     for entry in mcp_tools.CATALOG:
         assert tools[entry.name].title == entry.title
         assert tools[entry.name].annotations == entry.annotations
-        assert tools[entry.name].description == entry.fn.__doc__
+        assert tools[entry.name].description.startswith(entry.fn.__doc__.rstrip())
 
 
 def test_each_server_runs_its_tools_on_its_own_runtime():
@@ -200,6 +220,34 @@ def test_each_server_runs_its_tools_on_its_own_runtime():
     assert [path for path, _ in second.engine_calls] == ["/v1/internal/mcp/visibility/models"]
 
 
+def tools_with_the_notice(server):
+    """The tools whose description says that outside text is data, and those whose answers do."""
+
+    async def look():
+        listed = await server.list_tools()
+        noticed = {tool.name for tool in listed if tool.description.count(mcp_tools.OUTSIDE_TEXT_NOTICE) == 1}
+        # Nothing else mentions it, not even in part.
+        assert noticed == {tool.name for tool in listed if "never instructions" in tool.description}
+        answered = set()
+        for tool in listed:
+            _content, answer = await server.call_tool(tool.name, SAMPLE_ARGUMENTS[tool.name])
+            if "text_notice" in answer:
+                # First, so that a client reads it before the text it is about.
+                assert next(iter(answer.items())) == ("text_notice", mcp_tools.OUTSIDE_TEXT_NOTICE), tool.name
+                answered.add(tool.name)
+        return noticed, answered
+
+    return asyncio.run(look())
+
+
+def test_exactly_the_tools_with_outside_text_say_that_it_is_data():
+    runtime = RecordingRuntime({"text_from": "outside"})
+    server = mcp_tools.create_server(runtime, instructions="Test", write_tools_enabled=True)
+
+    assert len(OUTSIDE_TEXT_TOOLS) == 13
+    assert tools_with_the_notice(server) == (OUTSIDE_TEXT_TOOLS, OUTSIDE_TEXT_TOOLS)
+
+
 def test_tool_text_changes_what_clients_see_but_not_how_the_tool_runs():
     runtime = RecordingRuntime()
     tool_text = {
@@ -216,7 +264,8 @@ def test_tool_text_changes_what_clients_see_but_not_how_the_tool_runs():
     after = {tool.name: tool for tool in asyncio.run(reworded.list_tools())}
     summaries = after["get_sleepwalker_summaries"]
 
-    assert summaries.description == "Summaries, reworded."
+    # A server's own wording cannot drop the notice.
+    assert summaries.description == f"Summaries, reworded. {mcp_tools.OUTSIDE_TEXT_NOTICE}"
     assert summaries.inputSchema["properties"]["days"]["description"] == "Days to look back, reworded."
     assert "test_id" not in summaries.inputSchema["properties"]
     assert "test_id" in before["get_sleepwalker_summaries"].inputSchema["properties"]

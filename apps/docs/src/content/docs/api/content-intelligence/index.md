@@ -3,7 +3,7 @@ title: Content Intelligence API
 description: Discover trends, score pages, and queue Content Intelligence runs.
 ---
 
-Content Intelligence endpoints support both one-off analysis and persisted runs.
+Content Intelligence endpoints analyze a page at once or queue a stored run. To repeat a run every day or every week, use the [saved tests API](../tests/index.md).
 
 | Endpoint | Page |
 |---|---|

@@ -20,7 +20,6 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import pytest
@@ -28,7 +27,7 @@ import pytest
 import engine_service
 import local_backend
 import local_store
-import local_views
+import mcp_tools
 from sleepwalker import url_safety
 from sleepwalker.ac_query import (
     _add_competitor_analysis,
@@ -36,6 +35,8 @@ from sleepwalker.ac_query import (
     _build_summary,
     _extract_domain,
 )
+from sleepwalker.redaction import MAX_ERROR_CHARS
+from tests.fake_database import FakeDatabase
 
 
 FAKE_KEYS = {
@@ -43,28 +44,6 @@ FAKE_KEYS = {
     "PERPLEXITY_API_KEY": "test-perplexity-key-not-real",
     "XAI_API_KEY": "test-xai-key-not-real",
     "GEMINI_API_KEY": "test-gemini-key-not-real",
-}
-
-ALL_INTERNAL_MCP_PATHS = {
-    "/v1/internal/mcp/tests/list",
-    "/v1/internal/mcp/visibility/runs",
-    "/v1/internal/mcp/visibility/runs/{run_id}/cancel",
-    "/v1/internal/mcp/visibility/models",
-    "/v1/internal/mcp/pages/content/serialize",
-    "/v1/internal/mcp/visibility/prompts/suggest",
-    "/v1/internal/mcp/content-intelligence/trends/discover",
-    "/v1/internal/mcp/content-intelligence/content/score",
-    "/v1/internal/mcp/content-intelligence/runs",
-    "/v1/internal/mcp/content-intelligence/runs/list",
-    "/v1/internal/mcp/content-intelligence/runs/{run_id}/status",
-    "/v1/internal/mcp/visibility/runs/list",
-    "/v1/internal/mcp/visibility/runs/{run_id}/status",
-    "/v1/internal/mcp/tests/{test_id}/results",
-    "/v1/internal/mcp/reports/by-url",
-    "/v1/internal/mcp/runs/by-id/{run_id}",
-    "/v1/internal/mcp/runs/{run_id}/prompt-response",
-    "/v1/internal/mcp/runs/summaries",
-    "/v1/internal/mcp/recommendations/consistent",
 }
 
 EXTRACTION = {
@@ -369,10 +348,15 @@ posix_only = pytest.mark.skipif(sys.platform.startswith("win"), reason="POSIX fi
 
 
 def test_supported_and_unsupported_paths_cover_every_tool_path():
-    assert set(local_backend.SUPPORTED_PATHS) | set(local_backend.UNSUPPORTED_PATH_REASONS) == ALL_INTERNAL_MCP_PATHS
+    assert set(local_backend.SUPPORTED_PATHS) | set(local_backend.UNSUPPORTED_PATH_REASONS) == {
+        tool.engine_path for tool in mcp_tools.CATALOG
+    }
     assert not set(local_backend.SUPPORTED_PATHS) & set(local_backend.UNSUPPORTED_PATH_REASONS)
     assert set(local_backend.UNSUPPORTED_PATH_REASONS) == {
         "/v1/internal/mcp/tests/list",
+        "/v1/internal/mcp/tests/create",
+        "/v1/internal/mcp/tests/{test_id}/update",
+        "/v1/internal/mcp/tests/{test_id}/delete",
         "/v1/internal/mcp/tests/{test_id}/results",
         "/v1/internal/mcp/runs/by-id/{run_id}",
         "/v1/internal/mcp/recommendations/consistent",
@@ -441,15 +425,11 @@ def test_invalid_worker_setting_is_refused(tmp_path):
 def test_unsupported_and_unknown_paths_fail_clearly(make_backend):
     backend = make_backend()
     run_id = str(uuid.uuid4())
-    for path in (
-        "/v1/internal/mcp/tests/list",
-        f"/v1/internal/mcp/tests/{run_id}/results",
-        f"/v1/internal/mcp/runs/by-id/{run_id}",
-        "/v1/internal/mcp/recommendations/consistent",
-    ):
+    for template in local_backend.UNSUPPORTED_PATH_REASONS:
+        path = template.replace("{run_id}", run_id).replace("{test_id}", run_id)
         with pytest.raises(local_backend.LocalBackendError, match="not available in local mode") as info:
             backend.call(path, {"user_id": "local-user"})
-        assert "Saved tests" in info.value.detail
+        assert "Saved tests live on a self-hosted Sleepwalker server" in info.value.detail
 
     with pytest.raises(local_backend.LocalBackendError, match="Unknown Sleepwalker action"):
         backend.call("/v1/internal/mcp/does-not-exist", {})
@@ -958,40 +938,13 @@ def test_list_pagination_and_cursor_errors(make_backend):
     assert second_page["has_more"] is False
     assert second_page["next_starting_after"] is None
 
-    with pytest.raises(local_backend.LocalBackendError, match="starting_after does not match a visible run"):
+    with pytest.raises(local_backend.LocalBackendError, match="starting_after does not match an entry of this list"):
         backend.call("/v1/internal/mcp/visibility/runs/list", {"starting_after": str(uuid.uuid4())})
 
 
 # ---------------------------------------------------------------------------
 # One-off actions compared with the engine
 # ---------------------------------------------------------------------------
-
-
-class _ProfileQuery:
-    def __init__(self, user_id: str) -> None:
-        self.user_id = user_id
-
-    def select(self, *_args, **_kwargs):
-        return self
-
-    def eq(self, *_args, **_kwargs):
-        return self
-
-    def single(self):
-        return self
-
-    def execute(self):
-        return SimpleNamespace(data={"id": self.user_id, "email": None, "suspended_at": None})
-
-
-class _ProfileOnlyClient:
-    """Just enough of a database client for the engine's account status check."""
-
-    def __init__(self, user_id: str) -> None:
-        self.user_id = user_id
-
-    def table(self, _name: str):
-        return _ProfileQuery(self.user_id)
 
 
 def _without_billing(response: Dict[str, Any]) -> Dict[str, Any]:
@@ -1006,7 +959,7 @@ def test_one_off_actions_match_the_engine(make_backend, providers, monkeypatch):
     monkeypatch.setattr(engine_service, "score_content", providers.score_content)
     monkeypatch.setattr(engine_service, "generate_ac_prompts", providers.generate_prompts)
     backend = make_backend()
-    client = _ProfileOnlyClient("local-user")
+    client = FakeDatabase(profiles=[{"id": "local-user", "email": None, "suspended_at": None}])
     user = {"user_id": "local-user", "email": None, "role": "mcp", "mcp_token_id": None}
 
     serialized = backend.call(
@@ -1027,7 +980,7 @@ def test_one_off_actions_match_the_engine(make_backend, providers, monkeypatch):
     expected = engine_service._suggest_visibility_prompts_for_user(
         client,
         user,
-        engine_service.ACGeneratePromptsRequest(url="https://example.com/tools", brand_name="Example Tools", language="en", country="US"),
+        engine_service.VisibilityPromptSuggestRequest(url="https://example.com/tools", brand_name="Example Tools", language="en", country="US"),
         None,
         audit_endpoint="test",
         actor_source="mcp",
@@ -1065,6 +1018,11 @@ def test_one_off_actions_match_the_engine(make_backend, providers, monkeypatch):
         site_error = backend.call(path, {"url": "https://example.com/tools"})[key]
         assert site_error["site_error"] is True
         assert site_error["site_error_message"] == "The page returned HTTP 503."
+    no_prompts = backend.call(
+        "/v1/internal/mcp/visibility/prompts/suggest",
+        {"url": "https://example.com/tools", "brand_name": "Example Tools"},
+    )["prompt_suggestion"]
+    assert no_prompts["site_error"] is True and no_prompts["prompts"] == []
 
     providers.extraction = {"http_status": 403}
     blocked = backend.call(
@@ -1118,7 +1076,7 @@ def test_summaries_and_reports_compare_runs_on_the_same_url(make_backend, provid
     content_run_to_end(backend, content_id)
 
     summaries = backend.call("/v1/internal/mcp/runs/summaries", {"user_id": "local-user", "days": 30, "limit": 50})
-    assert set(summaries) == {"days", "limit", "test_id", "summaries", "excluded_test_types"}
+    assert set(summaries) == {"days", "limit", "test_id", "summaries"}
     by_run = {item["run_id"]: item for item in summaries["summaries"]}
     assert [item["run_id"] for item in summaries["summaries"]] == [
         content_id,
@@ -1160,7 +1118,7 @@ def test_summaries_and_reports_compare_runs_on_the_same_url(make_backend, provid
         backend.call("/v1/internal/mcp/runs/summaries", {"test_type": "technical_monitoring"})
 
     report = backend.call("/v1/internal/mcp/reports/by-url", {"url": "example.com/tools", "days": 90, "limit": 5})
-    assert set(report) == {"url", "test_type", "days", "limit", "match_count", "matches", "excluded_test_types"}
+    assert set(report) == {"url", "test_type", "days", "limit", "match_count", "matches"}
     assert report["match_count"] == 3
     series = {
         (match["test"]["test_type"], match["test"]["brand_name"]): match
@@ -1985,34 +1943,6 @@ def test_a_data_folder_or_database_of_another_user_is_refused(tmp_path, monkeypa
 # ---------------------------------------------------------------------------
 
 
-def test_redact_secrets_removes_key_like_text_and_caps_the_length():
-    secrets = {
-        "openai": "sk-AbCdEfGhIjKlMnOp0123",
-        "openai project": "sk-proj-AbCdEfGhIjKlMnOp0123_xyz",
-        "perplexity": "pplx-0123456789abcdef",
-        "xai": "xai-ABCDEFGHIJKLMNOP",
-        "google": "AIzaSyA1234567890abcdefghijklmnopqrst",
-        "bearer": "abc.def-ghi_jkl",
-        "configured": "my-own-configured-value",
-    }
-    text = (
-        f"Incorrect API key provided: {secrets['openai']}. Project: {secrets['openai project']}. "
-        f"url=https://api.example/v1?key={secrets['google']}&k={secrets['perplexity']} {secrets['xai']} "
-        f"Authorization: Bearer {secrets['bearer']} value={secrets['configured']} "
-        "task-1234567890 risk-assessment-tool sk-short"
-    )
-    redacted = local_backend.redact_secrets(text, [secrets["configured"], "short", ""])
-
-    for name, secret in secrets.items():
-        assert secret not in redacted, name
-    assert "Bearer [redacted]" in redacted
-    # Words that only contain a key prefix stay, and so do short values.
-    assert "task-1234567890" in redacted and "risk-assessment-tool" in redacted and "sk-short" in redacted
-
-    long_text = local_backend.redact_secrets("x" * 5000)
-    assert len(long_text) == local_backend.MAX_ERROR_CHARS and long_text.endswith("…")
-
-
 def test_answers_with_characters_that_cannot_be_saved_are_stored_cleaned(make_backend, providers, monkeypatch):
     # Half of an emoji pair and a NUL, added after the parser ran, so only the
     # storage cleaning in local_store can save the result.
@@ -2072,7 +2002,7 @@ def test_provider_and_page_errors_are_redacted_before_they_are_stored_or_returne
     for text in texts:
         assert key not in text and "sk-proj" not in text, text[:200]
         assert "[redacted]" in text
-        assert len(text) <= local_backend.MAX_ERROR_CHARS
+        assert len(text) <= MAX_ERROR_CHARS
     backend.close()
     stored = b"".join(path.read_bytes() for path in data_dir.glob("sleepwalker.db*"))
     assert key.encode() not in stored and b"sk-proj-AbCdEf" not in stored

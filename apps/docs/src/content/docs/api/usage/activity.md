@@ -1,11 +1,11 @@
 ---
 title: Activity
-description: Read recent account activity across saved tests and infrastructure runs, including source, status, and credits.
+description: Read the recent runs of an account, saved tests and direct runs together, with source, status and main numbers.
 ---
 
-Returns compact recent account activity across saved tests and infrastructure runs.
+Returns the recent runs of the account in one list: runs of saved tests, direct AI Visibility runs and direct Content Intelligence runs.
 
-The Activity endpoint is for operational timelines: what ran, where it came from, what status it reached, and where to read details. It is not a full analysis result endpoint.
+Use it to see what ran, where it came from, how it ended and where to read the result. It returns the main numbers of each run, not the full analysis.
 
 ## Endpoint
 
@@ -29,7 +29,7 @@ runs:read
 
 | Parameter | Type | Required | Description |
 |---|---|---:|---|
-| `limit` | integer | No | Number of activity items. Clamped between 1 and 100. Defaults to 20. |
+| `limit` | integer | No | Number of runs to return. Clamped between 1 and 100. Defaults to 20. |
 | `kind` | string | No | One of `all`, `saved_test_run`, `visibility_run`, or `content_run`. Defaults to `all`. |
 
 ## Example request
@@ -73,29 +73,63 @@ console.log(data);
 {
   "items": [
     {
-      "activity_id": "visibility_run:22222222-...",
+      "activity_id": "visibility_run:22222222-2222-2222-2222-222222222222",
       "kind": "visibility_run",
-      "run_id": "22222222-...",
+      "run_id": "22222222-2222-2222-2222-222222222222",
       "status": "completed",
       "source": "api",
-      "created_at": "2026-06-10T12:30:00Z",
-      "completed_at": "2026-06-10T12:31:10Z",
-      "url": "https://www.example.com",
+      "created_at": "2026-12-21T12:30:00.204815+00:00",
+      "started_at": "2026-12-21T12:30:05.113402+00:00",
+      "completed_at": "2026-12-21T12:31:10.874209+00:00",
+      "url": "https://www.example.com/jackets",
       "test_id": null,
       "test_name": null,
       "test_type": "ai_citations",
       "test_type_label": "AI Visibility",
       "brand_name": "Acme Outdoor",
       "summary": {
+        "target_entity": "Acme Outdoor",
         "requested_probe_count": 4,
+        "queued_probe_count": 0,
+        "running_probe_count": 0,
         "succeeded_probe_count": 4,
+        "errored_probe_count": 0,
+        "cancelled_probe_count": 0,
         "mention_rate": 50,
         "overall_score": 50,
         "overall_band": "Good",
+        "estimated_credits": "4.00",
         "settled_credits": "4.00"
       },
-      "detail_endpoint": "/v1/visibility/runs/22222222-...",
-      "result_endpoint": "/v1/visibility/runs/22222222-...?include_probes=true&include_results=true"
+      "detail_endpoint": "/v1/visibility/runs/22222222-2222-2222-2222-222222222222",
+      "result_endpoint": "/v1/visibility/runs/22222222-2222-2222-2222-222222222222?include_probes=true&include_results=true"
+    },
+    {
+      "activity_id": "saved_test_run:55555555-5555-5555-5555-555555555555",
+      "kind": "saved_test_run",
+      "run_id": "55555555-5555-5555-5555-555555555555",
+      "status": "completed",
+      "source": "saved_test",
+      "created_at": "2026-12-21T09:05:12.482113+00:00",
+      "started_at": null,
+      "completed_at": null,
+      "url": "https://www.example.com/jackets",
+      "test_id": "11111111-1111-1111-1111-111111111111",
+      "test_name": "Hiking jackets",
+      "test_type": "ai_citations",
+      "test_type_label": "AI Visibility",
+      "brand_name": "Acme Outdoor",
+      "summary": {
+        "mention_rate": 50,
+        "overall_score": 50,
+        "overall_band": "Good",
+        "attempted_count": 4,
+        "mentioned_count": 2,
+        "total_prompts": 4,
+        "errored_count": 0
+      },
+      "detail_endpoint": "/v1/tests/11111111-1111-1111-1111-111111111111",
+      "result_endpoint": "/v1/tests/11111111-1111-1111-1111-111111111111/runs/55555555-5555-5555-5555-555555555555"
     }
   ],
   "limit": 10,
@@ -109,19 +143,17 @@ console.log(data);
 }
 ```
 
-## Activity kinds
+## Kinds of runs
 
-| Kind | Meaning |
-|---|---|
-| `saved_test_run` | A run of an existing saved test. |
-| `visibility_run` | A direct AI Visibility infrastructure run. |
-| `content_run` | A direct Content Intelligence infrastructure run. |
+| Kind | Meaning | Read the result with |
+|---|---|---|
+| `saved_test_run` | A run of a saved test. | [Read results](../tests/runs.md) |
+| `visibility_run` | A direct AI Visibility run. | [Get visibility run](../visibility/get-run.md) |
+| `content_run` | A direct Content Intelligence run. | [Get content run](../content-intelligence/get-run.md) |
 
-## Notes
-
-- Direct `visibility_run` and `content_run` rows provide status/result endpoints for polling and compact results.
-- `saved_test_run` rows provide a test detail endpoint and `result_endpoint: null`. Open the full saved report in the console.
-- The Activity endpoint only returns recent operational rows. Use the console for full analysis views.
+`result_endpoint` is the path of the full result. `detail_endpoint` is the path
+of the run, or of the saved test that it belongs to. The fields of `summary`
+depend on the kind of run.
 
 ## Errors
 

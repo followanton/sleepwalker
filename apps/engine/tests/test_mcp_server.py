@@ -5,210 +5,78 @@ import importlib
 import json
 import logging
 import os
+import re
+import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
 
-
-class _FakeResponse:
-    def __init__(self, data=None, count=None):
-        self.data = data
-        self.count = count
+from tests.fake_database import FakeDatabase, FakeQuery
 
 
-class _FakeHttpResponse:
-    def __init__(self, payload, status_code=200, content=None):
-        self._payload = payload
-        self.status_code = status_code
-        self.content = content if content is not None else json.dumps(payload).encode("utf-8")
+class _FakeMcpClient(FakeDatabase):
+    """The tables the MCP server uses, with the column values PostgreSQL fills in by itself."""
 
-    def json(self):
-        return self._payload
+    _DEFAULTS = {
+        "profiles": dict,
+        "mcp_tokens": lambda: {"status": "active"},
+        "mcp_oauth_authorization_codes": lambda: {"consumed_at": None},
+        "mcp_audit_events": lambda: {"created_at": datetime.now(timezone.utc).isoformat()},
+    }
 
-    def iter_content(self, chunk_size=8192):
-        for index in range(0, len(self.content), chunk_size):
-            yield self.content[index:index + chunk_size]
-
-    def close(self):
-        return None
-
-
-class _FakeMcpTable:
-    def __init__(self, client, name):
-        self.client = client
-        self.name = name
-        self._filters = {}
-        self._gt_filters = {}
-        self._gte_filters = {}
-        self._in_filters = {}
-        self._not_in_filters = {}
-        self._or_filters = []
-        self._negate_next = False
-        self._null_filters = set()
-        self._limit = None
-        self._payload = None
-        self._op = "select"
-        self._count = None
-        self._head = False
-
-    def select(self, _fields, count=None, head=None):
-        self._op = "select"
-        self._count = count
-        self._head = bool(head)
-        return self
-
-    def update(self, payload):
-        self._op = "update"
-        self._payload = payload
-        return self
-
-    def insert(self, payload):
-        self._op = "insert"
-        self._payload = payload
-        return self
-
-    def delete(self):
-        self._op = "delete"
-        return self
-
-    def eq(self, key, value):
-        self._filters[key] = value
-        return self
-
-    def gt(self, key, value):
-        self._gt_filters[key] = value
-        return self
-
-    def gte(self, key, value):
-        self._gte_filters[key] = value
-        return self
-
-    def in_(self, key, values):
-        if self._negate_next:
-            self._not_in_filters[key] = list(values)
-            self._negate_next = False
-        else:
-            self._in_filters[key] = list(values)
-        return self
-
-    @property
-    def not_(self):
-        self._negate_next = True
-        return self
-
-    def or_(self, filters):
-        self._or_filters.append(filters)
-        return self
-
-    def is_(self, key, value):
-        if value == "null":
-            self._null_filters.add(key)
-        return self
-
-    def limit(self, value):
-        self._limit = value
-        return self
-
-    def order(self, _field, desc=False):
-        return self
-
-    @staticmethod
-    def _or_condition_matches(row, condition):
-        column, op, value = condition.split(".", 2)
-        current = row.get(column)
-        if op == "is" and value == "null":
-            return current is None
-        if op == "eq":
-            return current == value
-        if op == "neq":
-            return current is not None and current != value
-        raise AssertionError(f"Unsupported or_ condition: {condition}")
-
-    def _matches(self, row):
-        if not all(row.get(k) == v for k, v in self._filters.items()):
-            return False
-        if not all(row.get(k) is None for k in self._null_filters):
-            return False
-        if not all(str(row.get(k) or "") > str(v) for k, v in self._gt_filters.items()):
-            return False
-        if not all(str(row.get(k) or "") >= str(v) for k, v in self._gte_filters.items()):
-            return False
-        if not all(row.get(k) in values for k, values in self._in_filters.items()):
-            return False
-        if any(row.get(k) in values for k, values in self._not_in_filters.items()):
-            return False
-        for group in self._or_filters:
-            if not any(self._or_condition_matches(row, cond) for cond in group.split(",")):
-                return False
-        return True
-
-    def execute(self):
-        if self.name == "profiles" and self._op == "select":
-            rows = [dict(row) for row in self.client.profiles]
-            rows = [row for row in rows if self._matches(row)]
-            return _FakeResponse(rows[: self._limit] if self._limit is not None else rows)
-        if self.name == "mcp_oauth_authorization_codes":
-            if self._op == "insert":
-                row = {"id": f"code-{len(self.client.oauth_codes) + 1}", "consumed_at": None, **dict(self._payload)}
-                self.client.oauth_codes.append(row)
-                return _FakeResponse([row])
-            if self._op == "update":
-                updated_rows = []
-                for idx, row in enumerate(self.client.oauth_codes):
-                    if self._matches(row):
-                        updated = dict(row)
-                        updated.update(self._payload)
-                        self.client.oauth_codes[idx] = updated
-                        updated_rows.append(updated)
-                return _FakeResponse(updated_rows)
-            if self._op == "select":
-                rows = [dict(row) for row in self.client.oauth_codes]
-                rows = [row for row in rows if self._matches(row)]
-                return _FakeResponse(rows[: self._limit] if self._limit is not None else rows)
-            raise AssertionError(f"Unexpected operation for OAuth codes: {self._op}")
-        assert not self._negate_next, "not_ was chained without a consuming filter"
-        if self.name == "mcp_audit_events":
-            if self._op == "insert":
-                row = {"created_at": datetime.now(timezone.utc).isoformat(), **dict(self._payload)}
-                self.client.audit_events.append(row)
-                return _FakeResponse([row])
-            if self._op == "select":
-                rows = [dict(row) for row in self.client.audit_events if self._matches(row)]
-                count = len(rows) if self._count else None
-                data = [] if self._head else (rows[: self._limit] if self._limit is not None else rows)
-                return _FakeResponse(data, count=count)
-            raise AssertionError(f"Unexpected operation for audit events: {self._op}")
-        if self.name != "mcp_tokens":
-            raise AssertionError(f"Unexpected table: {self.name}")
-        if self._op == "select":
-            rows = [dict(row) for row in self.client.mcp_tokens]
-            rows = [row for row in rows if self._matches(row)]
-            return _FakeResponse(rows[: self._limit] if self._limit is not None else rows)
-        if self._op == "insert":
-            row = {"id": f"token-{len(self.client.mcp_tokens) + 1}", **dict(self._payload)}
-            self.client.mcp_tokens.append(row)
-            return _FakeResponse([row])
-        if self._op == "update":
-            for idx, row in enumerate(self.client.mcp_tokens):
-                if self._matches(row):
-                    updated = dict(row)
-                    updated.update(self._payload)
-                    self.client.mcp_tokens[idx] = updated
-            return _FakeResponse([])
-        raise AssertionError(f"Unexpected operation: {self._op}")
-
-
-class _FakeMcpClient:
     def __init__(self, tokens=None, profiles=None):
-        self.mcp_tokens = [dict(token) for token in (tokens or [])]
-        self.profiles = [dict(profile) for profile in (profiles or [])]
-        self.oauth_codes = []
-        self.audit_events = []
+        super().__init__(
+            mcp_tokens=tokens or [],
+            profiles=profiles or [],
+            mcp_oauth_authorization_codes=[],
+            mcp_audit_events=[],
+        )
+
+    mcp_tokens = property(lambda self: self.tables["mcp_tokens"])
+    profiles = property(lambda self: self.tables["profiles"])
+    oauth_codes = property(lambda self: self.tables["mcp_oauth_authorization_codes"])
+    audit_events = property(lambda self: self.tables["mcp_audit_events"])
 
     def table(self, name):
-        return _FakeMcpTable(self, name)
+        assert name in self._DEFAULTS, f"Unexpected table: {name}"
+        rows = self.tables[name]
+
+        def add(row):
+            for column, value in {"id": str(uuid.uuid4()), **self._DEFAULTS[name]()}.items():
+                row.setdefault(column, value)
+            rows.append(row)
+
+        return FakeQuery(rows, add, rows.remove)
+
+
+def _token_row(raw_token, **overrides):
+    from mcp_security import hash_mcp_token
+
+    row = {
+        "id": "token-1",
+        "user_id": "user-1",
+        "name": "Claude",
+        "token_hash": hash_mcp_token(raw_token),
+        "scopes": ["tests:read", "runs:read"],
+        "status": "active",
+        "expires_at": None,
+        "revoked_at": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _database_with_token(suspended_at=None, **token):
+    """One account with one MCP token: the raw token and the fake database that knows its hash."""
+
+    from mcp_security import generate_mcp_token
+
+    raw_token = generate_mcp_token()
+    row = _token_row(raw_token, **token)
+    return raw_token, _FakeMcpClient([row], profiles=[{"id": row["user_id"], "suspended_at": suspended_at}])
 
 
 def _tool_names(app):
@@ -229,6 +97,9 @@ READ_ONLY_TOOLS = {
     "get_sleepwalker_consistent_recommendations",
 }
 WRITE_TOOLS = {
+    "create_sleepwalker_test",
+    "update_sleepwalker_test",
+    "delete_sleepwalker_test",
     "serialize_sleepwalker_page_content",
     "suggest_sleepwalker_visibility_prompts",
     "discover_sleepwalker_content_trends",
@@ -283,13 +154,14 @@ def configured_connector(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def fresh_sign_in_limits(monkeypatch):
-    """Each test starts with empty sign-in attempt counts (they live in module memory)."""
+def fresh_limits(monkeypatch):
+    """Each test starts with empty counts (they live in module memory)."""
 
+    import api_security
     import mcp_server_cloud
 
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_address_attempts", {})
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_login_account_failures", {})
+    monkeypatch.setattr(mcp_server_cloud, "_oauth_approval_attempts", {})
+    monkeypatch.setattr(api_security, "_rejection_audited_at", {})
 
 
 def _serve_client_metadata(monkeypatch, module, client_id, redirect_uri):
@@ -498,6 +370,19 @@ def test_hosted_mcp_write_tools_are_gated(monkeypatch):
         assert tools["create_sleepwalker_visibility_run"].annotations.readOnlyHint is False
         assert tools["create_sleepwalker_visibility_run"].annotations.destructiveHint is False
         assert tools["create_sleepwalker_visibility_run"].annotations.openWorldHint is True
+        assert tools["create_sleepwalker_test"].title == "Create Sleepwalker test"
+        assert "spends money without asking again" in " ".join(tools["create_sleepwalker_test"].description.split())
+        assert tools["create_sleepwalker_test"].annotations.readOnlyHint is False
+        assert tools["create_sleepwalker_test"].annotations.destructiveHint is False
+        assert tools["create_sleepwalker_test"].annotations.openWorldHint is True
+        assert tools["update_sleepwalker_test"].annotations.readOnlyHint is False
+        assert tools["update_sleepwalker_test"].annotations.destructiveHint is True
+        assert tools["update_sleepwalker_test"].annotations.idempotentHint is True
+        assert "cannot be undone" in tools["delete_sleepwalker_test"].description
+        assert tools["delete_sleepwalker_test"].annotations.readOnlyHint is False
+        assert tools["delete_sleepwalker_test"].annotations.destructiveHint is True
+        assert tools["delete_sleepwalker_test"].annotations.idempotentHint is True
+        assert tools["delete_sleepwalker_test"].annotations.openWorldHint is False
         assert "cancel_sleepwalker_visibility_run" in tools
         assert tools["cancel_sleepwalker_visibility_run"].title == "Cancel Sleepwalker visibility run"
         assert "killswitch" in tools["cancel_sleepwalker_visibility_run"].description
@@ -566,19 +451,15 @@ def test_mcp_token_hash_and_scope_contract():
         generate_mcp_token,
         hash_mcp_token,
         is_plausible_mcp_token,
-        mcp_scope_grants,
     )
 
     token = generate_mcp_token()
     token_hash = hash_mcp_token(token)
 
     assert DEFAULT_MCP_SCOPES == ("tests:read", "runs:read")
-    assert "runs:write" in SUPPORTED_MCP_SCOPES
+    assert "tests:write" in SUPPORTED_MCP_SCOPES
     assert "visibility:runs:create" in SUPPORTED_MCP_SCOPES
     assert "content_intelligence:runs:create" in SUPPORTED_MCP_SCOPES
-    assert mcp_scope_grants(("runs:write",), "visibility:runs:create")
-    assert mcp_scope_grants(("content_intelligence:runs:create",), "content_intelligence:runs:create")
-    assert not mcp_scope_grants(("content_intelligence:runs:create",), "visibility:runs:create")
     assert is_plausible_mcp_token(token)
     assert token_hash == "sha256:" + hashlib.sha256(token.encode()).hexdigest()
 
@@ -710,13 +591,15 @@ def test_engine_mcp_view_normalizes_ac_responses_and_citations():
     assert view["competitor_mentions"][0]["name"] == "CompetitorX"
 
 
-def test_hosted_mcp_suppresses_dependency_request_url_logs():
-    import mcp_server_cloud
+def test_hosted_mcp_suppresses_dependency_request_logs(monkeypatch):
+    libraries = ("httpx", "httpcore", "urllib3", "psycopg")
+    for name in libraries:
+        logging.getLogger(name).setLevel(logging.DEBUG)
 
-    mcp_server_cloud._harden_dependency_logging()
+    _reload_server(monkeypatch)
 
-    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
-    assert logging.getLogger("httpcore").getEffectiveLevel() >= logging.WARNING
+    for name in libraries:
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING, name
 
 
 def test_mcp_transport_defaults_to_local_hosts_and_origins():
@@ -750,7 +633,7 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
         token_id="token-1",
         user_id="user-1",
         name="Claude",
-        scopes=("tests:read", "runs:read", "runs:write"),
+        scopes=("tests:read", "runs:read", "visibility:runs:create"),
     )
     guarded_calls = []
     engine_calls = []
@@ -825,7 +708,7 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
     assert asyncio.run(mcp_tools.get_sleepwalker_consistent_recommendations(test_id="33333333-3333-4333-8333-333333333333", runs=99, min_frequency=99))["ok"] is True
 
     assert guarded_calls == [
-        ("list_sleepwalker_tests", "tests:read", {"limit": 50}),
+        ("list_sleepwalker_tests", "tests:read", {"limit": 100}),
         (
             "serialize_sleepwalker_page_content",
             "pages:content:serialize",
@@ -940,7 +823,7 @@ def test_hosted_mcp_tools_delegate_to_engine(monkeypatch):
         ("get_sleepwalker_consistent_recommendations", "runs:read", {"test_id": "33333333-3333-4333-8333-333333333333", "runs": 10, "min_frequency": 10}),
     ]
     assert engine_calls == [
-        ("/v1/internal/mcp/tests/list", {"user_id": "user-1", "token_id": "token-1", "limit": 50}),
+        ("/v1/internal/mcp/tests/list", {"user_id": "user-1", "token_id": "token-1", "limit": 100}),
         (
             "/v1/internal/mcp/pages/content/serialize",
             {
@@ -1069,7 +952,7 @@ def test_hosted_mcp_forwards_estonian_locale_to_all_analysis_tools(monkeypatch):
         token_id="token-1",
         user_id="user-1",
         name="Claude",
-        scopes=("runs:read", "runs:write"),
+        scopes=("runs:read", "visibility:runs:create"),
     )
     guarded_metadata = []
     engine_calls = []
@@ -1143,6 +1026,221 @@ def test_hosted_mcp_discovery_tools_default_to_fifty(monkeypatch):
         ("/v1/internal/mcp/tests/list", {"user_id": "user-1", "token_id": "token-1", "limit": 50}),
         ("/v1/internal/mcp/runs/summaries", {"user_id": "user-1", "token_id": "token-1", "days": 30, "limit": 50}),
     ]
+
+
+def _record_tool_calls(monkeypatch, scopes):
+    """Run tool functions as a token with these scopes; returns the guarded and the engine calls."""
+
+    import mcp_server_cloud
+    from mcp_security import McpTokenRecord
+
+    ctx = McpTokenRecord(token_id="token-1", user_id="user-1", name="Claude", scopes=scopes)
+    guarded_calls = []
+    engine_calls = []
+
+    async def fake_guard(tool_name, scope, fn, metadata=None):
+        guarded_calls.append((tool_name, scope, metadata))
+        return fn(ctx, None)
+
+    def fake_engine_call(path, payload):
+        engine_calls.append((path, payload))
+        return {"ok": True}
+
+    monkeypatch.setattr(mcp_server_cloud, "_call_tool_guarded", fake_guard)
+    monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", fake_engine_call)
+    return guarded_calls, engine_calls
+
+
+SAVED_TEST_ID = "33333333-3333-4333-8333-333333333333"
+
+
+def test_create_test_sends_the_given_fields_and_no_others(monkeypatch):
+    import mcp_tools
+
+    guarded_calls, engine_calls = _record_tool_calls(monkeypatch, ("tests:write",))
+
+    asyncio.run(mcp_tools.create_sleepwalker_test(
+        name=" Pricing page ", url=" https://example.com/pricing ", test_type="content_intelligence",
+    ))
+    asyncio.run(mcp_tools.create_sleepwalker_test(
+        name="Brand check",
+        url="https://example.com",
+        test_type="ai_visibility",
+        schedule="weekly",
+        brand_name="Example",
+        prompts=[" Which tools are best? ", ""],
+        platforms=["ChatGPT", "perplexity"],
+        models={"openai": "latest"},
+        competitors=["Acme"],
+        tags=["pricing"],
+        language="et",
+        country="EE",
+        alert_threshold=10,
+        notify=False,
+    ))
+
+    assert engine_calls == [
+        (
+            "/v1/internal/mcp/tests/create",
+            {
+                "user_id": "user-1",
+                "test": {
+                    "name": "Pricing page",
+                    "url": "https://example.com/pricing",
+                    "test_type": "content_intelligence",
+                    # Nothing runs by itself unless the caller asks for a schedule.
+                    "schedule": "off",
+                },
+            },
+        ),
+        (
+            "/v1/internal/mcp/tests/create",
+            {
+                "user_id": "user-1",
+                "test": {
+                    "name": "Brand check",
+                    "url": "https://example.com",
+                    "test_type": "ai_citations",
+                    "schedule": "weekly",
+                    "brand_name": "Example",
+                    "prompts": ["Which tools are best?"],
+                    "platforms": ["openai", "perplexity"],
+                    "models": {"openai": "latest"},
+                    "competitors": ["Acme"],
+                    "tags": ["pricing"],
+                    "language": "et",
+                    "country": "EE",
+                    "alert_threshold": 10,
+                    "notify": False,
+                },
+            },
+        ),
+    ]
+    # The audit log keeps the names of the fields and sizes, not their contents.
+    assert guarded_calls == [
+        (
+            "create_sleepwalker_test",
+            "tests:write",
+            {
+                "test_type": "content_intelligence",
+                "fields": ["name", "schedule", "test_type", "url"],
+                "schedule": "off",
+            },
+        ),
+        (
+            "create_sleepwalker_test",
+            "tests:write",
+            {
+                "test_type": "ai_citations",
+                "fields": sorted(engine_calls[1][1]["test"]),
+                "schedule": "weekly",
+                "prompt_count": 1,
+                "platform_count": 2,
+            },
+        ),
+    ]
+
+
+def test_update_test_sends_only_what_changes(monkeypatch):
+    import mcp_tools
+
+    guarded_calls, engine_calls = _record_tool_calls(monkeypatch, ("tests:write",))
+    path = f"/v1/internal/mcp/tests/{SAVED_TEST_ID}/update"
+
+    asyncio.run(mcp_tools.update_sleepwalker_test(test_id=SAVED_TEST_ID, schedule="off"))
+    asyncio.run(mcp_tools.update_sleepwalker_test(test_id=SAVED_TEST_ID.upper(), name=" New name ", notify=False))
+    # An empty list or map is a value too: it clears the field.
+    asyncio.run(mcp_tools.update_sleepwalker_test(test_id=SAVED_TEST_ID, competitors=[], models={}))
+
+    assert engine_calls == [
+        (path, {"user_id": "user-1", "test": {"schedule": "off"}}),
+        (path, {"user_id": "user-1", "test": {"name": "New name", "notify": False}}),
+        (path, {"user_id": "user-1", "test": {"competitors": [], "models": {}}}),
+    ]
+    assert guarded_calls[0] == (
+        "update_sleepwalker_test",
+        "tests:write",
+        {"test_id": SAVED_TEST_ID, "fields": ["schedule"], "schedule": "off"},
+    )
+
+    with pytest.raises(ValueError, match="pass at least one field to change"):
+        asyncio.run(mcp_tools.update_sleepwalker_test(test_id=SAVED_TEST_ID))
+    assert len(engine_calls) == 3
+
+
+def test_delete_test_names_one_test(monkeypatch):
+    import mcp_tools
+
+    guarded_calls, engine_calls = _record_tool_calls(monkeypatch, ("tests:write",))
+
+    asyncio.run(mcp_tools.delete_sleepwalker_test(test_id=SAVED_TEST_ID))
+
+    assert engine_calls == [
+        (f"/v1/internal/mcp/tests/{SAVED_TEST_ID}/delete", {"user_id": "user-1", "token_id": "token-1"})
+    ]
+    assert guarded_calls == [("delete_sleepwalker_test", "tests:write", {"test_id": SAVED_TEST_ID})]
+
+
+@pytest.mark.parametrize("scopes", [("runs:read", "tests:read"), ("runs:read", "tests:read", "visibility:runs:create")], ids=["read only", "other actions"])
+@pytest.mark.parametrize(
+    "tool,arguments,audited",
+    [
+        (
+            "create_sleepwalker_test",
+            {"name": "New", "url": "https://example.com", "test_type": "content_intelligence", "schedule": "daily"},
+            {"test_type": "content_intelligence", "fields": ["name", "schedule", "test_type", "url"], "schedule": "daily"},
+        ),
+        (
+            "update_sleepwalker_test",
+            {"test_id": SAVED_TEST_ID, "schedule": "daily"},
+            {"test_id": SAVED_TEST_ID, "fields": ["schedule"], "schedule": "daily"},
+        ),
+        ("delete_sleepwalker_test", {"test_id": SAVED_TEST_ID}, {"test_id": SAVED_TEST_ID}),
+    ],
+)
+def test_changing_saved_tests_needs_the_tests_write_scope(monkeypatch, tool, arguments, audited, scopes):
+    import mcp_server_cloud
+    import mcp_tools
+    from mcp_security import McpAuthError, McpTokenRecord
+
+    client = _FakeMcpClient()
+    engine_calls = []
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: client)
+    monkeypatch.setattr(mcp_server_cloud, "_call_engine_internal", lambda path, _payload: engine_calls.append(path))
+    ctx = McpTokenRecord(token_id="token-1", user_id="user-1", name="Claude", scopes=scopes)
+
+    token = mcp_server_cloud._current_mcp_token.set(ctx)
+    try:
+        with pytest.raises(McpAuthError, match="missing required scope") as excinfo:
+            asyncio.run(getattr(mcp_tools, tool)(**arguments))
+    finally:
+        mcp_server_cloud._current_mcp_token.reset(token)
+
+    assert excinfo.value.status_code == 403
+    assert engine_calls == []
+    [event] = client.audit_events
+    assert (event["tool_name"], event["success"], event["error_code"]) == (tool, False, "McpScopeError")
+    assert event["metadata"] == audited
+
+
+def test_list_tests_pages_through_the_engine_list(monkeypatch):
+    import mcp_tools
+
+    guarded_calls, engine_calls = _record_tool_calls(monkeypatch, ("tests:read",))
+    cursor = "77777777-7777-4777-8777-777777777777"
+
+    asyncio.run(mcp_tools.list_sleepwalker_tests(limit=100, starting_after=cursor.upper()))
+    asyncio.run(mcp_tools.list_sleepwalker_tests(limit=101, test_type="ai_visibility", brand_name=" Example "))
+    asyncio.run(mcp_tools.list_sleepwalker_tests(limit=0, starting_after=""))
+
+    ids = {"user_id": "user-1", "token_id": "token-1"}
+    assert engine_calls == [
+        ("/v1/internal/mcp/tests/list", {**ids, "limit": 100, "starting_after": cursor}),
+        ("/v1/internal/mcp/tests/list", {**ids, "limit": 100, "test_type": "ai_citations", "brand_name": "Example"}),
+        # Without a cursor none is sent. A limit of 0 means the default.
+        ("/v1/internal/mcp/tests/list", {**ids, "limit": 50}),
+    ]
+    assert guarded_calls[0] == ("list_sleepwalker_tests", "tests:read", {"limit": 100, "starting_after": cursor})
 
 
 def test_hosted_mcp_visibility_run_splits_comma_separated_platform_string(monkeypatch):
@@ -1586,7 +1684,7 @@ def test_hosted_mcp_create_visibility_run_requires_write_scope(monkeypatch):
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: object())
     monkeypatch.setattr(
         mcp_server_cloud,
         "record_mcp_audit_event",
@@ -1617,7 +1715,7 @@ def test_hosted_mcp_create_visibility_run_requires_write_scope(monkeypatch):
             "user_id": "user-1",
             "tool_name": "create_sleepwalker_visibility_run",
             "success": False,
-            "error_code": "McpAuthError",
+            "error_code": "McpScopeError",
             "metadata": {
                 "url": "https://example.com",
                 "target_entity": "Example",
@@ -1639,7 +1737,7 @@ def test_hosted_mcp_serialize_page_content_requires_write_scope(monkeypatch):
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: object())
     monkeypatch.setattr(
         mcp_server_cloud,
         "record_mcp_audit_event",
@@ -1668,7 +1766,7 @@ def test_hosted_mcp_serialize_page_content_requires_write_scope(monkeypatch):
             "user_id": "user-1",
             "tool_name": "serialize_sleepwalker_page_content",
             "success": False,
-            "error_code": "McpAuthError",
+            "error_code": "McpScopeError",
             "metadata": {
                 "url": "https://example.com",
                 "extraction_mode": "ssr",
@@ -1686,7 +1784,7 @@ def test_hosted_mcp_suggest_visibility_prompts_requires_write_scope(monkeypatch)
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: object())
     monkeypatch.setattr(
         mcp_server_cloud,
         "record_mcp_audit_event",
@@ -1715,7 +1813,7 @@ def test_hosted_mcp_suggest_visibility_prompts_requires_write_scope(monkeypatch)
             "user_id": "user-1",
             "tool_name": "suggest_sleepwalker_visibility_prompts",
             "success": False,
-            "error_code": "McpAuthError",
+            "error_code": "McpScopeError",
             "metadata": {
                 "url": "https://example.com",
                 "brand_name": "Example",
@@ -1733,7 +1831,7 @@ def test_hosted_mcp_discover_content_trends_requires_write_scope(monkeypatch):
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: object())
     monkeypatch.setattr(
         mcp_server_cloud,
         "record_mcp_audit_event",
@@ -1762,7 +1860,7 @@ def test_hosted_mcp_discover_content_trends_requires_write_scope(monkeypatch):
             "user_id": "user-1",
             "tool_name": "discover_sleepwalker_content_trends",
             "success": False,
-            "error_code": "McpAuthError",
+            "error_code": "McpScopeError",
             "metadata": {
                 "url": "https://example.com",
                 "extraction_mode": "ssr",
@@ -1780,7 +1878,7 @@ def test_hosted_mcp_score_content_requires_write_scope(monkeypatch):
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: object())
     monkeypatch.setattr(
         mcp_server_cloud,
         "record_mcp_audit_event",
@@ -1810,7 +1908,7 @@ def test_hosted_mcp_score_content_requires_write_scope(monkeypatch):
             "user_id": "user-1",
             "tool_name": "score_sleepwalker_content",
             "success": False,
-            "error_code": "McpAuthError",
+            "error_code": "McpScopeError",
             "metadata": {
                 "url": "https://example.com",
                 "extraction_mode": "ssr",
@@ -1830,7 +1928,7 @@ def test_hosted_mcp_create_content_run_requires_write_scope(monkeypatch):
     from mcp_security import McpAuthError, McpTokenRecord
 
     audit_events = []
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: object())
     monkeypatch.setattr(
         mcp_server_cloud,
         "record_mcp_audit_event",
@@ -1860,7 +1958,7 @@ def test_hosted_mcp_create_content_run_requires_write_scope(monkeypatch):
             "user_id": "user-1",
             "tool_name": "create_sleepwalker_content_run",
             "success": False,
-            "error_code": "McpAuthError",
+            "error_code": "McpScopeError",
             "metadata": {
                 "url": None,
                 "test_id": "11111111-1111-4111-8111-111111111111",
@@ -1872,23 +1970,6 @@ def test_hosted_mcp_create_content_run_requires_write_scope(monkeypatch):
             },
         }
     ]
-
-
-def _token_row(raw_token, **overrides):
-    from mcp_security import hash_mcp_token
-
-    row = {
-        "id": "token-1",
-        "user_id": "user-1",
-        "name": "Claude",
-        "token_hash": hash_mcp_token(raw_token),
-        "scopes": ["tests:read", "runs:read"],
-        "status": "active",
-        "expires_at": None,
-        "revoked_at": None,
-    }
-    row.update(overrides)
-    return row
 
 
 def test_validate_mcp_token_accepts_active_token_and_updates_last_used():
@@ -1939,22 +2020,6 @@ def test_validate_mcp_token_rejects_invalid_token_without_lookup():
     assert lookups == []
 
 
-def test_list_mcp_tokens_returns_active_tokens_only(monkeypatch):
-    import engine_service
-
-    client = _FakeMcpClient([
-        {"id": "active-1", "user_id": "user-1", "name": "Active", "status": "active"},
-        {"id": "revoked-1", "user_id": "user-1", "name": "Revoked", "status": "revoked"},
-    ])
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda _request: {"user_id": "user-1"})
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: client)
-    monkeypatch.setattr(engine_service, "_enforce_profile_not_suspended", lambda *_args, **_kwargs: None)
-
-    response = engine_service.list_mcp_tokens(object())
-
-    assert [token["id"] for token in response.tokens] == ["active-1"]
-
-
 def test_hosted_mcp_health_is_public():
     import mcp_server_cloud
 
@@ -1990,6 +2055,9 @@ def test_hosted_mcp_root_lists_write_tools_when_enabled(monkeypatch):
         assert resp.json()["write_tools_enabled"] is True
         assert set(resp.json()["tools"]) == {
             "list_sleepwalker_tests",
+            "create_sleepwalker_test",
+            "update_sleepwalker_test",
+            "delete_sleepwalker_test",
             "serialize_sleepwalker_page_content",
             "suggest_sleepwalker_visibility_prompts",
             "discover_sleepwalker_content_trends",
@@ -2060,7 +2128,7 @@ def test_hosted_mcp_rejected_token_gets_401_invalid_token(monkeypatch, overrides
 
     raw_token = generate_mcp_token()
     fake_db = _FakeMcpClient([_token_row(raw_token, **overrides)])
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: fake_db)
 
     resp = TestClient(mcp_server_cloud.app).post(
         "/mcp", json={}, headers={"Authorization": f"Bearer {raw_token}"}
@@ -2115,7 +2183,7 @@ def test_hosted_mcp_cors_allows_configured_origins(monkeypatch):
 def test_hosted_mcp_endpoint_rejects_malformed_bearer_without_db(monkeypatch):
     import mcp_server_cloud
 
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: (_ for _ in ()).throw(AssertionError("db called")))
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: (_ for _ in ()).throw(AssertionError("db called")))
     client = TestClient(mcp_server_cloud.app)
 
     resp = client.post("/mcp", headers={"Authorization": "Bearer invalid"}, json={})
@@ -2155,15 +2223,15 @@ def test_hosted_mcp_oauth_metadata_advertises_write_scope_only_when_enabled(monk
     monkeypatch.setenv("MCP_ENABLE_WRITE_TOOLS", "true")
     monkeypatch.setenv(
         "MCP_OAUTH_SUPPORTED_SCOPES",
-        "tests:read,runs:read,runs:write,pages:content:serialize,visibility:prompts:suggest,visibility:runs:create,content_intelligence:trends:discover,content_intelligence:content:score,content_intelligence:runs:create",
+        "tests:read,runs:read,tests:write,pages:content:serialize,visibility:prompts:suggest,visibility:runs:create,content_intelligence:trends:discover,content_intelligence:content:score,content_intelligence:runs:create",
     )
     mcp_server_cloud = importlib.reload(mcp_server_cloud)
     try:
         client = TestClient(mcp_server_cloud.app)
         auth_metadata = client.get("/.well-known/oauth-authorization-server").json()
         resource_metadata = client.get("/.well-known/oauth-protected-resource/mcp").json()
-        assert "runs:write" not in auth_metadata["scopes_supported"]
-        assert "runs:write" not in resource_metadata["scopes_supported"]
+        assert "tests:write" in auth_metadata["scopes_supported"]
+        assert "tests:write" in resource_metadata["scopes_supported"]
         assert "visibility:runs:create" in auth_metadata["scopes_supported"]
         assert "content_intelligence:runs:create" in auth_metadata["scopes_supported"]
         assert "visibility:runs:create" in resource_metadata["scopes_supported"]
@@ -2171,6 +2239,7 @@ def test_hosted_mcp_oauth_metadata_advertises_write_scope_only_when_enabled(monk
         assert set(mcp_server_cloud.MCP_OAUTH_DEFAULT_SCOPES) == {
             "tests:read",
             "runs:read",
+            "tests:write",
             "pages:content:serialize",
             "visibility:prompts:suggest",
             "visibility:runs:create",
@@ -2202,8 +2271,10 @@ def test_hosted_mcp_oauth_authorize_defaults_to_action_access_when_write_tools_e
         })
 
         assert resp.status_code == 200
-        assert "A connected app is requesting access to your Sleepwalker workspace" in resp.text
+        assert "A connected app is requesting access to this Sleepwalker server" in resp.text
         assert "Run page analysis, prompt suggestions, AI Visibility, and Content Intelligence actions." in resp.text
+        assert "Create, change and delete saved tests, also ones that run on a schedule." in resp.text
+        assert "tests:write" in resp.text
         assert "visibility:runs:create" in resp.text
         assert "content_intelligence:runs:create" in resp.text
         assert "This connection cannot create runs" not in resp.text
@@ -2295,8 +2366,7 @@ def test_hosted_mcp_oauth_authorize_accepts_cimd_client(monkeypatch):
     })
 
     assert resp.status_code == 200
-    assert "claude.ai is requesting read-only access to your Sleepwalker workspace" in resp.text
-    assert "Paste a Sleepwalker MCP token" not in resp.text
+    assert "claude.ai is requesting read-only access to this Sleepwalker server" in resp.text
     assert fetched == [client_id]
 
 
@@ -2320,8 +2390,7 @@ def test_hosted_mcp_oauth_authorize_accepts_cimd_client_without_resource(monkeyp
     })
 
     assert resp.status_code == 200
-    assert "claude.ai is requesting read-only access to your Sleepwalker workspace" in resp.text
-    assert "Paste a Sleepwalker MCP token" not in resp.text
+    assert "claude.ai is requesting read-only access to this Sleepwalker server" in resp.text
 
 
 def test_hosted_mcp_oauth_authorize_accepts_chatgpt_cimd_client(monkeypatch):
@@ -2345,8 +2414,7 @@ def test_hosted_mcp_oauth_authorize_accepts_chatgpt_cimd_client(monkeypatch):
     })
 
     assert resp.status_code == 200
-    assert "chatgpt.com is requesting read-only access to your Sleepwalker workspace" in resp.text
-    assert "Paste a Sleepwalker MCP token" not in resp.text
+    assert "chatgpt.com is requesting read-only access to this Sleepwalker server" in resp.text
 
 
 def test_hosted_mcp_oauth_authorize_rejects_chatgpt_subdomain_by_default(monkeypatch):
@@ -2429,7 +2497,7 @@ def test_hosted_mcp_oauth_authorize_rejects_disallowed_cimd_host(monkeypatch):
     assert resp.json()["error"] == "invalid_client"
 
 
-def test_hosted_mcp_oauth_authorize_uses_sleepwalker_login_form_by_default():
+def test_hosted_mcp_oauth_authorize_page_asks_for_an_mcp_token():
     import mcp_server_cloud
 
     client = TestClient(mcp_server_cloud.app)
@@ -2447,40 +2515,16 @@ def test_hosted_mcp_oauth_authorize_uses_sleepwalker_login_form_by_default():
 
     assert resp.status_code == 200
     assert 'id="authorize-title">Connect Sleepwalker</h1>' in resp.text
-    assert "A connected app is requesting read-only access to your Sleepwalker workspace" in resp.text
-    assert "This connection cannot create runs, spend credits, or change account settings." in resp.text
-    assert ">Email<" in resp.text
-    assert "Password" in resp.text
-    assert "Paste a Sleepwalker MCP token" not in resp.text
+    assert "A connected app is requesting read-only access to this Sleepwalker server" in resp.text
+    assert "This connection cannot create runs, spend credits, or change saved tests." in resp.text
+    fields = [tag for tag in re.findall(r"<input[^>]*>", resp.text) if 'type="hidden"' not in tag]
+    assert len(fields) == 1
+    # A password field keeps the token off the screen, and nothing offers to save it.
+    assert 'name="mcp_token"' in fields[0] and 'type="password"' in fields[0] and 'autocomplete="off"' in fields[0]
+    assert "value=" not in fields[0]
+    assert "email" not in resp.text.lower()
+    assert "account" not in resp.text.lower()
     assert "Claude" not in resp.text
-
-
-def test_hosted_mcp_oauth_authorize_can_render_signup_mode(monkeypatch):
-    import mcp_server_cloud
-
-    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_SIGNUP", True)
-    client = TestClient(mcp_server_cloud.app)
-    verifier = "a" * 64
-
-    resp = client.get("/oauth/authorize", params={
-        "response_type": "code",
-        "client_id": mcp_server_cloud.MCP_OAUTH_CLIENT_ID,
-        "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-        "resource": mcp_server_cloud.MCP_RESOURCE_URL,
-        "scope": "tests:read runs:read",
-        "state": "state-1",
-        "code_challenge": _pkce_challenge(verifier),
-        "code_challenge_method": "S256",
-        "auth_mode": "signup",
-    })
-
-    assert resp.status_code == 200
-    assert 'id="authorize-title">Create account</h1>' in resp.text
-    assert 'name="intent" value="signup_start"' in resp.text
-    assert "terms_accepted" not in resp.text
-    assert "Terms" not in resp.text
-    assert "Already have an account?" in resp.text
-    assert "state-1" in resp.text
 
 
 def test_hosted_mcp_oauth_authorize_describes_write_scopes(monkeypatch):
@@ -2489,7 +2533,7 @@ def test_hosted_mcp_oauth_authorize_describes_write_scopes(monkeypatch):
     monkeypatch.setattr(
         mcp_server_cloud,
         "MCP_OAUTH_SUPPORTED_SCOPES",
-        tuple(sorted(set(mcp_server_cloud.MCP_OAUTH_SUPPORTED_SCOPES) | set(mcp_server_cloud.MCP_WRITE_SCOPES))),
+        tuple(sorted(set(mcp_server_cloud.MCP_OAUTH_SUPPORTED_SCOPES) | set(mcp_server_cloud.MCP_ACTION_SCOPES))),
     )
     client = TestClient(mcp_server_cloud.app)
     verifier = "a" * 64
@@ -2505,9 +2549,11 @@ def test_hosted_mcp_oauth_authorize_describes_write_scopes(monkeypatch):
     })
 
     assert resp.status_code == 200
-    assert "A connected app is requesting access to your Sleepwalker workspace" in resp.text
+    assert "A connected app is requesting access to this Sleepwalker server" in resp.text
     assert "Run page analysis, prompt suggestions, AI Visibility, and Content Intelligence actions." in resp.text
-    assert "Use your credit balance when actions run." in resp.text
+    assert "Use credits and your AI provider keys when actions run." in resp.text
+    # The app did not ask for the right to change saved tests.
+    assert "Create, change and delete saved tests" not in resp.text
     assert "prepaid" not in resp.text
     assert "Technical details" in resp.text
     assert "Access scopes:" in resp.text
@@ -2550,13 +2596,8 @@ def test_hosted_mcp_oauth_authorization_code_flow_issues_account_bound_mcp_token
 
     mcp_server_cloud._oauth_authorization_codes.clear()
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", "test-client-secret")
-    fake_db = _FakeMcpClient(profiles=[{"id": "user-1", "email": "user@example.com", "suspended_at": None}])
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: fake_db)
-    monkeypatch.setattr(
-        mcp_server_cloud,
-        "_authenticate_sleepwalker_user",
-        lambda email, password: mcp_server_cloud.OAuthUserRecord(user_id="user-1", email=email),
-    )
+    raw_token, fake_db = _database_with_token()
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: fake_db)
     client = TestClient(mcp_server_cloud.app)
     verifier = "v" * 64
     authorize_payload = {
@@ -2568,8 +2609,7 @@ def test_hosted_mcp_oauth_authorization_code_flow_issues_account_bound_mcp_token
         "state": "state-1",
         "code_challenge": _pkce_challenge(verifier),
         "code_challenge_method": "S256",
-        "email": "user@example.com",
-        "password": "correct horse battery staple",
+        "mcp_token": raw_token,
     }
 
     authorize_resp = client.post("/oauth/authorize", data=authorize_payload, follow_redirects=False)
@@ -2596,7 +2636,9 @@ def test_hosted_mcp_oauth_authorization_code_flow_issues_account_bound_mcp_token
     assert body["access_token"].startswith("sw_mcp_live_")
     assert body["scope"] == "runs:read tests:read"
     issued_row = fake_db.mcp_tokens[-1]
-    assert issued_row["name"] == "Connected app (user@example.com)"
+    assert issued_row["user_id"] == "user-1"
+    # Named after the app and the token that approved it.
+    assert issued_row["name"] == "Connected app (Claude)"
     assert issued_row["scopes"] == ["runs:read", "tests:read"]
     assert issued_row["token_hash"].startswith("sha256:")
     assert body["access_token"] not in issued_row["token_hash"]
@@ -2615,175 +2657,14 @@ def test_hosted_mcp_oauth_authorization_code_flow_issues_account_bound_mcp_token
     assert reuse_resp.json()["error"] == "invalid_grant"
 
 
-def test_hosted_mcp_oauth_signup_verification_flow_issues_account_bound_mcp_token(monkeypatch):
-    import mcp_server_cloud
-
-    mcp_server_cloud._oauth_authorization_codes.clear()
-    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_SIGNUP", True)
-    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", "test-client-secret")
-    monkeypatch.setattr(mcp_server_cloud, "SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setattr(mcp_server_cloud, "SUPABASE_ANON_KEY", "anon-key")
-    fake_db = _FakeMcpClient(profiles=[{"id": "user-new", "email": "new-user@example.com", "suspended_at": None}])
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: fake_db)
-
-    auth_calls = []
-
-    def fake_post(url, **kwargs):
-        auth_calls.append((url, kwargs.get("json")))
-        if url.endswith("/auth/v1/signup"):
-            assert kwargs["json"]["email"] == "new-user@example.com"
-            assert kwargs["json"]["password"] == "correct horse battery staple"
-            return _FakeHttpResponse({
-                "user": {
-                    "id": "pending-user",
-                    "email": "new-user@example.com",
-                    "identities": [{"id": "identity-1"}],
-                }
-            })
-        if url.endswith("/auth/v1/verify"):
-            assert kwargs["json"] == {
-                "email": "new-user@example.com",
-                "token": "12345678",
-                "type": "email",
-            }
-            return _FakeHttpResponse({
-                "user": {
-                    "id": "user-new",
-                    "email": "new-user@example.com",
-                }
-            })
-        raise AssertionError(f"Unexpected Supabase auth URL: {url}")
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "post", fake_post)
-    client = TestClient(mcp_server_cloud.app)
-    verifier = "v" * 64
-    authorize_payload = {
-        "response_type": "code",
-        "client_id": mcp_server_cloud.MCP_OAUTH_CLIENT_ID,
-        "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-        "resource": mcp_server_cloud.MCP_RESOURCE_URL,
-        "scope": "tests:read runs:read",
-        "state": "state-1",
-        "code_challenge": _pkce_challenge(verifier),
-        "code_challenge_method": "S256",
-    }
-    signup_payload = {
-        **authorize_payload,
-        "intent": "signup_start",
-        "email": "new-user@example.com",
-        "password": "correct horse battery staple",
-    }
-
-    signup_resp = client.post("/oauth/authorize", data=signup_payload)
-
-    assert signup_resp.status_code == 200
-    assert 'id="authorize-title">Check your email</h1>' in signup_resp.text
-    assert "We sent a verification code to your email." in signup_resp.text
-    assert 'name="email" value="new-user@example.com"' in signup_resp.text
-    assert "correct horse battery staple" not in signup_resp.text
-
-    verify_payload = {
-        **authorize_payload,
-        "intent": "signup_verify",
-        "email": "new-user@example.com",
-        "otp_token": "1234 5678",
-    }
-    authorize_resp = client.post("/oauth/authorize", data=verify_payload, follow_redirects=False)
-
-    assert authorize_resp.status_code == 302
-    parsed_redirect = urlparse(authorize_resp.headers["location"])
-    redirect_params = parse_qs(parsed_redirect.query)
-    code = redirect_params["code"][0]
-    assert redirect_params["state"] == ["state-1"]
-    assert [call[0].rsplit("/", 1)[-1] for call in auth_calls] == ["signup", "verify"]
-
-    token_resp = client.post("/oauth/token", data={
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-        "resource": mcp_server_cloud.MCP_RESOURCE_URL,
-        "client_id": mcp_server_cloud.MCP_OAUTH_CLIENT_ID,
-        "client_secret": "test-client-secret",
-        "code_verifier": verifier,
-    })
-
-    assert token_resp.status_code == 200
-    body = token_resp.json()
-    assert body["access_token"].startswith("sw_mcp_live_")
-    issued_row = fake_db.mcp_tokens[-1]
-    assert issued_row["user_id"] == "user-new"
-    assert issued_row["name"] == "Connected app (new-user@example.com)"
-
-
-def test_hosted_mcp_oauth_signup_does_not_authorize_duplicate_account(monkeypatch):
-    import mcp_server_cloud
-
-    monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_SIGNUP", True)
-    monkeypatch.setattr(mcp_server_cloud, "SUPABASE_URL", "https://example.supabase.co")
-    monkeypatch.setattr(mcp_server_cloud, "SUPABASE_ANON_KEY", "anon-key")
-    monkeypatch.setattr(mcp_server_cloud, "_oauth_authorization_codes", {})
-
-    database_calls = []
-    class NoDatabaseAccess:
-        def table(self, *args, **kwargs):
-            database_calls.append(("table", args))
-            raise AssertionError("Duplicate signup reached the database")
-
-        def rpc(self, *args, **kwargs):
-            database_calls.append(("rpc", args))
-            raise AssertionError("Duplicate signup reached a database function")
-
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: NoDatabaseAccess())
-
-    def fake_post(url, **_kwargs):
-        assert url.endswith("/auth/v1/signup")
-        return _FakeHttpResponse({
-            "user": {
-                "id": "existing-user",
-                "email": "existing-user@example.com",
-                "identities": [],
-            }
-        })
-
-    monkeypatch.setattr(mcp_server_cloud.requests, "post", fake_post)
-    client = TestClient(mcp_server_cloud.app)
-    verifier = "v" * 64
-
-    resp = client.post("/oauth/authorize", data={
-        "response_type": "code",
-        "client_id": mcp_server_cloud.MCP_OAUTH_CLIENT_ID,
-        "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-        "resource": mcp_server_cloud.MCP_RESOURCE_URL,
-        "scope": "tests:read runs:read",
-        "state": "state-1",
-        "code_challenge": _pkce_challenge(verifier),
-        "code_challenge_method": "S256",
-        "intent": "signup_start",
-        "email": "existing-user@example.com",
-        "password": "correct horse battery staple",
-    })
-
-    assert resp.status_code == 200
-    assert 'id="authorize-title">Create account</h1>' in resp.text
-    assert "We could not create that account" in resp.text
-    assert "Already have an account?" in resp.text
-    assert not mcp_server_cloud._oauth_authorization_codes
-    assert database_calls == []
-
-
 def test_hosted_mcp_oauth_authorization_code_flow_can_use_public_pkce_client(monkeypatch):
     import mcp_server_cloud
 
     mcp_server_cloud._oauth_authorization_codes.clear()
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_ALLOW_PUBLIC_CLIENT", True)
     monkeypatch.setattr(mcp_server_cloud, "MCP_OAUTH_CLIENT_SECRET", "")
-    fake_db = _FakeMcpClient(profiles=[{"id": "user-1", "email": "user@example.com", "suspended_at": None}])
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: fake_db)
-    monkeypatch.setattr(
-        mcp_server_cloud,
-        "_authenticate_sleepwalker_user",
-        lambda email, password: mcp_server_cloud.OAuthUserRecord(user_id="user-1", email=email),
-    )
+    raw_token, fake_db = _database_with_token()
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: fake_db)
     client = TestClient(mcp_server_cloud.app)
     verifier = "v" * 64
     authorize_payload = {
@@ -2795,8 +2676,7 @@ def test_hosted_mcp_oauth_authorization_code_flow_can_use_public_pkce_client(mon
         "state": "state-1",
         "code_challenge": _pkce_challenge(verifier),
         "code_challenge_method": "S256",
-        "email": "user@example.com",
-        "password": "correct horse battery staple",
+        "mcp_token": raw_token,
     }
 
     authorize_resp = client.post("/oauth/authorize", data=authorize_payload, follow_redirects=False)
@@ -2822,13 +2702,8 @@ def test_hosted_mcp_oauth_authorization_code_flow_can_use_cimd_public_client_wit
     client_id = "https://claude.ai/oauth/mcp-oauth-client-metadata"
     redirect_uri = "https://claude.ai/api/mcp/auth_callback"
     _serve_client_metadata(monkeypatch, mcp_server_cloud, client_id, redirect_uri)
-    fake_db = _FakeMcpClient(profiles=[{"id": "user-1", "email": "user@example.com", "suspended_at": None}])
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: fake_db)
-    monkeypatch.setattr(
-        mcp_server_cloud,
-        "_authenticate_sleepwalker_user",
-        lambda email, password: mcp_server_cloud.OAuthUserRecord(user_id="user-1", email=email),
-    )
+    raw_token, fake_db = _database_with_token()
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: fake_db)
     client = TestClient(mcp_server_cloud.app)
     verifier = "v" * 64
     authorize_payload = {
@@ -2839,8 +2714,7 @@ def test_hosted_mcp_oauth_authorization_code_flow_can_use_cimd_public_client_wit
         "state": "state-1",
         "code_challenge": _pkce_challenge(verifier),
         "code_challenge_method": "S256",
-        "email": "user@example.com",
-        "password": "correct horse battery staple",
+        "mcp_token": raw_token,
     }
 
     authorize_resp = client.post("/oauth/authorize", data=authorize_payload, follow_redirects=False)
@@ -2858,10 +2732,11 @@ def test_hosted_mcp_oauth_authorization_code_flow_can_use_cimd_public_client_wit
     assert fake_db.oauth_codes[-1]["client_id"] == client_id
 
 
-def _seed_audit_rows(client, tool_name, count, *, error_code=None, minutes_ago=5):
+def _seed_audit_rows(client, tool_name, count, *, error_code=None, minutes_ago=5, token_id="token-1"):
     created_at = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
     for _ in range(count):
         client.audit_events.append({
+            "token_id": token_id,
             "user_id": "user-1",
             "tool_name": tool_name,
             "success": error_code is None,
@@ -2912,6 +2787,21 @@ def test_mcp_main_tools_do_not_consume_status_poll_budget(monkeypatch):
         mcp_server_cloud._enforce_rate_limit(client, ctx, "list_sleepwalker_tests")
 
 
+def test_each_token_has_its_own_mcp_rate_limit(monkeypatch):
+    import mcp_server_cloud
+
+    monkeypatch.setattr(mcp_server_cloud, "MCP_RATE_LIMIT_PER_HOUR", 5)
+    monkeypatch.setattr(mcp_server_cloud, "MCP_STATUS_RATE_LIMIT_PER_HOUR", 5)
+    client = _FakeMcpClient()
+    ctx = _rate_limit_ctx()
+    # Another client of the same account used up its calls.
+    for tool in ("list_sleepwalker_tests", "get_sleepwalker_visibility_run_status"):
+        _seed_audit_rows(client, tool, 5, token_id="token-2")
+        mcp_server_cloud._enforce_rate_limit(client, ctx, tool)
+        with pytest.raises(mcp_server_cloud.McpRateLimitError):
+            mcp_server_cloud._enforce_rate_limit(client, replace(ctx, token_id="token-2"), tool)
+
+
 def test_mcp_rate_limit_rejections_do_not_extend_lockout(monkeypatch):
     import mcp_server_cloud
 
@@ -2921,6 +2811,7 @@ def test_mcp_rate_limit_rejections_do_not_extend_lockout(monkeypatch):
     _seed_audit_rows(client, "list_sleepwalker_tests", 3)
     _seed_audit_rows(client, "get_sleepwalker_summaries", 1, error_code="RuntimeError")
     _seed_audit_rows(client, "list_sleepwalker_tests", 40, error_code="McpRateLimitError")
+    _seed_audit_rows(client, "create_sleepwalker_test", 40, error_code="McpScopeError")
 
     mcp_server_cloud._enforce_rate_limit(client, ctx, "list_sleepwalker_tests")
 
@@ -2934,7 +2825,7 @@ def test_call_tool_guarded_rate_limit_audits_excluded_error_code(monkeypatch):
 
     monkeypatch.setattr(mcp_server_cloud, "MCP_RATE_LIMIT_PER_HOUR", 1)
     client = _FakeMcpClient()
-    monkeypatch.setattr(mcp_server_cloud, "_get_supabase_client", lambda: client)
+    monkeypatch.setattr(mcp_server_cloud, "get_database", lambda: client)
     ctx = _rate_limit_ctx()
     _seed_audit_rows(client, "list_sleepwalker_tests", 1)
 
@@ -2951,7 +2842,7 @@ def test_call_tool_guarded_rate_limit_audits_excluded_error_code(monkeypatch):
         assert rejections[0]["tool_name"] == "get_sleepwalker_summaries"
         assert rejections[0]["success"] is False
 
-        client.audit_events = rejections
+        client.audit_events[:] = rejections
         result = asyncio.run(mcp_server_cloud._call_tool_guarded(
             "get_sleepwalker_summaries", "tests:read", lambda _ctx, _client: {"ok": True},
         ))

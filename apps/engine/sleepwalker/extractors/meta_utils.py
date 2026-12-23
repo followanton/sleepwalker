@@ -1,67 +1,53 @@
 import re
-from typing import Optional, Dict
+from typing import Dict, Optional
+
+from .limits import MAX_META_VALUE_CHARS, clip
+from .page_index import PageIndex
+
+_CHARSET_RE = re.compile(r"charset=([^;\s]+)", re.IGNORECASE)
 
 
-def extract_standard_meta(html: Optional[str]) -> Dict[str, Optional[str]]:
+def extract_standard_meta(page: Optional[PageIndex]) -> Dict[str, Optional[str]]:
     """Extract standard meta tags (title, description, viewport, charset)."""
-    if not html:
-        return {"title": None, "description": None, "viewport": None, "charset": None}
+    values: Dict[str, Optional[str]] = {
+        "title": None,
+        "description": None,
+        "viewport": None,
+        "charset": None,
+    }
+    if page is None:
+        return values
 
-    title = None
-    description = None
-    viewport = None
-    charset = None
+    title_position = page.first("title")
+    if title_position is not None:
+        # None when the title holds more than one piece of text.
+        title = page.tags[title_position].string
+        if title:
+            values["title"] = title.strip()
 
-    try:
-        from bs4 import BeautifulSoup  # type: ignore
+    metas = [page.tags[position] for position in page.positions("meta")]
 
-        # lxml only: html.parser is quadratic on some malformed input.
-        soup = BeautifulSoup(html, "lxml")
+    def first_content(attribute: str, value: str) -> str:
+        for tag in metas:
+            if tag.get(attribute) == value:
+                return tag.get("content") or ""
+        return ""
 
-        if soup:
-            # Extract title
-            title_tag = soup.find("title")
-            if title_tag and title_tag.string:
-                title = title_tag.string.strip()
+    for name in ("description", "viewport"):
+        content = first_content("name", name)
+        if content:
+            values[name] = content.strip()
 
-            # Extract description
-            desc_tag = soup.find("meta", attrs={"name": "description"})
-            if desc_tag:
-                desc_content = desc_tag.get("content")
-                if desc_content:
-                    description = str(desc_content).strip()
-
-            # Extract viewport
-            viewport_tag = soup.find("meta", attrs={"name": "viewport"})
-            if viewport_tag:
-                viewport_content = viewport_tag.get("content")
-                if viewport_content:
-                    viewport = str(viewport_content).strip()
-
-            # Extract charset
-            charset_tag = soup.find("meta", attrs={"charset": True})
-            if charset_tag:
-                charset_attr = charset_tag.get("charset")
-                if charset_attr:
-                    charset = str(charset_attr).strip()
-            else:
-                # Try http-equiv charset
-                http_equiv_tag = soup.find("meta", attrs={"http-equiv": "Content-Type"})
-                if http_equiv_tag:
-                    content = http_equiv_tag.get("content", "")
-                    if "charset=" in str(content):
-                        match = re.search(
-                            r"charset=([^;\s]+)", str(content), re.IGNORECASE
-                        )
-                        if match:
-                            charset = match.group(1).strip()
-
-    except Exception:
-        pass
+    charsets = [tag.get("charset") for tag in metas if tag.get("charset") is not None]
+    if charsets:
+        values["charset"] = charsets[0].strip() or None
+    else:
+        # Older pages declare it as <meta http-equiv="Content-Type" content="...">
+        match = _CHARSET_RE.search(first_content("http-equiv", "Content-Type"))
+        if match:
+            values["charset"] = match.group(1).strip()
 
     return {
-        "title": title,
-        "description": description,
-        "viewport": viewport,
-        "charset": charset,
+        key: clip(value, MAX_META_VALUE_CHARS) if value else value
+        for key, value in values.items()
     }

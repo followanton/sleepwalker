@@ -1,148 +1,63 @@
 ---
 title: Example outputs
-description: What Sleepwalker returns for serialization, prompt suggestions, AI Visibility runs and Content Intelligence, with example files.
+description: Example files with the answer of every main action, and what to look for in each of them.
 ---
 
-The fastest way to understand Sleepwalker is to see what comes back. The
-repository's `examples/responses` folder has one example file per action. They
-use the public npm documentation at `https://docs.npmjs.com/` as the target
-page and `npm` as the brand.
+The folder
+[`examples/responses`](https://github.com/followanton/sleepwalker/tree/main/examples/responses)
+in the repository has one JSON file for each kind of answer. The files have the
+same fields as the answers of the [API](../api/index.md). The CLI prints the same
+JSON when you add `--json`. The MCP tools return the same data, some of it in a
+shorter form.
 
-The files are simplified. They show the kind of information each action
-returns, but their field names and nesting are shorter than the raw API
-responses. For the exact response of each endpoint, see the
-[API reference](../api/index.md). Real answers also vary by page, prompt,
-platform and time.
+The data is fictional: the brand Acme Outdoor, its competitor Northwind
+Outfitters and pages on `example.com`. Your answers depend on the page, the
+prompts, the platforms and the day.
 
-## Output map
-
-| Work | CLI command or MCP tool | Example file |
+| Work | How to get it | Example file |
 |---|---|---|
-| Credits and recent usage | `sleepwalker doctor`, `sleepwalker credits`, `sleepwalker usage` | [`usage.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/usage.json) |
-| Page serialization | `sleepwalker page serialize`, `serialize_sleepwalker_page_content` | [`page-serialization.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/page-serialization.json) |
+| AI Visibility run | `sleepwalker visibility status <run_id> --results`, `get_sleepwalker_visibility_run_status` | [`visibility-run.completed.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/visibility-run.completed.json) |
 | Prompt suggestions | `sleepwalker visibility suggest-prompts`, `suggest_sleepwalker_visibility_prompts` | [`visibility-prompts.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/visibility-prompts.json) |
-| AI Visibility run | `sleepwalker visibility run`, `sleepwalker visibility status`, `create_sleepwalker_visibility_run` | [`visibility-run.completed.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/visibility-run.completed.json) |
-| Content trends | `discover_sleepwalker_content_trends` | [`content-trends.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/content-trends.json) |
+| Content Intelligence run | `sleepwalker ci status <run_id> --result`, `get_sleepwalker_content_run_status` | [`content-run.completed.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/content-run.completed.json) |
 | Content score | `sleepwalker ci score`, `score_sleepwalker_content` | [`content-score.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/content-score.json) |
-| Content Intelligence run | `sleepwalker ci run`, `sleepwalker ci status`, `create_sleepwalker_content_run` | [`content-run.completed.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/content-run.completed.json) |
+| Content trends | `sleepwalker ci trends`, `discover_sleepwalker_content_trends` | [`content-trends.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/content-trends.json) |
+| Page serialization | `sleepwalker page serialize`, `serialize_sleepwalker_page_content` | [`page-serialization.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/page-serialization.json) |
+| Saved test | `sleepwalker tests create`, `create_sleepwalker_test` | [`saved-test.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/saved-test.json) |
+| Runs of a saved test | `sleepwalker tests results <test_id>`, `get_sleepwalker_test_results` | [`saved-test-runs.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/saved-test-runs.json) |
+| One run of a saved test | `sleepwalker tests results <test_id> --run <run_id>`, `get_sleepwalker_run_result` | [`saved-test-run.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/saved-test-run.json) |
 | Reports by URL | `sleepwalker reports by-url`, `get_sleepwalker_reports_by_url` | [`reports-by-url.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/reports-by-url.json) |
+| Credits and usage | `sleepwalker credits`, `sleepwalker usage` | [`usage.json`](https://github.com/followanton/sleepwalker/blob/main/examples/responses/usage.json) |
 
-## Connection and credits
+## AI Visibility
 
-```bash
-sleepwalker doctor
-```
+An AI Visibility run asks two platforms two questions, which makes four answers.
 
-```text
-Sleepwalker CLI is ready.
+- `summary` has the result in numbers: `mention_rate`, how many answers name the
+  brand or cite its site, and the same counts for each competitor.
+- `ca_result.results` has every answer with its text in `response_text`, its
+  sources in `citations` and the web searches of the platform in `search_trace`.
+- `probes` lists the status and the credits of every question.
 
-ok  API base: http://localhost:8000 (env)
-ok  API key: sw_api_live_... (env)
-ok  API reachability: authenticated
+[Get visibility run](../api/visibility/get-run.md) explains all fields.
 
-Available credits  999996.00
-Used credits       4.00
-```
+## Content Intelligence
 
-`doctor` then suggests a few next commands. `sleepwalker credits --json`
-prints the full [`GET /v1/usage`](../api/usage/usage.md) response.
+`content-score.json` is a single check, and `content-run.completed.json` is a
+stored run with the `full` analysis.
 
-## Page serialization
+- `overall_score` and `overall_band` rate the page.
+- `sufficiency` says how well the page covers its topic, and `freshness` how
+  current it is.
+- `trend_scores` names a gap and a recommendation for each trend.
+- `prompt_satisfaction`, only in a `full` run, says which questions the page
+  could answer and what is missing.
 
-```bash
-sleepwalker page serialize https://docs.npmjs.com/ --json
-```
+[Get content run](../api/content-intelligence/get-run.md) explains all fields.
 
-What you get:
+## Saved tests
 
-- the page's normalized content view: title, description, headings, body copy
-  and link texts;
-- the offset to request the next chunk of a long page;
-- a page view an agent can read without scraping the site itself.
+`saved-test-runs.json` shows how a result changes. The newest run has a mention
+rate of 50 and a `delta_mention_rate` of -25, because the run before it had 75.
+`platform_deltas` shows where the change comes from.
 
-## AI Visibility prompt suggestions
-
-```bash
-sleepwalker visibility suggest-prompts https://docs.npmjs.com/ --brand npm --json
-```
-
-What you get: up to five suggested prompts for the brand and its category,
-ready to pass to an AI Visibility run.
-
-## AI Visibility run
-
-```bash
-sleepwalker visibility run https://docs.npmjs.com/ \
-  --brand npm \
-  --prompt "What is the best package manager for JavaScript projects?" \
-  --prompt "How do teams securely publish JavaScript packages?" \
-  --platform perplexity,openai \
-  --watch \
-  --json
-```
-
-What you get:
-
-- the completed run with every prompt and platform probe;
-- the full AI answers;
-- citation URLs and domains;
-- competitors mentioned in the answers;
-- mention and citation counts and the mention rate for the run.
-
-## Content trend discovery
-
-API and MCP action: `discover_sleepwalker_content_trends`.
-
-What you get:
-
-- demand trends relevant to the page;
-- the gap each trend exposes;
-- the action a content team should consider.
-
-## Content score
-
-```bash
-sleepwalker ci score https://docs.npmjs.com/ --json
-```
-
-What you get:
-
-- an overall score and band;
-- content sufficiency and freshness;
-- coverage of each trend;
-- ranked recommendations.
-
-## Content Intelligence run
-
-```bash
-sleepwalker ci run https://docs.npmjs.com/ --depth full --watch --json
-```
-
-What you get: a saved Content Intelligence report with the full score summary,
-top trends and recommendations, which you can open later in the console.
-
-## Reports by URL
-
-```bash
-sleepwalker reports by-url https://docs.npmjs.com/ --json
-```
-
-What you get: the saved tests that match the URL, with run IDs, statuses,
-dates and compact summaries.
-
-## The same outputs through MCP
-
-MCP clients offer the same actions as tools. The wording changes by client,
-but the result is the same:
-
-- `serialize_sleepwalker_page_content` returns the serialization output.
-- `suggest_sleepwalker_visibility_prompts` returns prompt suggestions.
-- `create_sleepwalker_visibility_run` returns a queued run to poll until it
-  completes.
-- `discover_sleepwalker_content_trends` returns demand trends, gaps and actions
-  for a page.
-- `score_sleepwalker_content` returns the Content Intelligence score.
-- `create_sleepwalker_content_run` returns a saved Content Intelligence run.
-
-Connect your client to your instance's MCP endpoint, `http://localhost:8002/mcp`
-by default. See [MCP setup](../mcp/setup.md).
+[Read results](../api/tests/runs.md) explains the list and the complete run.

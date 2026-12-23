@@ -31,7 +31,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterator, List, Optional
 
-PERPLEXITY_AGENT_BASE_URL = "https://api.perplexity.ai/v1"
 PERPLEXITY_AGENT_PATH = "/agent"
 SONAR_AGENT_MODEL = "perplexity/sonar"
 
@@ -192,7 +191,6 @@ def usage_metadata(response: Dict[str, Any]) -> Dict[str, Any]:
 
 
 __all__ = [
-    "PERPLEXITY_AGENT_BASE_URL",
     "PERPLEXITY_AGENT_PATH",
     "SONAR_AGENT_MODEL",
     "PerplexityAgentError",

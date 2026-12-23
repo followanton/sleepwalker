@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <b>Self-hosted AI Visibility and Content Intelligence.</b><br>
+  <b>Self-hosted AI Visibility and Content Intelligence for agents and scripts.</b><br>
   See how ChatGPT, Perplexity, Grok and Gemini mention and cite a brand, and find what your pages need for AI search.
 </p>
 
@@ -21,23 +21,25 @@ to change. It combines two workflows:
 - **Content Intelligence**: serialize public pages, discover what people ask
   about a topic, score content depth and freshness, and get recommendations.
 
-You run Sleepwalker yourself and bring your own AI provider keys. There are two
-ways to run it:
+You run Sleepwalker yourself, with your own AI provider keys, and use it from an
+MCP client, over HTTP or on the command line. It has no web interface. There
+are two ways to run it:
 
 - **Local mode.** Your MCP client, such as Claude Code, Claude Desktop or
   Cursor, starts the Sleepwalker MCP server on your computer. There is no
   Docker, database or account, and the results stay in a file on your
   computer.
-- **Full app.** Docker Compose and a Supabase database run the web console,
-  the HTTP API, the MCP server and the worker. Use it from the console, the
-  API, MCP clients and the CLI. A run an agent starts shows up in the console
-  and in the API.
+- **Full app.** Docker Compose runs the MCP server, the HTTP API and a worker on
+  your computer or your server. It adds tests that run every day or week, email
+  alerts, the CLI, and access for other people and programs. The database comes
+  with it, or you use your own: Supabase or any other PostgreSQL 14 or newer. A
+  run an agent starts shows up in the API and the CLI too.
 
 Sleepwalker is maintained when time allows. See [SUPPORT.md](SUPPORT.md) for
 where to ask questions and report bugs.
 
 <p align="center">
-  <img src="assets/screenshots/dashboard.png" alt="The Sleepwalker console: tracked pages, mention rate over the last week and results per AI platform" width="100%">
+  <img src="assets/terminal.svg" alt="A terminal: the sleepwalker visibility run command asks Perplexity, ChatGPT and Grok about a brand and prints the result" width="100%">
 </p>
 
 ## Features
@@ -46,55 +48,36 @@ where to ask questions and report bugs.
   Gemini, with a model choice per run and a queue that a worker processes in
   the background.
 - Mention types (in the answer, in citations, exact URL, domain only), cited
-  sources and competitor tracking.
+  sources, competitors, and the web searches a platform ran before it answered.
 - Content Intelligence: page serialization, trend discovery, content scoring
   and recommendations that recur across runs.
-- Saved tests that run daily or weekly, with optional email alerts over SMTP.
-- A credit ledger that meters usage per account and, by default, stops an
-  account at its balance. Every new account gets a configurable grant, and
-  there are no payments.
-- API keys and MCP tokens with scopes, and an audit log of API key requests
-  and MCP tool calls.
-- An MCP server with 19 tools, bearer tokens and optional OAuth for hosted
+- Saved tests that run daily or weekly. Create, change and delete them from an
+  MCP client, the API or the CLI. Optional email alerts tell you when a mention
+  rate or a content score drops.
+- An MCP server with 22 tools, bearer tokens and optional OAuth for hosted
   connectors.
 - A local mode that runs the MCP server on your computer, with 15 of the tools
   and the results in a local SQLite file.
+- A credit balance per account that works as a spending limit: work the balance
+  cannot cover is refused. There are no payments.
+- One admin command for accounts, API keys, MCP tokens and credits, scopes for
+  keys and tokens, and an audit log of API requests and MCP tool calls.
 - The [`@sleepwalkerai/cli`](packages/cli/README.md) command-line client,
   including a free `okf export` that runs entirely on your machine.
-
-## Screenshots
-
-An AI Visibility test: the mention rate over the last runs, per platform, and
-how the brand was mentioned.
-
-<img src="assets/screenshots/visibility-test.png" alt="An AI Visibility test with the mention rate of the last five runs, platform filters and counts of mention types" width="100%">
-
-One ChatGPT answer with its citations and the web searches ChatGPT ran before
-it answered. Pages on the tracked site are highlighted.
-
-<img src="assets/screenshots/visibility-answer.png" alt="A ChatGPT answer that names Acme Outdoor, with its citations and two web searches with their queries and pages" width="100%">
-
-A Content Intelligence result for one page: content score, depth, freshness
-and recommendations.
-
-<img src="assets/screenshots/content-result.png" alt="A Content Intelligence result with the content score over five runs, depth and freshness ratings and recommendations" width="100%">
-
-The screenshots use made-up example data.
 
 ## Architecture
 
 The full app:
 
 ```text
-browser ---> console (3000) ---> engine API (8000) ---> AI providers, public pages
-   |                                 |  ^
-   +---> Supabase Auth (54321)       |  +--- worker: runs queued probes and content runs
-                                     |  +--- scheduler: calls the tick every 10 minutes
-                                     |  +--- MCP server (8002) <--- MCP clients
-                                     v
-                           Supabase Postgres (54322)
-
-CLI and API clients ---> engine API (8000), with an API key
+MCP clients ------> MCP server (8002) ---+
+                                         v
+CLI and API clients -------------> engine API (8000) ---> AI providers, public pages
+                                      |  ^
+                                      |  +--- worker: runs queued probes and content runs
+                                      |  +--- scheduler: calls the tick every 10 minutes
+                                      v
+                                  PostgreSQL
 ```
 
 Local mode runs only the MCP server:
@@ -108,19 +91,17 @@ MCP client ---stdio---> sleepwalker_mcp.py ---> AI providers, public pages
 
 | Part | Folder | What it is |
 |---|---|---|
-| Engine | [`apps/engine`](apps/engine) | FastAPI API, worker, scheduler endpoint and MCP server. Python 3.12 or newer, with uv |
-| Console | [`apps/console`](apps/console) | Vue web app, served as static files |
-| Docs | [`apps/docs`](apps/docs) | Astro and Starlight docs site |
-| Database | [`supabase`](supabase) | Supabase settings, the schema migration and seed data |
+| Engine | [`apps/engine`](apps/engine) | FastAPI API, worker, scheduler endpoint, MCP server, database schema and admin command. Python 3.12 or newer, with uv |
 | Deployment | [`deploy/compose`](deploy/compose) | Docker Compose file and settings template |
 | CLI | [`packages/cli`](packages/cli) | `@sleepwalkerai/cli`, published to npm |
 | MCP | [`mcp`](mcp) | MCP server guide, registry entry and tool catalog |
+| Docs | [`apps/docs`](apps/docs) | Astro and Starlight docs site |
 | Examples | [`examples`](examples) | API and MCP examples |
+| End-to-end tests | [`e2e`](e2e) | Tests that run local mode and the full app the way people use them |
 
-The engine, worker and MCP server share one image, and the console has its
-own. The images are not published to a registry yet. Docker Compose builds
-them on your machine and tags them `ghcr.io/followanton/sleepwalker-engine`
-and `ghcr.io/followanton/sleepwalker-console`.
+The engine, worker and MCP server share one image. It is not published to a
+registry yet: Docker Compose builds it on your machine and tags it
+`ghcr.io/followanton/sleepwalker-engine`.
 
 ## Local mode quickstart
 
@@ -151,68 +132,94 @@ jackets." For Claude Desktop, Cursor, the settings and the limits, see
 
 ## Full app quickstart
 
-This quickstart runs everything on your own computer, for you alone. You need
-Docker with Docker Compose v2, the
-[Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started)
-2.84 or newer, Git, openssl, and API keys for OpenAI and Perplexity. The setup
-step is a bash script, so you need macOS, Linux or WSL. Run every command from
-the root of the repository.
+This quickstart runs everything on your own computer. You need Docker with
+Docker Compose 2.20.2 or newer and the Buildx plugin (Docker Desktop has both),
+Git, openssl, and API keys for OpenAI and Perplexity. The setup step is a bash
+script, so you need macOS, Linux or WSL. Run every command from the root of the
+repository.
+
+Get the code and create the settings file. The script writes
+`deploy/compose/.env` with a new database password and new shared secrets, and
+never prints them:
 
 ```bash
 git clone https://github.com/followanton/sleepwalker.git
 cd sleepwalker
-supabase start                # start the local Supabase stack in Docker
-supabase db reset             # create the schema and load the seed data
-scripts/setup-local-env.sh    # write deploy/compose/.env with new secrets
+scripts/setup-local-env.sh
 ```
 
-The setup script reads the local Supabase URL and keys, generates the shared
-secrets with `openssl rand -hex 32`, and never prints secret values. Next, add
-your AI provider keys to `deploy/compose/.env`:
+Add your AI provider keys to `deploy/compose/.env`:
 
 ```bash
 OPENAI_API_KEY=
 PERPLEXITY_API_KEY=
 ```
 
-Then start Sleepwalker:
+Start Sleepwalker. The first start builds the image, which takes a few minutes:
 
 ```bash
-docker compose -f deploy/compose/docker-compose.yml up --build
+docker compose -f deploy/compose/docker-compose.yml up -d --build --wait
 ```
 
-To check that the engine is up, run this in a second terminal:
+If a service cannot start, the command ends with an error after about two
+minutes. `docker compose -f deploy/compose/docker-compose.yml logs engine` then
+shows the reason.
+
+Create your account:
 
 ```bash
-curl -s http://localhost:8000/health
+docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py setup
 ```
 
-A running engine answers with JSON in which `status` is `healthy`.
+This prints an MCP token, an API key and the command that connects Claude Code.
+Copy the token and the key: they are not shown again. The API is now at
+http://localhost:8000 and the MCP server at http://localhost:8002/mcp. Go on
+with [Use it](#use-it).
 
-Open http://localhost:3000 and create an account. Email confirmation is off
-on the local stack, and any email Supabase sends lands in the mail catcher at
-http://127.0.0.1:54324. Every new account gets 1,000,000 credits by default.
+Both ports listen on `127.0.0.1` only, and the database has no open port. When
+other machines should reach your instance, put a reverse proxy with TLS in
+front of it, as the
+[security guide](apps/docs/src/content/docs/self-hosting/security.md) explains.
 
-To also run the MCP server on port 8002, add the `mcp` profile:
+### Choose your database
+
+The stack starts its own PostgreSQL server and keeps the data in a Docker
+volume. To use another database instead, such as Supabase or a PostgreSQL server
+you already run, change two lines in `deploy/compose/.env` before the first
+start:
 
 ```bash
-docker compose -f deploy/compose/docker-compose.yml --profile mcp up --build
+COMPOSE_PROFILES=
+DATABASE_URL=postgresql://user:password@host:5432/database
 ```
 
-Sleepwalker's own ports (3000, 8000 and 8002) listen on `127.0.0.1` only. The
-local Supabase stack is different: it uses published keys and passwords, and
-the Supabase CLI 2.x makes its database, Studio, API and mail catcher
-reachable from other machines on your network. Use it only on a network you
-trust, or restrict it as the
-[security guide](apps/docs/src/content/docs/self-hosting/security.md#the-local-supabase-stack)
-explains. The engine also logs a security warning at startup while it accepts
-tokens signed with the local stack's published JWT secret.
+Sleepwalker needs PostgreSQL 14 or newer. It creates its tables when it starts,
+in a schema of its own named `sleepwalker`. The
+[database guide](apps/docs/src/content/docs/self-hosting/database.md) covers
+databases on the same machine, backups, encryption and connection poolers.
 
-Do not put a reverse proxy in front of this setup to share it. For an instance
-that other machines reach, use
-[your own Supabase project](apps/docs/src/content/docs/self-hosting/supabase.md#your-own-supabase-project)
-with its own keys, then add a reverse proxy with TLS as the security guide
-explains.
+### Set a spending limit
+
+Your AI providers bill you for every run. In Sleepwalker every action has a
+price in credits, and an account cannot spend more than its balance. The account
+from `setup` starts with 1,000,000 credits, which is practically no limit. Add
+`--credits 500` to the setup command to start with a small balance, and add more
+later with `credits add 500` in place of `setup`.
+[Credits](apps/docs/src/content/docs/self-hosting/credits.md) lists the prices.
+Set limits in the dashboards of your providers as well.
+
+### Update
+
+Back up your database, then get the new version and start it. The engine updates
+the database when it starts:
+
+```bash
+git pull
+docker compose -f deploy/compose/docker-compose.yml up -d --build --wait
+```
+
+Version 0.1.0 used Supabase and had a web console. See
+[Moving from 0.1.0](apps/docs/src/content/docs/self-hosting/database.md#moving-from-010).
 
 ## AI provider keys
 
@@ -225,8 +232,7 @@ explains.
 
 OpenAI and Perplexity are the minimum useful set. In local mode, the keys go
 in your MCP client's settings. The model catalog lists only the platforms whose
-key is set. The providers bill you directly, so set
-spending limits in their dashboards.
+key is set.
 
 ## Documentation
 
@@ -235,9 +241,10 @@ spending limits in their dashboards.
 | [Local mode](apps/docs/src/content/docs/mcp/local.md) | The MCP server on your computer, without Docker or a database |
 | [Self-hosting](apps/docs/src/content/docs/self-hosting/index.md) | What you run, the full quickstart, and running without Docker |
 | [Configuration](apps/docs/src/content/docs/self-hosting/configuration.md) | Every environment variable, with defaults |
-| [Supabase](apps/docs/src/content/docs/self-hosting/supabase.md) | The local stack or your own Supabase project, token checks, auth emails |
-| [Security](apps/docs/src/content/docs/self-hosting/security.md) | Secrets, what to expose, HTTPS, sign-up and MCP OAuth |
-| [Credits](apps/docs/src/content/docs/self-hosting/credits.md) | Credits as a usage meter, grants and top-ups |
+| [Database](apps/docs/src/content/docs/self-hosting/database.md) | The database of the stack or your own, backups and updates |
+| [Administration](apps/docs/src/content/docs/self-hosting/administration.md) | Accounts, API keys, MCP tokens and credits with one command |
+| [Security](apps/docs/src/content/docs/self-hosting/security.md) | Secrets, what to expose, HTTPS, keys and tokens, and MCP OAuth |
+| [Credits](apps/docs/src/content/docs/self-hosting/credits.md) | Credits as a spending limit, prices and top-ups |
 | [First steps](apps/docs/src/content/docs/quickstart.md) | A first AI Visibility check, content score and API call |
 
 The docs site lives in `apps/docs`. To read it locally, run `npm ci` and
@@ -245,10 +252,21 @@ The docs site lives in `apps/docs`. To read it locally, run `npm ci` and
 
 ## Use it
 
-**Console.** Run checks, read reports, manage saved tests, and create API keys
-and MCP tokens at http://localhost:3000.
+**MCP.** The setup command prints this line with your token in it. Other MCP
+clients take the same address and header:
 
-**API.** Create an API key on the API page of the console, then call the engine:
+```bash
+claude mcp add --transport http sleepwalker http://localhost:8002/mcp \
+  --header "Authorization: Bearer sw_mcp_live_..."
+```
+
+Then ask your agent, for example: "Check every week whether ChatGPT and
+Perplexity mention Acme Outdoor (https://www.example.com) when asked for the best
+waterproof hiking jackets." Hosted connectors, such as Claude on the web or
+ChatGPT, need a public HTTPS address and OAuth. See the
+[MCP server guide](mcp/README.md).
+
+**API.** Use the API key from the setup command:
 
 ```bash
 export SLEEPWALKER_API_KEY=sw_api_live_...   # the key you copied
@@ -271,20 +289,11 @@ curl -s "http://localhost:8000/v1/visibility/runs/<run_id>?include_results=true"
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
-**MCP.** For local mode, see the
-[local mode quickstart](#local-mode-quickstart). In the full app, start the
-`mcp` profile, create a bearer token on the MCP page of the console, and
-connect your client to `http://localhost:8002/mcp`. Hosted
-connectors that use OAuth need a public HTTPS address. See the
-[MCP server guide](mcp/README.md).
-
-**CLI.** CLI 0.5.0 or newer talks to `http://localhost:8000` by default. The
-`export` line below makes older versions do the same. The CLI uses the same API
-key:
+**CLI.** The CLI uses the same API key and talks to `http://localhost:8000` by
+default:
 
 ```bash
 npm install -g @sleepwalkerai/cli
-export SLEEPWALKER_API_BASE_URL=http://localhost:8000
 sleepwalker doctor
 sleepwalker visibility run https://www.example.com \
   --brand "Acme Outdoor" \

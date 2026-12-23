@@ -1,44 +1,32 @@
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse, urljoin
 
+from .limits import MAX_HEAD_SCRIPTS
+from .page_index import PageIndex
 
-def _extract_scripts_with_soup(soup, base_url: str = "") -> Dict[str, Any]:
-    """Extract script tags from HTML head using an existing BeautifulSoup instance."""
-    scripts_data = {
-        "head_scripts": [],
-        "summary": {
-            "total_scripts": 0,
-            "external_scripts": 0,
-            "inline_scripts": 0,
-            "async_scripts": 0,
-            "defer_scripts": 0,
-            "module_scripts": 0,
-            "json_ld_scripts": 0,
-            "tracking_scripts": 0,
-            "analytics_scripts": 0,
-        },
+
+def extract_scripts(page: PageIndex, base_url: str = "") -> Dict[str, Any]:
+    """
+    Extract and analyze script tags from HTML head section.
+
+    Returns comprehensive script analysis including:
+    - All script tags from <head>
+    - Loading attributes (async, defer)
+    - Security attributes (integrity, crossorigin)
+    - Script categorization (analytics, tracking, etc.)
+    - Performance impact indicators
+    """
+    head = page.first("head")
+    positions = [p for p in page.positions("script") if page.is_inside(p, head)]
+    analyzed = [
+        _analyze_script_tag(page.tags[position], base_url)
+        for position in positions[:MAX_HEAD_SCRIPTS]
+    ]
+    head_scripts = [script_info for script_info in analyzed if script_info]
+    return {
+        "head_scripts": head_scripts,
+        "summary": _calculate_script_summary(head_scripts),
     }
-
-    if not soup:
-        return scripts_data
-
-    # Find head element
-    head = soup.find("head")
-    if not head:
-        return scripts_data
-
-    # Extract all script tags from head
-    script_tags = head.find_all("script")
-
-    for script in script_tags:
-        script_info = _analyze_script_tag(script, base_url)
-        if script_info:
-            scripts_data["head_scripts"].append(script_info)
-
-    # Calculate summary statistics
-    scripts_data["summary"] = _calculate_script_summary(scripts_data["head_scripts"])
-
-    return scripts_data
 
 
 def _analyze_script_tag(script_tag, base_url: str = "") -> Optional[Dict[str, Any]]:
@@ -270,58 +258,3 @@ def _calculate_script_summary(scripts: List[Dict[str, Any]]) -> Dict[str, int]:
             summary["analytics_scripts"] += 1
 
     return summary
-
-
-def extract_scripts(html: Optional[str], base_url: str = "") -> Dict[str, Any]:
-    """
-    Extract and analyze script tags from HTML head section.
-
-    Returns comprehensive script analysis including:
-    - All script tags from <head>
-    - Loading attributes (async, defer)
-    - Security attributes (integrity, crossorigin)
-    - Script categorization (analytics, tracking, etc.)
-    - Performance impact indicators
-    """
-    if not html:
-        return {
-            "head_scripts": [],
-            "summary": {
-                "total_scripts": 0,
-                "external_scripts": 0,
-                "inline_scripts": 0,
-                "async_scripts": 0,
-                "defer_scripts": 0,
-                "module_scripts": 0,
-                "json_ld_scripts": 0,
-                "tracking_scripts": 0,
-                "analytics_scripts": 0,
-            },
-        }
-
-    try:
-        from bs4 import BeautifulSoup  # type: ignore
-
-        # lxml only: html.parser is quadratic on some malformed input.
-        soup = BeautifulSoup(html, "lxml")
-        if soup:
-            return _extract_scripts_with_soup(soup, base_url)
-
-    except Exception:
-        pass
-
-    # Return empty structure if parsing fails
-    return {
-        "head_scripts": [],
-        "summary": {
-            "total_scripts": 0,
-            "external_scripts": 0,
-            "inline_scripts": 0,
-            "async_scripts": 0,
-            "defer_scripts": 0,
-            "module_scripts": 0,
-            "json_ld_scripts": 0,
-            "tracking_scripts": 0,
-            "analytics_scripts": 0,
-        },
-    }

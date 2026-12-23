@@ -1,11 +1,11 @@
 ---
 title: Score content
-description: Score a URL for trend coverage, content quality, and recommendations without creating a persisted run.
+description: Score a URL for trend coverage and content quality, with recommendations, without storing a run.
 ---
 
-Scores one URL with Content Intelligence without saving a run.
+Scores one URL with Content Intelligence and returns the result at once, without storing it.
 
-Use this when an agent needs a quick content-quality answer immediately. Use [Create content run](create-run.md) when you need a persisted result in the account.
+Use this when an agent or a script needs an answer right away. Use [Create content run](create-run.md) when you want to read the result again later.
 
 ## Endpoint
 
@@ -31,18 +31,18 @@ content_intelligence:content:score
 | Field | Type | Required | Description |
 |---|---|---:|---|
 | `url` | string | Yes | Page URL to score. |
-| `extraction_mode` | string | No | Accepts `ssr`, `csr`, or `full`. The current one-off endpoint always executes static SSR extraction; the other values remain accepted for compatibility. Defaults to `ssr`. |
-| `industry` | string | No | Optional industry label. |
-| `trends` | object[] | No | Optional trend set to score against. If omitted, Sleepwalker generates the trend set for the score. |
-| `language` | string | No | Language code. Defaults to `en`. |
-| `country` | string | No | Country/market code. Defaults to `US`. |
+| `extraction_mode` | string | No | You can leave this out. `ssr`, `csr` and `full` are accepted, but Sleepwalker always reads the HTML that the server sends and does not run JavaScript. |
+| `industry` | string | No | Industry of the page. Used together with `trends`. |
+| `trends` | object[] | No | Trends to score against. Without them, Sleepwalker discovers trends first. |
+| `language` | string | No | Language code such as `en` or `de`. Defaults to `en`. |
+| `country` | string | No | Two-letter country code such as `US` or `DE`. Defaults to `US`. |
 
 See [Enums](../../reference/enums.md) for language and country code formats.
 
-Sleepwalker uses at most the first five supplied trend objects with a non-empty
-`topic`. Objects without a usable topic are ignored. If no usable supplied
-trends remain, the endpoint discovers trends internally and uses the 3-credit
-mode.
+A trend is an object with `topic`, `description`, `relevance` and
+`opportunity`, as [Discover trends](discover-trends.md) returns it. Sleepwalker
+reads the first five and ignores those without a `topic`. If none is left, it
+discovers trends itself and the request costs 3 credits.
 
 ## Example request
 
@@ -173,7 +173,7 @@ console.log(data);
     "trend_score_count": 1,
     "overall_score": 81,
     "overall_band": "Good",
-    "overall_score_note": "Strong coverage with room for care and repair advice.",
+    "overall_score_note": null,
     "top_recommendations": [
       "Add a jacket care guide.",
       "Compare tent weights and pack sizes.",
@@ -184,7 +184,11 @@ console.log(data);
       "Compare Tent Specs",
       "Explain Repairs"
     ],
-    "analysis_date": "2026-06-10",
+    "model": "gpt-5.4-mini",
+    "tokens_used": 2410,
+    "elapsed_seconds": 6.1,
+    "analysis_date": "2026-12-21T12:40:09.480121+00:00",
+    "error": null,
     "billing": {
       "billable": true,
       "credit_action": "content_intelligence.content.score",
@@ -209,6 +213,8 @@ console.log(data);
 }
 ```
 
+[Get content run](get-run.md#result-fields) explains the scores and bands.
+
 ## Credits
 
 | Mode | Credits |
@@ -216,12 +222,13 @@ console.log(data);
 | Score with `trends` | 2 |
 | Score without `trends` | 3 |
 
-If the page is blocked, unavailable or cannot be scored, the response includes
-`billing.billable: false` and costs nothing.
+If the page is blocked, unavailable or cannot be scored, the response has
+`billing.billable: false` and costs nothing. See
+[Pages that cannot be analyzed](../../reference/errors.md#pages-that-cannot-be-analyzed).
 
 The engine reserves the credits before it fetches the page, returns `402`
 when the balance is too low, and settles or releases the reservation when the
-work ends. An instance with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
+work ends. An engine with `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT=false`
 skips the balance check and only reports the estimate, with
 `credits_enforced: false`. See
 [Credits](../../self-hosting/credits.md#enforcement).
@@ -232,9 +239,9 @@ skips the balance check and only reports the estimate, with
 |---|---|
 | `400` | Invalid URL or unsupported `extraction_mode`. |
 | `401` | Missing or invalid API key. |
-| `402` | Insufficient credits. |
-| `403` | API key is missing `content_intelligence:content:score`. |
-| `422` | `url` is missing, or a request field has the wrong type. |
-| `503` | Credit storage is temporarily unavailable. Try again shortly. |
+| `402` | `insufficient_credits`: the balance does not cover the action. |
+| `403` | API key is missing `content_intelligence:content:score`, or page actions are turned off (`ENABLE_TOOLBOX_ACTION_ENDPOINTS=false`). |
+| `422` | `url` is missing, a request field has the wrong type, or `trends` has more than 20 entries. |
+| `429` | `too_many_active_actions`: the account already has three page actions in progress. |
 
-Extraction/provider failures and API-key rate limits are documented in [Errors](../../reference/errors.md).
+Page and provider failures, API-key rate limits and temporary server errors are documented in [Errors](../../reference/errors.md).

@@ -97,11 +97,11 @@ ${section("Start here")}
 ${configError ? `  ${theme.warning("Config needs attention:")} ${configError}\n` : ""}${hasApiKey
     ? `  ${theme.accent("API key detected")} ${muted(`(${apiKeySource})`)}
   ${command("sleepwalker menu")}          Open the interactive command menu.
-  ${command("sleepwalker doctor")}        Check account, API reachability, and credits.
+  ${command("sleepwalker doctor")}        Check the engine address, API key and credits.
   ${command("sleepwalker credits")}       Show credits.
 `
     : `  ${command("sleepwalker init")}          Follow the setup checklist.
-  ${command("sleepwalker auth key set <api_key>")}
+  ${command("sleepwalker login")}         Store an API key.
   ${command("sleepwalker doctor")}        Check the connection.
 `}
 
@@ -137,6 +137,7 @@ ${section("Usage")}
 ${section("Setup")}
   ${command("sleepwalker menu")}
   ${command("sleepwalker init")}
+  ${command("sleepwalker login")} ${muted("asks for an API key and stores it")}
   ${command("sleepwalker auth key set <api_key>")}
   ${command("sleepwalker auth key show")}
   ${command("sleepwalker auth key clear")}
@@ -150,21 +151,33 @@ ${section("Read")}
   ${command("sleepwalker credits")}
   ${command("sleepwalker usage")} ${muted("[--recent-limit 20]")}
   ${command("sleepwalker activity list")} ${muted("[--limit 10] [--kind all]")}
-  ${command("sleepwalker tests list")} ${muted("[--limit 20] [--type ai_citations|content_intelligence]")}
   ${command("sleepwalker reports by-url <url>")} ${muted("[--type ai_citations|content_intelligence]")}
 
-${section("Local (free, no account, no credits)")}
+${section("Saved tests (they can run on a schedule)")}
+  ${command("sleepwalker tests list")} ${muted("[--limit 20] [--type ai_citations|content_intelligence] [--brand <brand>] [--starting-after <test_id>]")}
+  ${command("sleepwalker tests show <test_id>")}
+  ${command("sleepwalker tests results <test_id>")} ${muted("[--run <run_id>] [--answer <n>] [--limit 10] [--starting-after <run_id>]  lists the runs and prints the newest results")}
+  ${command("sleepwalker tests create")} ${muted("--type ai_citations --name <name> --url <url> --brand <brand> --prompt <prompt> [--prompt-file <path>] [--platform <platform>] [--model <platform=model>] [--competitor <name>] [options]")}
+  ${command("sleepwalker tests create")} ${muted("--type content_intelligence --name <name> --url <url> [options]")}
+      ${muted("options: [--schedule daily|weekly] [--tag <tag>] [--language en] [--country US] [--alert-threshold <1-100>|none] [--no-notify]")}
+  ${command("sleepwalker tests update <test_id>")} ${muted("any option of create except --type, also [--schedule none] [--notify]")}
+  ${command("sleepwalker tests delete <test_id>")} ${muted("[--yes]  deletes its runs and results too")}
+  ${command("sleepwalker tests run <test_id>")} ${muted("runs it now and waits for the result")}
+
+${section("Local (needs no engine, no API key and no credits)")}
   ${command("sleepwalker okf export <url>")} ${muted("[--content | --technical] [--out <dir>] [--force]  build an Open Knowledge Format bundle on your machine")}
 
 ${section("Actions")}
   ${command("sleepwalker page serialize <url>")} ${muted("[--max-chars 4000] [--offset 0]")}
-  ${command("sleepwalker visibility suggest-prompts <url>")} ${muted("--brand <brand>")}
+  ${command("sleepwalker visibility suggest-prompts <url>")} ${muted("--brand <brand> [--language en]")}
   ${command("sleepwalker visibility models")} ${muted("list selectable AI models per platform with their credits per probe")}
-  ${command("sleepwalker visibility run <url>")} ${muted("--brand <brand> --prompt <prompt> --platform <platform> [--model <platform=model|default|latest|prior>] [--watch] [--idempotency-key <key>]")}
-  ${command("sleepwalker visibility status <run_id>")} ${muted("[--results]")}
+  ${command("sleepwalker visibility run <url>")} ${muted("--brand <brand> --prompt <prompt> --platform <platform> [--model <platform=model|default|latest|prior>] [--competitor <name>] [--language en] [--country US] [--watch] [--idempotency-key <key>]")}
+  ${command("sleepwalker visibility status <run_id>")} ${muted("[--results] [--answer <n>]")}
+  ${command("sleepwalker visibility cancel <run_id>")} ${muted("stops the questions that still wait and releases their credits")}
   ${command("sleepwalker visibility list")} ${muted("[--limit 20] [--status queued|running|completed|failed]")}
-  ${command("sleepwalker ci score <url>")}
-  ${command("sleepwalker ci run <url>")} ${muted("[--depth score|full] [--watch] [--idempotency-key <key>]")}
+  ${command("sleepwalker ci trends <url>")} ${muted("[--language en] [--country US]")}
+  ${command("sleepwalker ci score <url>")} ${muted("[--language en] [--country US]")}
+  ${command("sleepwalker ci run <url>")} ${muted("[--depth score|full] [--language en] [--country US] [--watch] [--idempotency-key <key>]")}
   ${command("sleepwalker ci status <run_id>")} ${muted("[--result]")}
   ${command("sleepwalker ci list")} ${muted("[--limit 20] [--status queued|running|completed|failed]")}
 
@@ -174,7 +187,7 @@ ${section("Global options")}
   ${theme.info("--version")}       Show version.
 
 ${section("Environment")}
-  ${theme.info("SLEEPWALKER_API_KEY")}       API key from your Sleepwalker console.
+  ${theme.info("SLEEPWALKER_API_KEY")}       API key, made on the server that runs your engine.
   ${theme.info("SLEEPWALKER_API_BASE_URL")}  Address of your engine. Defaults to ${DEFAULT_API_BASE_URL}.
                             Plain http:// works only for localhost and loopback addresses.
 `;

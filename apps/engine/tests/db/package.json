@@ -7,6 +7,7 @@
     "test": "node stabilization.mjs"
   },
   "devDependencies": {
-    "embedded-postgres": "17.6.0-beta.15"
+    "embedded-postgres": "17.6.0-beta.15",
+    "pg": "8.23.0"
   }
 }

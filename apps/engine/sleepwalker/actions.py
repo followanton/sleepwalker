@@ -20,6 +20,7 @@ from sleepwalker.ac_models import (
     resolve_model_role,
     visibility_model_prices,
 )
+from sleepwalker.ca_utils import country_code, language_code
 
 
 VISIBILITY_RUNS_CREATE = "visibility.runs.create"
@@ -29,7 +30,6 @@ CONTENT_INTELLIGENCE_RUNS_CREATE_SCOPE = "content_intelligence:runs:create"
 
 ACTION_ACTOR_TYPES = frozenset(
     {
-        "dashboard_user",
         "mcp_token",
         "oauth_mcp_token",
         "api_key",
@@ -38,7 +38,7 @@ ACTION_ACTOR_TYPES = frozenset(
         "system",
     }
 )
-ACTION_SOURCES = frozenset({"dashboard", "api", "mcp", "cli", "scheduler", "system"})
+ACTION_SOURCES = frozenset({"api", "mcp", "cli", "scheduler", "system"})
 # The catalog's platform keys are the supported visibility platforms; deriving
 # keeps validation, query dispatch, and the discovery endpoint in lockstep.
 VISIBILITY_PLATFORMS = frozenset(VISIBILITY_MODEL_CATALOG)
@@ -113,10 +113,8 @@ class VisibilityProbeRequest:
 class VisibilityRunRequest:
     """Infrastructure-first AI Visibility run request.
 
-    Callers can either send a prompts x platforms matrix or explicit probes.
-    The existing dashboard wizard should use the matrix form with the default
-    preset. Larger API/MCP/CLI surfaces can use explicit probes when prompt
-    counts differ by platform.
+    Callers send either a prompts x platforms matrix, which runs every prompt
+    on every platform, or explicit probes when the prompts differ by platform.
     """
 
     url: str
@@ -181,8 +179,8 @@ def expand_visibility_probes(
     active_limits = limits or DEFAULT_ACTION_LIMITS
     target_url = _require_text(request.url, "url")
     target_entity = _require_text(request.target_entity, "target_entity")
-    language = _normalize_language(request.language)
-    country = _normalize_country(request.country)
+    language = language_code(request.language)
+    country = country_code(request.country)
 
     if request.probes and (request.prompts or request.platforms):
         raise ValueError("choose_probes_or_prompt_platform_matrix")
@@ -451,8 +449,8 @@ def build_visibility_requested_work(
     payload: dict[str, Any] = {
         "url": request.url,
         "target_entity": request.target_entity,
-        "language": _normalize_language(request.language),
-        "country": _normalize_country(request.country),
+        "language": language_code(request.language),
+        "country": country_code(request.country),
         "competitors": list(_normalize_competitors(request.competitors)),
         "prompt_count": len({probe.prompt.casefold() for probe in probes}),
         "platform_count": len({probe.platform for probe in probes}),
@@ -537,8 +535,8 @@ def _normalize_probe_request(
         prompt=_normalize_prompt(probe.prompt, limits.max_prompt_chars),
         platform=platform,
         model=model,
-        language=_normalize_language(probe.language or default_language),
-        country=_normalize_country(probe.country or default_country),
+        language=language_code(probe.language or default_language),
+        country=country_code(probe.country or default_country),
         target_entity=_require_text(
             probe.target_entity or default_target_entity,
             "target_entity",
@@ -603,8 +601,8 @@ def sanitize_models_map(
     """Leniently coerce a stored {platform: model} value into a valid map.
 
     The strict path (_normalize_models_map) raises, which is right for run
-    creation where the caller is present to fix the request. Saved dashboard
-    tests replay for months, so here entries that no longer validate
+    creation where the caller is present to fix the request. Saved tests
+    replay for months, so here entries that no longer validate
     (unknown platform, model retired from the catalog) are dropped and the
     platform falls back to its default instead of failing every future
     scheduled run. When two keys normalize to the same platform (an alias
@@ -671,14 +669,6 @@ def _normalize_models_map(
             raise ValueError("model_required")
         normalized[platform] = model
     return normalized
-
-
-def _normalize_language(language: str | None) -> str:
-    return _SPACE_RE.sub(" ", str(language or "en").strip()).lower() or "en"
-
-
-def _normalize_country(country: str | None) -> str:
-    return _SPACE_RE.sub(" ", str(country or "US").strip()).upper() or "US"
 
 
 def _normalize_competitors(competitors: Sequence[str]) -> tuple[str, ...]:

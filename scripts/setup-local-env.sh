@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Create deploy/compose/.env for the Docker Compose quickstart.
 #
-# Reads the local Supabase stack with "supabase status -o env", copies
-# deploy/compose/.env.example and fills in:
-#   - the Supabase URL for containers (host.docker.internal) and for the browser;
-#   - the anon key, the service role key and the JWT secret of the local stack;
-#   - new shared secrets from "openssl rand -hex 32".
-# The file gets mode 600. Secret values are never printed.
+# Copies deploy/compose/.env.example and fills in:
+#   - a new password for the PostgreSQL server of the stack, and DATABASE_URL;
+#   - new shared secrets for the services.
+# They come from "openssl rand -hex 32". The file gets mode 600. Secret values are
+# never printed.
 #
 # Usage: scripts/setup-local-env.sh [--force]
-# Run it from anywhere after "supabase start".
+# Run it from anywhere.
 
 set -euo pipefail
 umask 077
@@ -20,17 +19,17 @@ env_file="$repo_root/deploy/compose/.env"
 force=false
 
 usage() {
-  cat <<'EOF'
+  cat <<'TEXT'
 Usage: scripts/setup-local-env.sh [--force]
 
-Creates deploy/compose/.env from deploy/compose/.env.example and the local
-Supabase stack. Start the stack first with "supabase start" in the
-repository root.
+Creates deploy/compose/.env from deploy/compose/.env.example, with a new
+database password and new shared secrets.
 
 Options:
-  --force   replace an existing deploy/compose/.env (its values are lost)
+  --force   replace an existing deploy/compose/.env. The database password is
+            kept, so the database still opens. All other values are lost.
   --help    show this help
-EOF
+TEXT
 }
 
 die() {
@@ -54,71 +53,10 @@ done
 
 [ -f "$example_file" ] || die "deploy/compose/.env.example is missing."
 if [ -e "$env_file" ] && [ "$force" != true ]; then
-  die "deploy/compose/.env already exists. Run again with --force to replace it."
+  die "deploy/compose/.env already exists. --force replaces it and keeps only the database password." \
+    "Note your provider keys and the address of your own database first."
 fi
-command -v supabase >/dev/null 2>&1 || die "the Supabase CLI is not installed: https://supabase.com/docs/guides/local-development"
 command -v openssl >/dev/null 2>&1 || die "openssl is not installed."
-
-# Only stdout is captured, and it stays in this variable. Errors from the
-# Supabase CLI go to the terminal as usual.
-if ! status_env=$(cd "$repo_root" && supabase status -o env); then
-  die "could not read the local Supabase stack. Run \"supabase start\" in the repository root first."
-fi
-
-# Print the value of one variable from the status output, without quotes.
-status_value() {
-  local wanted=$1 line value=""
-  while IFS= read -r line; do
-    if [[ "$line" == "$wanted="* ]]; then
-      value=${line#*=}
-      break
-    fi
-  done <<<"$status_env"
-  value=${value#\"}
-  value=${value%\"}
-  printf '%s' "$value"
-}
-
-api_url=$(status_value API_URL)
-anon_key=$(status_value ANON_KEY)
-service_role_key=$(status_value SERVICE_ROLE_KEY)
-jwt_secret=$(status_value JWT_SECRET)
-
-[ -n "$api_url" ] || die "\"supabase status\" did not report API_URL. Is the local stack running?"
-if [ -z "$anon_key" ] || [ -z "$service_role_key" ] || [ -z "$jwt_secret" ]; then
-  die "\"supabase status\" did not report ANON_KEY, SERVICE_ROLE_KEY and JWT_SECRET. Fill in deploy/compose/.env by hand instead (see .env.example)."
-fi
-
-# Values go into .env unquoted, so only allow characters that need no quoting.
-safe_value_pattern='^[A-Za-z0-9._~:/+=-]+$'
-url_pattern='^https?://'
-for name in api_url anon_key service_role_key jwt_secret; do
-  if ! [[ "${!name}" =~ $safe_value_pattern ]]; then
-    die "the local stack reported a value for $name with characters this script does not handle. Fill in deploy/compose/.env by hand."
-  fi
-done
-[[ "$api_url" =~ $url_pattern ]] || die "API_URL from \"supabase status\" is not an http(s) URL."
-
-# The browser uses the URL as reported. Containers cannot reach the host's
-# loopback address, so they go through host.docker.internal instead.
-browser_supabase_url=${api_url%/}
-scheme=${browser_supabase_url%%://*}
-rest=${browser_supabase_url#*://}
-host_port=${rest%%/*}
-path=${rest#"$host_port"}
-host=${host_port%%:*}
-port=""
-if [[ "$host_port" == *:* ]]; then
-  port=":${host_port##*:}"
-fi
-case "$host" in
-  127.0.0.1 | localhost | 0.0.0.0)
-    container_supabase_url="$scheme://host.docker.internal$port$path"
-    ;;
-  *)
-    container_supabase_url=$browser_supabase_url
-    ;;
-esac
 
 hex_secret_pattern='^[0-9a-f]{64}$'
 new_secret() {
@@ -127,6 +65,22 @@ new_secret() {
   [[ "$secret" =~ $hex_secret_pattern ]] || die "openssl returned an unexpected secret format."
   printf '%s' "$secret"
 }
+
+# PostgreSQL takes its password from .env only once, when the database is
+# created. A new one in .env would lock Sleepwalker out of an existing database.
+postgres_password=""
+kept_password=false
+if [ -e "$env_file" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" == POSTGRES_PASSWORD=* ]] && postgres_password=${line#*=}
+  done <"$env_file"
+  if [ -n "$postgres_password" ]; then
+    [[ "$postgres_password" =~ $hex_secret_pattern ]] ||
+      die "POSTGRES_PASSWORD in deploy/compose/.env was not made by this script. Edit the file by hand instead."
+    kept_password=true
+  fi
+fi
+[ "$kept_password" = true ] || postgres_password=$(new_secret)
 engine_internal_mcp_secret=$(new_secret)
 visibility_worker_secret=$(new_secret)
 scheduler_secret=$(new_secret)
@@ -134,11 +88,8 @@ scheduler_secret=$(new_secret)
 # Print the value for a variable this script fills in. Fails for other names.
 value_for() {
   case "$1" in
-    SUPABASE_URL) printf '%s' "$container_supabase_url" ;;
-    SUPABASE_ANON_KEY | VITE_SUPABASE_ANON_KEY) printf '%s' "$anon_key" ;;
-    SUPABASE_SERVICE_ROLE_KEY) printf '%s' "$service_role_key" ;;
-    SUPABASE_JWT_SECRET) printf '%s' "$jwt_secret" ;;
-    VITE_SUPABASE_URL) printf '%s' "$browser_supabase_url" ;;
+    DATABASE_URL) printf 'postgresql://sleepwalker:%s@db:5432/sleepwalker' "$postgres_password" ;;
+    POSTGRES_PASSWORD) printf '%s' "$postgres_password" ;;
     ENGINE_INTERNAL_MCP_SECRET) printf '%s' "$engine_internal_mcp_secret" ;;
     VISIBILITY_WORKER_SECRET) printf '%s' "$visibility_worker_secret" ;;
     SCHEDULER_SECRET) printf '%s' "$scheduler_secret" ;;
@@ -146,8 +97,7 @@ value_for() {
   esac
 }
 expected_names=(
-  SUPABASE_URL SUPABASE_ANON_KEY SUPABASE_SERVICE_ROLE_KEY SUPABASE_JWT_SECRET
-  VITE_SUPABASE_URL VITE_SUPABASE_ANON_KEY
+  DATABASE_URL POSTGRES_PASSWORD
   ENGINE_INTERNAL_MCP_SECRET VISIBILITY_WORKER_SECRET SCHEDULER_SECRET
 )
 
@@ -176,20 +126,22 @@ chmod 600 "$tmp_file"
 mv -f "$tmp_file" "$env_file"
 trap - EXIT
 
-cat <<EOF
-Wrote deploy/compose/.env (mode 600). No secret values were printed.
-  Supabase URL for containers: $container_supabase_url
-  Supabase URL for the browser: $browser_supabase_url
-  New shared secrets: ENGINE_INTERNAL_MCP_SECRET, VISIBILITY_WORKER_SECRET, SCHEDULER_SECRET
+echo "Wrote deploy/compose/.env (mode 600). No secret values were printed."
+[ "$kept_password" = false ] || echo "The database password is the same as before. All other values are new or empty."
+for name in COMPOSE_PROFILES "${expected_names[@]}"; do
+  if [ -n "${!name+set}" ]; then
+    echo "Warning: your shell also has a variable $name, and Docker Compose prefers it to deploy/compose/.env. Remove it with: unset $name" >&2
+  fi
+done
+cat <<'TEXT'
 
 Next steps:
-  1. Add OPENAI_API_KEY and PERPLEXITY_API_KEY to deploy/compose/.env.
-     XAI_API_KEY (Grok) and GEMINI_API_KEY (Gemini) are optional.
-  2. docker compose -f deploy/compose/docker-compose.yml up --build
-  3. Open http://localhost:3000 and create an account.
+  1. Add at least one provider key to deploy/compose/.env: OPENAI_API_KEY,
+     PERPLEXITY_API_KEY, XAI_API_KEY (Grok) or GEMINI_API_KEY.
+  2. docker compose -f deploy/compose/docker-compose.yml up -d --build --wait
+  3. docker compose -f deploy/compose/docker-compose.yml exec engine python manage.py setup
+     This creates your account and prints your API key and MCP token.
 
-This setup is for your own computer. The local Supabase stack uses published
-keys and passwords and may be reachable from your network. Read "The local
-Supabase stack" in apps/docs/src/content/docs/self-hosting/security.md, and
-use your own Supabase project for anything other machines reach.
-EOF
+To use your own PostgreSQL server (Supabase, Neon or any other), put its
+address in DATABASE_URL and leave COMPOSE_PROFILES empty before step 2.
+TEXT

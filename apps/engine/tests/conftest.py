@@ -13,9 +13,7 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 for name in list(os.environ):
     if name.startswith(
         (
-            "SUPABASE_",
-            "STRIPE_",
-            "RESEND_",
+            "DATABASE_",
             "SMTP_",
             "OPENAI_",
             "PERPLEXITY_",
@@ -33,7 +31,6 @@ for name in list(os.environ):
             "VISIBILITY_WORKER_",
             "CONTENT_RUN_WORKER_",
             "SW_",
-            "PUBLIC_APP_URL",
             "AUDIT_RETENTION_",
             "MAX_REQUEST_BODY_",
             "API_KEY_RATE_LIMIT_",

@@ -221,7 +221,7 @@ code:not(:where(.astro-code *)) {
   text-transform: uppercase;
 }
 
-.sidebar-content a[data-method='POST']::before {
+.sidebar-content a[data-method]:not([data-method='GET'])::before {
   min-width: 40px;
   background: var(--sw-doc-pill-post-bg);
   color: var(--sw-doc-pill-post-text);

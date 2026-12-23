@@ -1,6 +1,6 @@
 <svg viewBox="0 0 560 430" xmlns="http://www.w3.org/2000/svg" font-family="JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" role="img" aria-labelledby="title desc">
   <title id="title">Sleepwalker workflow diagram</title>
-  <desc id="desc">AI Visibility and Content Intelligence flow through Sleepwalker into MCP, API, CLI, and Console access.</desc>
+  <desc id="desc">AI Visibility and Content Intelligence flow through Sleepwalker to MCP agents, API products and CLI scripts.</desc>
   <defs>
     <linearGradient id="hero-flow-gradient" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#22c55e" stop-opacity="0.18"/>
@@ -34,10 +34,9 @@
   <g aria-hidden="true">
     <path class="flow" d="M174 139 C212 139 225 188 249 203"/>
     <path class="flow" d="M174 264 C214 264 226 234 249 223"/>
-    <path class="flow" d="M311 199 C354 178 365 91 424 91"/>
-    <path class="flow" d="M311 209 C358 198 368 169 424 169"/>
-    <path class="flow" d="M311 222 C358 233 368 247 424 247"/>
-    <path class="flow" d="M311 232 C354 257 365 325 424 325"/>
+    <path class="flow" d="M311 201 C354 184 365 123 424 123"/>
+    <path class="flow" d="M311 215 C354 215 368 215 424 215"/>
+    <path class="flow" d="M311 229 C354 246 365 307 424 307"/>
   </g>
 
   <g class="node input" transform="translate(42 104)">
@@ -63,21 +62,17 @@
     </g>
   </g>
 
-  <g class="node output" transform="translate(424 62)">
+  <g class="node output" transform="translate(424 94)">
     <rect width="96" height="58" rx="14"/>
     <text x="16" y="25">MCP</text><text x="16" y="43" class="sub">agents</text>
   </g>
-  <g class="node output" transform="translate(424 140)">
+  <g class="node output" transform="translate(424 186)">
     <rect width="96" height="58" rx="14"/>
     <text x="16" y="25">API</text><text x="16" y="43" class="sub">products</text>
   </g>
-  <g class="node output" transform="translate(424 218)">
+  <g class="node output" transform="translate(424 278)">
     <rect width="96" height="58" rx="14"/>
     <text x="16" y="25">CLI</text><text x="16" y="43" class="sub">scripts</text>
-  </g>
-  <g class="node output" transform="translate(424 296)">
-    <rect width="96" height="58" rx="14"/>
-    <text x="16" y="25">Console</text><text x="16" y="43" class="sub">human</text>
   </g>
 
   <g class="caption">

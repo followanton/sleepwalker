@@ -65,6 +65,9 @@ LOCAL_READ_ONLY_TOOLS = frozenset(
 SAVED_TEST_TOOLS = frozenset(
     {
         "list_sleepwalker_tests",
+        "create_sleepwalker_test",
+        "update_sleepwalker_test",
+        "delete_sleepwalker_test",
         "get_sleepwalker_test_results",
         "get_sleepwalker_run_result",
         "get_sleepwalker_consistent_recommendations",

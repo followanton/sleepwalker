@@ -1,42 +1,73 @@
-<svg viewBox="0 0 1000 620" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
-  <rect width="1000" height="620" rx="14" fill="#070707"/>
-  <rect x="0.5" y="0.5" width="999" height="619" rx="14" fill="none" stroke="#222222"/>
+<svg viewBox="0 0 960 691" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <rect width="960" height="691" rx="14" fill="#070707"/>
+  <rect x="0.5" y="0.5" width="959" height="690" rx="14" fill="none" stroke="#222222"/>
 
   <!-- title bar -->
-  <rect x="1" y="1" width="998" height="46" rx="14" fill="#0d0d0d"/>
-  <rect x="1" y="30" width="998" height="17" fill="#0d0d0d"/>
+  <rect x="1" y="1" width="958" height="46" rx="14" fill="#0d0d0d"/>
+  <rect x="1" y="30" width="958" height="17" fill="#0d0d0d"/>
   <circle cx="32" cy="24" r="6" fill="#ef4444" fill-opacity="0.8"/>
   <circle cx="54" cy="24" r="6" fill="#f59e0b" fill-opacity="0.85"/>
   <circle cx="76" cy="24" r="6" fill="#22c55e" fill-opacity="0.9"/>
-  <text x="500" y="29" text-anchor="middle" fill="#8a8a8a" font-size="13">sleepwalker · zsh</text>
-  <line x1="1" y1="47" x2="999" y2="47" stroke="#1c1c1c"/>
+  <text x="480" y="29" text-anchor="middle" fill="#8a8a8a" font-size="13">Terminal</text>
+  <line x1="1" y1="47" x2="959" y2="47" stroke="#1c1c1c"/>
 
-  <g font-size="15">
-    <!-- command -->
-    <text x="36" y="90"><tspan fill="#22c55e">$</tspan> <tspan fill="#f5f3ef">sleepwalker visibility run https://example.com \</tspan></text>
-    <text x="36" y="116" fill="#f5f3ef">    --brand &quot;Acme Outdoor&quot; \</text>
-    <text x="36" y="142" fill="#f5f3ef">    --prompt "best ai visibility platform 2026" \</text>
-    <text x="36" y="168" fill="#f5f3ef">    --platform perplexity,openai,grok,gemini --watch</text>
-
-    <!-- live transitions -->
-    <text x="36" y="210"><tspan fill="#8a8a8a">Visibility</tspan> <tspan fill="#94a3b8">run</tspan> <tspan fill="#22d3ee">vis_2f81c4</tspan> <tspan fill="#94a3b8">is</tspan> <tspan fill="#f59e0b">queued</tspan></text>
-    <text x="36" y="236"><tspan fill="#8a8a8a">Visibility</tspan> <tspan fill="#94a3b8">run</tspan> <tspan fill="#22d3ee">vis_2f81c4</tspan> <tspan fill="#94a3b8">is</tspan> <tspan fill="#f59e0b">running</tspan></text>
-    <text x="36" y="262"><tspan fill="#8a8a8a">Visibility</tspan> <tspan fill="#94a3b8">run</tspan> <tspan fill="#22d3ee">vis_2f81c4</tspan> <tspan fill="#94a3b8">is</tspan> <tspan fill="#22c55e">completed</tspan></text>
-
-    <!-- summary -->
-    <text x="36" y="304" fill="#22c55e" font-weight="700">AI Visibility</text>
-    <text x="36" y="334"><tspan fill="#8a8a8a">Run ID    </tspan> <tspan fill="#22d3ee">vis_2f81c4</tspan></text>
-    <text x="36" y="360"><tspan fill="#8a8a8a">Status    </tspan> <tspan fill="#22c55e">completed</tspan></text>
-    <text x="36" y="386"><tspan fill="#8a8a8a">URL       </tspan> <tspan fill="#60a5fa">https://example.com</tspan></text>
-    <text x="36" y="412"><tspan fill="#8a8a8a">Target    </tspan> <tspan fill="#f5f3ef">Acme Outdoor</tspan></text>
-    <text x="36" y="438"><tspan fill="#8a8a8a">Platforms </tspan> <tspan fill="#f5f3ef">perplexity, openai, grok, gemini</tspan></text>
-    <text x="36" y="464"><tspan fill="#8a8a8a">Prompts   </tspan> <tspan fill="#f5f3ef">1</tspan></text>
-    <text x="36" y="490"><tspan fill="#8a8a8a">Probes    </tspan> <tspan fill="#f5f3ef">4</tspan></text>
-    <text x="36" y="516"><tspan fill="#8a8a8a">Settled credits </tspan> <tspan fill="#22c55e">11.00</tspan></text>
-
-    <!-- next -->
-    <text x="36" y="558" fill="#22c55e">Next</text>
-    <text x="36" y="584" fill="#a78bfa">  sleepwalker visibility status vis_2f81c4 --results</text>
-    <text x="36" y="610"><tspan fill="#22c55e">$</tspan> <tspan fill="#f5f3ef">▏</tspan></text>
+  <g font-size="14.5">
+    <text x="34" y="82" fill="#22c55e">$</text>
+    <text x="51.5" y="82" fill="#f5f3ef">sleepwalker visibility run https://example.com \</text>
+    <text x="69" y="105" fill="#f5f3ef">--brand "Acme Outdoor" --prompt "best waterproof hiking jacket" \</text>
+    <text x="69" y="128" fill="#f5f3ef">--platform perplexity,openai,grok --watch</text>
+    <text x="34" y="174" fill="#94a3b8">Visibility</text>
+    <text x="130.25" y="174" fill="#f5f3ef">run</text>
+    <text x="165.25" y="174" fill="#22d3ee">0b8f2d7e-5a41-4c39-9d62-3e7a1f5c8b20</text>
+    <text x="489" y="174" fill="#f5f3ef">is</text>
+    <text x="515.25" y="174" fill="#f59e0b">queued</text>
+    <text x="34" y="197" fill="#94a3b8">Visibility</text>
+    <text x="130.25" y="197" fill="#f5f3ef">run</text>
+    <text x="165.25" y="197" fill="#22d3ee">0b8f2d7e-5a41-4c39-9d62-3e7a1f5c8b20</text>
+    <text x="489" y="197" fill="#f5f3ef">is</text>
+    <text x="515.25" y="197" fill="#f59e0b">running</text>
+    <text x="34" y="220" fill="#94a3b8">Visibility</text>
+    <text x="130.25" y="220" fill="#f5f3ef">run</text>
+    <text x="165.25" y="220" fill="#22d3ee">0b8f2d7e-5a41-4c39-9d62-3e7a1f5c8b20</text>
+    <text x="489" y="220" fill="#f5f3ef">is</text>
+    <text x="515.25" y="220" fill="#22c55e">completed</text>
+    <text x="34" y="243" fill="#94a3b8">Type</text>
+    <text x="200.25" y="243" fill="#22c55e">AI Visibility</text>
+    <text x="34" y="266" fill="#94a3b8">Run ID</text>
+    <text x="200.25" y="266" fill="#22d3ee">0b8f2d7e-5a41-4c39-9d62-3e7a1f5c8b20</text>
+    <text x="34" y="289" fill="#94a3b8">Status</text>
+    <text x="200.25" y="289" fill="#22c55e">completed</text>
+    <text x="34" y="312" fill="#94a3b8">URL</text>
+    <text x="200.25" y="312" fill="#60a5fa">https://example.com</text>
+    <text x="34" y="335" fill="#94a3b8">Target</text>
+    <text x="200.25" y="335" fill="#f5f3ef">Acme Outdoor</text>
+    <text x="34" y="358" fill="#94a3b8">Probes</text>
+    <text x="200.25" y="358" fill="#f5f3ef">3</text>
+    <text x="34" y="381" fill="#94a3b8">Estimated credits</text>
+    <text x="200.25" y="381" fill="#60a5fa">8.00</text>
+    <text x="34" y="404" fill="#94a3b8">Reserved credits</text>
+    <text x="200.25" y="404" fill="#f59e0b">8.00</text>
+    <text x="34" y="427" fill="#94a3b8">Settled credits</text>
+    <text x="200.25" y="427" fill="#22c55e">8.00</text>
+    <text x="34" y="473" fill="#94a3b8">Mention rate</text>
+    <text x="156.5" y="473" fill="#22c55e">67% (2 of 3 answers)</text>
+    <text x="34" y="519" fill="#f5f3ef" font-weight="700">best waterproof hiking jacket</text>
+    <text x="51.5" y="542" fill="#22d3ee">1</text>
+    <text x="77.75" y="542" fill="#60a5fa">perplexity</text>
+    <text x="182.75" y="542" fill="#94a3b8">sonar</text>
+    <text x="287.75" y="542" fill="#22c55e">mentioned in the answer</text>
+    <text x="506.5" y="542" fill="#94a3b8">9 sources, your site is one of them</text>
+    <text x="51.5" y="565" fill="#22d3ee">2</text>
+    <text x="77.75" y="565" fill="#60a5fa">openai</text>
+    <text x="182.75" y="565" fill="#94a3b8">gpt-6-luna</text>
+    <text x="287.75" y="565" fill="#60a5fa">only in the sources</text>
+    <text x="506.5" y="565" fill="#94a3b8">6 sources, your site is one of them</text>
+    <text x="51.5" y="588" fill="#22d3ee">3</text>
+    <text x="77.75" y="588" fill="#60a5fa">grok</text>
+    <text x="182.75" y="588" fill="#94a3b8">grok-4.3</text>
+    <text x="287.75" y="588" fill="#94a3b8">not mentioned</text>
+    <text x="506.5" y="588" fill="#94a3b8">11 sources</text>
+    <text x="34" y="634" fill="#22c55e">Next</text>
+    <text x="51.5" y="657" fill="#a78bfa">sleepwalker visibility status '0b8f2d7e-5a41-4c39-9d62-3e7a1f5c8b20' --answer 1</text>
   </g>
 </svg>

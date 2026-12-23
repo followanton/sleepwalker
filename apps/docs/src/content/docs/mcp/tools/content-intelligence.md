@@ -1,110 +1,108 @@
 ---
 title: Content Intelligence tools
-description: Use MCP to discover trends, score content and queue Content Intelligence runs.
+description: Use MCP to discover trends, score a page and create Content Intelligence runs.
 ---
 
-Content Intelligence tools help agents evaluate a page against market context
-and return recommendations.
+Content Intelligence compares a page with current trends in its market and
+recommends what to change.
 
-Use one-off tools for an immediate answer. Use a saved run when the result
-should be stored and pollable.
+The two one-off tools answer at once and save nothing. Create a run when the
+server should keep the result.
 
 ## Tools
 
 | Tool | Purpose | Scope |
 |---|---|---|
-| `discover_sleepwalker_content_trends` | Find relevant content trends for a URL. | `content_intelligence:trends:discover` |
-| `score_sleepwalker_content` | Score a URL without saving a run. | `content_intelligence:content:score` |
-| `create_sleepwalker_content_run` | Queue a saved Content Intelligence run. | `content_intelligence:runs:create` |
-| `list_sleepwalker_content_runs` | List direct Content Intelligence runs. | `runs:read` |
-| `get_sleepwalker_content_run_status` | Poll one Content Intelligence run. | `runs:read` |
+| `discover_sleepwalker_content_trends` | Find the trends that matter for a page. | `content_intelligence:trends:discover` |
+| `score_sleepwalker_content` | Score a page without saving a run. | `content_intelligence:content:score` |
+| `create_sleepwalker_content_run` | Queue a run for a page, or run a saved test now. | `content_intelligence:runs:create` |
+| `list_sleepwalker_content_runs` | List the runs that were created for a page, newest first. | `runs:read` |
+| `get_sleepwalker_content_run_status` | Read the status of a run and, if you want, its result. | `runs:read` |
 
-These tools need `OPENAI_API_KEY` and `PERPLEXITY_API_KEY` on your instance.
+Runs need both `OPENAI_API_KEY` and `PERPLEXITY_API_KEY` on the server. Trend
+discovery needs only the Perplexity key, and scoring with your own trends only
+the OpenAI key.
 
 ## discover_sleepwalker_content_trends
 
-Use this when the user only wants market context.
+Use this when the user wants to know what the market is talking about.
 
 | Input | Type | Required | Notes |
 |---|---|---:|---|
-| `url` | string | Yes | Page URL. |
-| `extraction_mode` | string | No | Optional extraction profile. Omit it unless instructed otherwise. |
-| `language` | string | No | Defaults to `en`. Use `de` for German. |
-| `country` | string | No | Defaults to `US`. Use `DE` for Germany. |
+| `url` | string | Yes | Address of a public page. |
+| `language` | string | No | Language code such as `en` or `de`. Defaults to `en`. |
+| `country` | string | No | Two-letter country code such as `US` or `DE`. Defaults to `US`. |
+| `extraction_mode` | string | No | Leave it out. The server fetches the HTML once, whatever the value is. |
 
-The output includes compact industry, trend and citation data.
-
-Credits: 1 when it completes.
+The answer has the industry, up to five trends and their sources. It uses 1
+credit.
 
 ## score_sleepwalker_content
 
-Use this when the user wants a score, gaps and recommendations without a saved
-run.
+Use this when the user wants a score, the gaps and the top recommendations right
+away.
 
 | Input | Type | Required | Notes |
 |---|---|---:|---|
-| `url` | string | Yes | Page URL. |
-| `extraction_mode` | string | No | Optional extraction profile. Omit it unless instructed otherwise. |
-| `industry` | string | No | Optional industry label. |
-| `trends` | object[] | No | Optional trend set from trend discovery. |
-| `language` | string | No | Defaults to `en`. Use `de` for German. |
-| `country` | string | No | Defaults to `US`. Use `DE` for Germany. |
+| `url` | string | Yes | Address of a public page. |
+| `trends` | object[] | No | Up to five trends from `discover_sleepwalker_content_trends`. Without them, the server discovers trends first. |
+| `industry` | string | No | Name of the industry, for use with `trends`. |
+| `language` | string | No | Language code such as `en` or `de`. Defaults to `en`. |
+| `country` | string | No | Two-letter country code such as `US` or `DE`. Defaults to `US`. |
+| `extraction_mode` | string | No | Leave it out. The server fetches the HTML once, whatever the value is. |
 
-If the agent already called `discover_sleepwalker_content_trends`, it should
-pass the returned compact trends to `score_sleepwalker_content`.
+An agent that already has trends for the page should pass them on. The call is
+then faster and uses fewer credits:
 
-| Mode | Credits |
+| Call | Credits |
 |---|---:|
-| With supplied trends | 2 |
-| Without supplied trends | 3 |
+| With `trends` | 2 |
+| Without `trends` | 3 |
 
 ## create_sleepwalker_content_run
 
-Use this when the result should be saved and retrievable later.
+Use this when the server should keep the result, or when the user wants the full
+[depth](#depth).
 
 | Input | Type | Required | Notes |
 |---|---|---:|---|
-| `url` | string | Conditional | New direct URL run. Send exactly one of `url` or `test_id`. |
-| `test_id` | string | Conditional | Rerun an existing saved Content Intelligence test. |
+| `url` | string | Conditional | Page to analyze. Send either `url` or `test_id`. |
+| `test_id` | string | Conditional | Saved Content Intelligence test to run now. |
 | `analysis_depth` | string | No | `score` or `full`. Defaults to `full`. |
-| `language` | string | No | Output language of a direct URL run. Defaults to `en`. Use `de` for German. |
-| `country` | string | No | Market of a direct URL run. Defaults to `US`. Use `DE` for Germany. |
-| `idempotency_key` | string | No | Retry-safe key. |
+| `language` | string | No | Language code for a run with `url`. Defaults to `en`. |
+| `country` | string | No | Two-letter country code for a run with `url`. Defaults to `US`. |
+| `idempotency_key` | string | No | A name you choose for this request. A second call with the same key returns the first run instead of creating another one. |
 
-Use `url` when the user wants to analyze a new page. Use `test_id` only when
-the user asks to rerun an existing saved Content Intelligence test. Saved test
-reruns use the language and country stored on that test. Direct URL runs use
-the `language` and `country` sent to this tool.
-
-The create response includes a `next_action` field when the run is queued or
-running. Agents should follow that exact tool and arguments instead of creating
-a duplicate run. Direct URL runs normally poll
-`get_sleepwalker_content_run_status`. Saved test reruns can poll
-`get_sleepwalker_run_result`, because they reuse the console's result path.
+A run with `test_id` uses the language and country of the saved test, and its
+result is stored with the other runs of that test.
 
 ### Depth
 
 | Depth | Use when | Credits |
 |---|---|---:|
-| `score` | The user needs a score and recommendations. | 3 |
-| `full` | The user needs the complete Content Intelligence output. | 6 |
+| `score` | A score and recommendations are enough. | 3 |
+| `full` | The user also wants to know which AI prompts the page could answer, and what is missing for them. | 6 |
 
 ## Polling
 
-Use `get_sleepwalker_content_run_status` for direct URL runs. For saved test
-reruns, follow the `next_action` returned by `create_sleepwalker_content_run`.
-It can point to `get_sleepwalker_run_result`.
+The answer of `create_sleepwalker_content_run` has a run ID and a `next_action`
+with the exact tool and arguments for the next step. Read the status with
+`get_sleepwalker_content_run_status`, every 10 to 30 seconds:
 
 | Input | Type | Required | Notes |
 |---|---|---:|---|
-| `run_id` | string | Yes | Run returned by create. |
-| `include_result` | boolean | No | Defaults to false. |
+| `run_id` | string | Yes | ID from `create_sleepwalker_content_run`. |
+| `include_result` | boolean | No | Include the full result. Defaults to `false`. |
 
-Poll every 10 to 30 seconds.
+When the run is finished, `next_action` says how to read the full result:
 
-When a compact status response is complete, `next_action` points back to
-`get_sleepwalker_content_run_status` with `include_result: true`, so the client
-fetches the full Content Intelligence output only when needed.
+- A run for a page: the same tool with `include_result: true`.
+- A run of a saved test: `get_sleepwalker_run_result`.
+
+`list_sleepwalker_content_runs` finds earlier runs for pages. It takes a
+`status`, a `limit` (1 to 100, 20 by default) and `starting_after` for the next
+page. Runs of saved tests are not in this list. Use the [read
+tools](read-tools.md) for them.
 
 ## Example prompts
 
@@ -117,5 +115,5 @@ Discover trends for this page first, then score the page against those trends.
 ```
 
 ```text
-Create a full Content Intelligence run for this URL and poll until the result is ready.
+Create a full Content Intelligence run for this page and tell me when the result is ready.
 ```

@@ -1,4 +1,4 @@
-"""The full app end to end: engine, worker, scheduler, console, MCP server, Supabase and the CLI.
+"""The full app end to end: engine, worker, scheduler, MCP server, database, admin command and CLI.
 
 The tests run in this file's order against a running stack (README quickstart)
 and share one throwaway account. Endpoint, payload and field names come from
@@ -7,7 +7,9 @@ name the function that serves each one where it is not obvious.
 
 Provider calls: one prompt suggestion, one probe per selected platform for
 the API run, one Content Intelligence run at the score depth (two calls), and
-one probe each for the saved test, the MCP run and the CLI run.
+one probe each for the saved test, the MCP run and the CLI run. Without them
+(-m "stack and not providers") the tests are free and need only a provider key
+that looks like one, because no provider is called.
 """
 
 from __future__ import annotations
@@ -25,12 +27,9 @@ from typing import Any
 import anyio
 import httpx
 import pytest
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 
 from e2e_support import redaction
 from e2e_support.checks import (
-    assert_keys,
     assert_uuid,
     check_visibility_result,
     check_visibility_summary,
@@ -42,27 +41,17 @@ from e2e_support.local_mcp import ALL_TOOLS, VISIBILITY_TERMINAL, single_excepti
 from e2e_support.prereq import skip_or_fail
 from e2e_support.settings import CLI_ENTRY
 from e2e_support.stack import (
-    ACTION_SCOPES,
-    API_KEYS_PATH,
-    MCP_TOKENS_PATH,
-    READ_SCOPES,
+    SECRET,
     available_credits,
     bearer,
-    create_credential,
+    mcp_session,
     poll_run,
-    reachable,
-    revoke_credential,
-    supabase_headers,
     wait_until,
 )
 
 pytestmark = pytest.mark.stack
 
 CONTENT_TERMINAL = {"completed", "failed", "cancelled"}
-
-
-def _mcp_base(mcp_url: str) -> str:
-    return mcp_url[: -len("/mcp")] if mcp_url.endswith("/mcp") else mcp_url
 
 
 def _decimal_sum(values) -> Decimal:
@@ -78,11 +67,37 @@ def _default_price(models: dict[str, Any], platform: str) -> Decimal:
     raise AssertionError(f"{platform} has no default model in /v1/visibility/models")
 
 
-def _check_secret_equal(actual: Any, expected: str, what: str) -> None:
-    """Compare a secret without letting pytest print either value."""
+def _saved_test(settings, **fields: Any) -> dict[str, Any]:
+    """The body of a saved AI Visibility test that asks one question."""
 
-    if actual != expected:
-        pytest.fail(f"{what} does not match the expected value", pytrace=False)
+    return {
+        "name": "e2e saved test",
+        "url": settings.page_url,
+        "test_type": "ai_citations",
+        "brand_name": settings.brand,
+        "prompts": [settings.prompt],
+        "notify": False,
+        **fields,
+    }
+
+
+async def _call(session, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    result = await session.call_tool(tool, arguments)
+    assert not result.isError, f"{tool}: {redaction.mask(result.content)}"
+    return result.structuredContent
+
+
+async def _in_mcp_session(mcp_url: str, token: str, scenario) -> Any:
+    """Run a scenario in an MCP session and show its own failure, not the SDK's task group."""
+
+    try:
+        async with mcp_session(mcp_url, token) as session:
+            return await scenario(session)
+    except BaseExceptionGroup as group:
+        inner = single_exception(group)
+        if inner is None:
+            raise
+        raise inner from None
 
 
 # Health -------------------------------------------------------------------------
@@ -95,15 +110,11 @@ def test_engine_is_healthy(stack, engine):
 
 
 @pytest.mark.anyio
-async def test_mcp_server_is_healthy_and_lists_19_tools(stack, e2e_settings):
-    base = _mcp_base(stack.mcp_url)
-    ok, reason = reachable(f"{base}/health")
-    if not ok:
-        skip_or_fail(e2e_settings, f"the MCP server does not answer at {base}/health ({reason}); start it with --profile mcp")
+async def test_mcp_server_is_healthy_and_needs_a_token(stack, mcp_base):
     async with httpx.AsyncClient(timeout=30) as client:
-        health = (await client.get(f"{base}/health")).json()
+        health = (await client.get(f"{mcp_base}/health")).json()
         # mcp_server_cloud.py: root() lists the tools without a token.
-        root = (await client.get(f"{base}/", headers={"Accept": "application/json"})).json()
+        root = (await client.get(f"{mcp_base}/", headers={"Accept": "application/json"})).json()
         unauthenticated = await client.post(
             stack.mcp_url,
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -112,140 +123,134 @@ async def test_mcp_server_is_healthy_and_lists_19_tools(stack, e2e_settings):
     assert health == {"status": "healthy", "transport": "streamable_http"}
     assert root["service"] == "Sleepwalker MCP" and root["status"] == "operational"
     assert root["write_tools_enabled"] is True
-    assert len(root["tools"]) == 19 and set(root["tools"]) == ALL_TOOLS
+    assert sorted(root["tools"]) == sorted(ALL_TOOLS)
     # McpBearerAuthMiddleware: /mcp needs a bearer token.
     assert unauthenticated.status_code == 401
     assert "www-authenticate" in unauthenticated.headers
 
 
-def test_console_is_healthy_and_serves_its_runtime_config(stack, e2e_settings):
-    ok, reason = reachable(f"{stack.console_url}/healthz")
-    if not ok:
-        skip_or_fail(e2e_settings, f"the console does not answer at {stack.console_url}/healthz ({reason})")
-    with httpx.Client(base_url=stack.console_url, timeout=30) as client:
-        health = client.get("/healthz")
-        config_js = client.get("/config.js")
-        index = client.get("/")
-    assert health.status_code == 200 and health.text.strip() == "ok"
-    assert config_js.status_code == 200
-    assert config_js.headers.get("cache-control") == "no-store"
-
-    # apps/console/docker/entrypoint.sh writes: window.__SLEEPWALKER_CONFIG__ = {...};
-    match = re.fullmatch(r"\s*window\.__SLEEPWALKER_CONFIG__ = (\{.*\});\s*", config_js.text, re.DOTALL)
-    assert match, f"unexpected config.js: {redaction.mask(config_js.text)[:300]}"
-    config = json.loads(match.group(1))
-    assert_keys(config, ("supabaseUrl", "supabaseAnonKey", "engineApiUrl"), "config.js")
-    expected = stack.expected_console
-    assert config["supabaseUrl"] == expected.get("VITE_SUPABASE_URL", stack.supabase_url)
-    assert config["engineApiUrl"].rstrip("/") == expected.get("VITE_ENGINE_API_URL", stack.engine_url).rstrip("/")
-    _check_secret_equal(
-        config["supabaseAnonKey"], expected.get("VITE_SUPABASE_ANON_KEY", stack.anon_key), "config.js supabaseAnonKey"
-    )
-    if "VITE_MCP_SERVER_URL" in expected:
-        assert config.get("mcpServerUrl") == expected["VITE_MCP_SERVER_URL"]
-
-    # Only public values reach the browser.
-    for name, value in (
-        ("the service role key", stack.service_role_key),
-        ("the scheduler secret", stack.scheduler_secret),
-        *((f"provider key {key}", secret) for key, secret in e2e_settings.keys.items()),
-    ):
-        if value and value in config_js.text:
-            pytest.fail(f"config.js contains {name}", pytrace=False)
-
-    # The entrypoint puts the engine and Supabase origins into the content
-    # security policy of index.html, so the browser may reach them.
-    assert index.status_code == 200
-    connect_src = re.search(r"connect-src ([^;\"]+)", index.text)
-    assert connect_src, "index.html has no connect-src policy"
-    assert "__SLEEPWALKER_CONNECT_SRC__" not in connect_src.group(1)
-    origins = connect_src.group(1).split()
-    for url in (config["supabaseUrl"], config["engineApiUrl"]):
-        origin = "/".join(url.split("/")[:3])
-        assert origin in origins, f"{origin} is not in connect-src {origins}"
+# Accounts, API keys and MCP tokens ------------------------------------------------
 
 
-# Account, API key and MCP token ---------------------------------------------------
+def test_setup_creates_the_owner_once(engine, admin):
+    """The last step of the quickstart. An instance that is already set up stays as it is."""
+
+    if re.search(r"^Accounts\s+0$", admin.run("status"), re.MULTILINE):
+        first = SECRET.findall(admin.run("setup"))
+        keys = [secret for secret in first if secret.startswith("sw_api_live_")]
+        assert len(set(keys)) == 1 and len({*first} - {*keys}) == 1, "setup prints one API key and one MCP token"
+        usage = engine.json("GET", "/v1/usage", headers=bearer(keys[0]))
+        assert credit_amount(usage["credits"]["available_credit_units"], "available") == Decimal("1000000")
+
+    refused = admin.run("setup", expect=1)
+    assert "already set up" in refused
+    if SECRET.search(refused):
+        pytest.fail("setup on an existing instance printed a new key or token", pytrace=False)
 
 
-def test_new_account_gets_a_profile_and_the_signup_credit_grant(stack, engine, supabase, account):
-    # Row level security lets a signed-in user read only their own profile, and
-    # column grants keep the suspension fields private (the console names its
-    # columns, see DB_PROFILE_COLUMNS in apps/console/src/lib/supabase.ts).
-    user_headers = supabase_headers(stack.anon_key, account.access_token)
-    profiles = supabase.json(
-        "GET",
-        "/rest/v1/profiles",
-        params={"select": "id,email,notify_email,onboarding_version", "id": f"eq.{account.user_id}"},
-        headers=user_headers,
-    )
-    assert len(profiles) == 1, profiles
-    assert profiles[0]["id"] == account.user_id
-    assert profiles[0]["email"] == account.email and profiles[0]["notify_email"] is True
-    for select in ("*", "id,suspended_at", "suspended_reason"):
-        refused = supabase.request(
-            "GET",
-            "/rest/v1/profiles",
-            params={"select": select, "id": f"eq.{account.user_id}"},
-            headers=user_headers,
-            expect=(401, 403),
-        )
-        assert "permission denied" in refused.text, refused.text[:300]
+def test_an_account_gets_its_credits_a_key_and_a_token(engine, admin, account, api_key, mcp_token):
+    if not api_key.secret.startswith("sw_api_live_") or not mcp_token.secret.startswith("sw_mcp_live_"):
+        pytest.fail("a new key or token does not have the expected prefix", pytrace=False)
+    for kind, credential in (("keys", api_key), ("tokens", mcp_token)):
+        row = admin.row(kind, credential.name)
+        assert " active " in row and " everything " in row
+        # Lists show only the start of a key or token, never the whole value.
+        if credential.secret in row or credential.secret[:20] not in row:
+            pytest.fail(f"manage.py {kind} list does not show exactly the display prefix", pytrace=False)
 
-    # The grant comes from instance_settings.signup_credit_grant (handle_new_user ->
-    # grant_signup_credit_balance in the schema). Only the service role can read it.
-    grant = Decimal("1000000")
-    if stack.service_role_key:
-        rows = supabase.json(
-            "GET",
-            "/rest/v1/instance_settings",
-            params={"select": "signup_credit_grant"},
-            headers=supabase_headers(stack.service_role_key),
-        )
-        grant = credit_amount(rows[0]["signup_credit_grant"], "signup_credit_grant")
-    if grant <= 0:
-        pytest.skip("this instance gives new accounts no credits (signup_credit_grant is 0)")
-
-    # _get_usage_summary_for_user: a signed-in user's token works like an API key here.
-    usage = engine.json("GET", "/v1/usage", headers=bearer(account.access_token), params={"recent_limit": 20})
-    credits = usage["credits"]
-    assert credit_amount(credits["available_credit_units"], "available") == grant
-    assert credit_amount(credits["used_credit_units"], "used") == 0
-    signup_grants = [row for row in credits["active_grants"] if row["source"] == "signup"]
-    assert len(signup_grants) == 1, credits["active_grants"]
-    assert credit_amount(signup_grants[0]["credit_units"], "grant") == grant
-    ledger = [row for row in usage["recent_credit_ledger"] if row["action_name"] == "billing.credits.signup_grant"]
-    assert len(ledger) == 1, usage["recent_credit_ledger"]
-    assert ledger[0]["entry_type"] == "grant" and ledger[0]["status"] == "posted"
-
-
-def test_console_endpoints_create_an_api_key_and_an_mcp_token(stack, engine, account, api_key, mcp_token):
-    # create_api_key / create_mcp_token return the raw value once, plus the stored record.
-    if not api_key.secret.startswith("sw_api_live_"):
-        pytest.fail("the new API key does not start with sw_api_live_", pytrace=False)
-    if not mcp_token.secret.startswith("sw_mcp_live_"):
-        pytest.fail("the new MCP token does not start with sw_mcp_live_", pytrace=False)
-    assert_uuid(api_key.id, "API key id")
-    assert_uuid(mcp_token.id, "MCP token id")
-    assert api_key.record["status"] == "active" and mcp_token.record["status"] == "active"
-    assert sorted(api_key.record["scopes"]) == sorted(READ_SCOPES + ACTION_SCOPES)
-    assert sorted(mcp_token.record["scopes"]) == sorted(READ_SCOPES + ACTION_SCOPES)
-    # Only a display prefix is stored and listed, never the whole value.
-    _check_secret_equal(api_key.record["key_prefix"], api_key.secret[:20], "API key display prefix")
-    _check_secret_equal(mcp_token.record["token_prefix"], mcp_token.secret[:20], "MCP token display prefix")
-    assert "key_hash" not in api_key.record and "token_hash" not in mcp_token.record
-
-    keys = engine.json("GET", "/v1/api/keys", headers=bearer(account.access_token))["keys"]
-    tokens = engine.json("GET", "/v1/mcp/tokens", headers=bearer(account.access_token))["tokens"]
-    assert api_key.id in [row["id"] for row in keys]
-    assert mcp_token.id in [row["id"] for row in tokens]
-    listed = json.dumps(keys) + json.dumps(tokens)
-    if api_key.secret in listed or mcp_token.secret in listed:
-        pytest.fail("a list endpoint returned a whole API key or MCP token", pytrace=False)
-
-    # The key authenticates on its own; a signed-in session is no longer needed.
-    usage = engine.json("GET", "/v1/usage", headers=bearer(api_key.secret))
+    # _get_usage_summary_for_user
+    usage = engine.json("GET", "/v1/usage", headers=bearer(api_key.secret), params={"recent_limit": 20})
     assert usage["profile"]["user_id"] == account.user_id
+    credits = usage["credits"]
+    assert credit_amount(credits["available_credit_units"], "available") == account.credits
+    assert credit_amount(credits["used_credit_units"], "used") == 0
+    grants = [credit_amount(row["credit_units"], "grant") for row in credits["active_grants"]]
+    assert grants == [account.credits]
+    ledger = usage["recent_credit_ledger"]
+    assert [(row["entry_type"], row["status"]) for row in ledger] == [("grant", "posted")], ledger
+
+
+def test_only_api_keys_open_the_api_and_only_tokens_open_mcp(stack, engine, mcp_base, api_key, mcp_token):
+    engine.request("GET", "/v1/usage", expect=(401,))
+    engine.request("GET", "/v1/usage", headers=bearer(mcp_token.secret), expect=(401,))
+    with httpx.Client(timeout=30) as client:
+        refused = client.post(
+            stack.mcp_url,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={**bearer(api_key.secret), "Accept": "application/json, text/event-stream"},
+        )
+    assert refused.status_code == 401
+    # No web page may call the API unless its address is configured.
+    preflight = engine.request(
+        "OPTIONS", "/v1/tests", expect=(400, 405),
+        headers={"Origin": "https://pages.example.com", "Access-Control-Request-Method": "GET"},
+    )
+    assert "access-control-allow-origin" not in preflight.headers
+
+
+def test_the_credit_balance_is_a_spending_limit(engine, admin, e2e_settings):
+    account = admin.create_account(f"sleepwalker-e2e-{uuid.uuid4().hex[:16]}@example.com", "0")
+    key = admin.create_credential("keys", account, f"e2e key {uuid.uuid4().hex[:8]}")
+    page = {"headers": bearer(key.secret), "json": {"url": e2e_settings.page_url, "max_chars": 500}}
+
+    engine.request("POST", "/v1/pages/content/serialize", **page, expect=(402,))
+    # An administrator adds credits, and one serialization costs one credit.
+    admin.run("credits", "add", "1", "--account", account)
+    engine.request("POST", "/v1/pages/content/serialize", **page)
+    engine.request("POST", "/v1/pages/content/serialize", **page, expect=(402,))
+    assert available_credits(engine, key.secret) == 0
+
+    # Suspending the account stops its keys at once.
+    admin.run("accounts", "update", "--account", account, "--suspend")
+    engine.request("GET", "/v1/usage", headers=bearer(key.secret), expect=(403,))
+
+
+# Saved tests without running them ---------------------------------------------------
+
+
+def test_the_api_creates_changes_and_deletes_a_saved_test(engine, api_key, stack_platforms, e2e_settings):
+    headers = bearer(api_key.secret)
+    platform = stack_platforms[0]
+    created = engine.json(
+        "POST", "/v1/tests", headers=headers, json=_saved_test(e2e_settings, platforms=[platform]), expect=(201,)
+    )["test"]
+    path = f"/v1/tests/{assert_uuid(created['id'], 'saved test id')}"
+    assert created["schedule"] is None and created["platforms"] == [platform] and created["prompt_count"] == 1
+
+    refused = engine.request("PATCH", path, headers=headers, json={"schedule": "hourly"}, expect=(400,)).json()["detail"]
+    assert (refused["reason"], refused["field"]) == ("invalid_saved_test", "schedule")
+    engine.request("PATCH", path, headers=headers, json={"url": "http://127.0.0.1/"}, expect=(400,))
+    changed = engine.json("PATCH", path, headers=headers, json={"name": "e2e renamed", "tags": ["e2e"]})["test"]
+    assert changed["name"] == "e2e renamed" and changed["tags"] == ["e2e"] and changed["url"] == e2e_settings.page_url
+
+    listed = engine.json("GET", "/v1/tests", headers=headers, params={"limit": 1})
+    assert [test["id"] for test in listed["tests"]] == [created["id"]] and "prompts" not in listed["tests"][0]
+    assert engine.json("DELETE", path, headers=headers) == {"deleted": True, "test_id": created["id"]}
+    engine.request("GET", path, headers=headers, expect=(404,))
+
+
+@pytest.mark.anyio
+async def test_mcp_manages_saved_tests(stack, mcp_base, engine, api_key, mcp_token, stack_platforms, e2e_settings):
+    platform = stack_platforms[0]
+
+    async def scenario(session):
+        initialized = await session.initialize()
+        assert initialized.serverInfo.name == "Sleepwalker MCP"
+        tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+        assert set(tools) == ALL_TOOLS
+        assert tools["delete_sleepwalker_test"].annotations.destructiveHint is True
+
+        created = await _call(session, "create_sleepwalker_test", _saved_test(e2e_settings, platforms=[platform]))
+        test_id = assert_uuid(created["test"]["id"], "saved test id")
+        changed = await _call(session, "update_sleepwalker_test", {"test_id": test_id, "name": "e2e by an agent"})
+        assert changed["test"]["name"] == "e2e by an agent"
+        # The API shows what the agent made.
+        seen = engine.json("GET", f"/v1/tests/{test_id}", headers=bearer(api_key.secret))["test"]
+        assert seen["name"] == "e2e by an agent" and seen["platforms"] == [platform]
+        await _call(session, "delete_sleepwalker_test", {"test_id": test_id})
+        engine.request("GET", f"/v1/tests/{test_id}", headers=bearer(api_key.secret), expect=(404,))
+
+    await _in_mcp_session(stack.mcp_url, mcp_token.secret, scenario)
 
 
 # API with the API key -------------------------------------------------------------
@@ -261,7 +266,7 @@ def _assert_settled(billing: dict[str, Any], credits: str, what: str) -> None:
 
 
 @pytest.mark.providers
-def test_api_serializes_a_page_and_suggests_prompts(stack, engine, api_key, e2e_settings):
+def test_api_serializes_a_page(stack, engine, api_key, e2e_settings):
     s = e2e_settings
     headers = bearer(api_key.secret)
     before = available_credits(engine, api_key.secret)
@@ -277,7 +282,18 @@ def test_api_serializes_a_page_and_suggests_prompts(stack, engine, api_key, e2e_
         "POST", "/v1/pages/content/serialize", headers=headers, json={"url": "http://127.0.0.1/"}, expect=(400,)
     )
     assert "Unsafe or unsupported URL" in refused.text
+    # One settled credit; the refused private address cost nothing.
+    wait_until(
+        lambda: available_credits(engine, api_key.secret) == before - 1,
+        timeout=30, interval=3, what="the balance to drop by the settled credit",
+    )
 
+
+@pytest.mark.providers
+def test_api_suggests_prompts(stack, engine, api_key, openai_key, e2e_settings):
+    s = e2e_settings
+    headers = bearer(api_key.secret)
+    before = available_credits(engine, api_key.secret)
     suggestion = engine.json(
         "POST",
         "/v1/visibility/prompts/suggest",
@@ -289,10 +305,9 @@ def test_api_serializes_a_page_and_suggests_prompts(stack, engine, api_key, e2e_
     assert 1 <= len(suggestion["prompts"]) <= 5 and suggestion["prompt_count"] == len(suggestion["prompts"])
     assert all(isinstance(prompt, str) and prompt.strip() for prompt in suggestion["prompts"])
     _assert_settled(suggestion["billing"], "1.00", "prompt suggestion")
-    # Two settled credits; the refused private address cost nothing.
     wait_until(
-        lambda: available_credits(engine, api_key.secret) == before - 2,
-        timeout=30, interval=3, what="the balance to drop by the two settled credits",
+        lambda: available_credits(engine, api_key.secret) == before - 1,
+        timeout=30, interval=3, what="the balance to drop by the settled credit",
     )
 
 
@@ -362,7 +377,7 @@ def test_api_visibility_run_completes_and_spends_what_it_reports(
 
 
 @pytest.mark.providers
-def test_api_content_run_and_the_activity_list(stack, engine, api_key, stack_state, e2e_settings):
+def test_api_content_run_and_the_activity_list(stack, engine, api_key, openai_key, stack_state, e2e_settings):
     s = e2e_settings
     headers = bearer(api_key.secret)
     # create_content_intelligence_run -> _create_standalone_content_run_for_user.
@@ -410,39 +425,27 @@ def test_api_content_run_and_the_activity_list(stack, engine, api_key, stack_sta
 # Saved test and the scheduler ---------------------------------------------------------
 
 
+def test_the_scheduler_needs_its_secret(stack, engine, api_key):
+    # scheduler_tick: the x-scheduler-secret header must match SCHEDULER_SECRET.
+    engine.request("POST", "/v1/scheduler/tick", headers={"x-scheduler-secret": "not-the-secret"}, expect=(401,))
+    engine.request("POST", "/v1/scheduler/tick", headers=bearer(api_key.secret), expect=(401,))
+
+
 @pytest.mark.providers
-def test_a_saved_test_runs_on_a_scheduler_tick(stack, engine, supabase, account, api_key, stack_platforms, stack_state, e2e_settings):
+def test_a_saved_test_runs_on_a_scheduler_tick(stack, engine, api_key, stack_platforms, stack_state, e2e_settings):
     s = e2e_settings
     if not stack.scheduler_secret:
         skip_or_fail(s, "needs the scheduler secret: set SLEEPWALKER_E2E_SCHEDULER_SECRET or SLEEPWALKER_E2E_STACK_ENV_FILE")
     platform = stack_platforms[0]
-    # The console inserts saved tests straight into PostgREST as the user (App.vue handleFormSubmit).
-    rows = supabase.json(
-        "POST",
-        "/rest/v1/tests",
-        headers={**supabase_headers(stack.anon_key, account.access_token), "Prefer": "return=representation"},
-        json={
-            "user_id": account.user_id,
-            "name": "e2e saved test",
-            "url": s.page_url,
-            "extraction_mode": "ssr",
-            "schedule": "daily",
-            "status": "idle",
-            "test_type": "ai_citations",
-            "notify": False,
-            "brand_name": s.brand,
-            "prompts": [s.prompt],
-            "ai_platforms": platform,
-            "language": "en",
-            "country": "US",
-        },
-        expect=(201,),
-    )
-    test_id = assert_uuid(rows[0]["id"], "saved test id")
+    headers = bearer(api_key.secret)
+    created = engine.json(
+        "POST", "/v1/tests", headers=headers, expect=(201,),
+        json=_saved_test(s, platforms=[platform], schedule="daily"),
+    )["test"]
+    test_id = assert_uuid(created["id"], "saved test id")
+    assert created["schedule"] == "daily" and created["alert_threshold"] == 20
     stack_state["saved_test_id"] = test_id
 
-    # scheduler_tick: the x-scheduler-secret header must match SCHEDULER_SECRET.
-    engine.request("POST", "/v1/scheduler/tick", headers={"x-scheduler-secret": "not-the-secret"}, expect=(401,))
     # A new daily test with no last run is due (claim_due_scheduled_test); the
     # tick runs it before it answers.
     tick = engine.json(
@@ -457,8 +460,6 @@ def test_a_saved_test_runs_on_a_scheduler_tick(stack, engine, supabase, account,
     else:
         # The compose scheduler loop can claim the test first; its run still has to appear.
         print("The scheduler service ran the saved test before this tick did.")
-
-    headers = bearer(api_key.secret)
 
     def finished_test():
         test = engine.json("GET", f"/v1/tests/{test_id}", headers=headers)["test"]
@@ -475,10 +476,16 @@ def test_a_saved_test_runs_on_a_scheduler_tick(stack, engine, supabase, account,
     )
     matches = [match for match in reports["matches"] if match["test"]["id"] == test_id]
     assert len(matches) == 1, reports
-    runs = matches[0]["runs"]
+    page = engine.json("GET", f"/v1/tests/{test_id}/runs", headers=headers)
+    runs = page["runs"]
+    assert runs == matches[0]["runs"] and page["has_more"] is False
     assert len(runs) == 1 and runs[0]["status"] == "completed" and runs[0]["has_full_result"] is True
     assert runs[0]["test_id"] == test_id and runs[0]["platform_rates"].keys() == {platform}
     stack_state["saved_run_id"] = runs[0]["run_id"]
+
+    run = engine.json("GET", f"/v1/tests/{test_id}/runs/{runs[0]['run_id']}", headers=headers)["run"]
+    [answer] = run["ca_result"]["results"]
+    check_visibility_result(answer, prompt=s.prompt, platforms=[platform])
 
 
 # MCP over HTTP ------------------------------------------------------------------------
@@ -487,79 +494,62 @@ def test_a_saved_test_runs_on_a_scheduler_tick(stack, engine, supabase, account,
 @pytest.mark.providers
 @pytest.mark.anyio
 async def test_mcp_over_http_runs_a_visibility_run_the_api_can_see(
-    stack, engine, api_key, mcp_token, stack_platforms, stack_state, e2e_settings
+    stack, mcp_base, engine, api_key, mcp_token, stack_platforms, stack_state, e2e_settings
 ):
     s = e2e_settings
-    base = _mcp_base(stack.mcp_url)
-    ok, reason = reachable(f"{base}/health")
-    if not ok:
-        skip_or_fail(s, f"the MCP server does not answer at {base}/health ({reason}); start it with --profile mcp")
-    platform = stack_platforms[0]
 
-    async def scenario():
-        # The same client settings the SDK uses by default, plus the bearer token.
-        timeout = httpx.Timeout(60, read=300)
-        async with httpx.AsyncClient(
-            headers=bearer(mcp_token.secret), timeout=timeout, follow_redirects=True
-        ) as http:
-            async with streamable_http_client(stack.mcp_url, http_client=http) as (read, write, _session_id):
-                async with ClientSession(read, write) as session:
-                    initialized = await session.initialize()
-                    tools = (await session.list_tools()).tools
-                    created = await session.call_tool(
-                        "create_sleepwalker_visibility_run",
-                        {"url": s.page_url, "target_entity": s.brand, "prompts": [s.prompt], "platforms": [platform]},
-                    )
-                    assert not created.isError, redaction.mask(created.content)
-                    run_id = assert_uuid(created.structuredContent["visibility_run"]["run_id"], "run_id")
-                    deadline = time.monotonic() + s.run_timeout
-                    while True:
-                        status = await session.call_tool("get_sleepwalker_visibility_run_status", {"run_id": run_id})
-                        assert not status.isError, redaction.mask(status.content)
-                        if status.structuredContent["status"] in VISIBILITY_TERMINAL:
-                            break
-                        assert time.monotonic() < deadline, f"MCP run {run_id} did not finish"
-                        await anyio.sleep(5)
-                    listed = await session.call_tool("list_sleepwalker_visibility_runs", {"limit": 50})
-                    saved = None
-                    if stack_state.get("saved_test_id"):
-                        saved = await session.call_tool(
-                            "get_sleepwalker_test_results", {"test_id": stack_state["saved_test_id"]}
-                        )
-        return initialized, tools, created.structuredContent, status.structuredContent, listed, saved
+    async def scenario(session):
+        await session.initialize()
+        created = await _call(
+            session, "create_sleepwalker_visibility_run",
+            {"url": s.page_url, "target_entity": s.brand, "prompts": [s.prompt], "platforms": [stack_platforms[0]]},
+        )
+        run_id = assert_uuid(created["visibility_run"]["run_id"], "run_id")
+        assert created["next_action"]["tool"] == "get_sleepwalker_visibility_run_status"
+        deadline = time.monotonic() + s.run_timeout
+        while True:
+            final = await _call(session, "get_sleepwalker_visibility_run_status", {"run_id": run_id})
+            if final["status"] in VISIBILITY_TERMINAL:
+                break
+            assert time.monotonic() < deadline, f"MCP run {run_id} did not finish"
+            await anyio.sleep(5)
+        assert final["status"] == "completed", probe_problems(final.get("probes") or [])
+        assert final["source"] == "mcp"
 
-    try:
-        initialized, tools, created, final, listed, saved = await scenario()
-    except BaseExceptionGroup as group:
-        inner = single_exception(group)
-        if inner is None:
-            raise
-        raise inner from None
-
-    assert initialized.serverInfo.name == "Sleepwalker MCP"
-    names = [tool.name for tool in tools]
-    assert len(names) == 19 and set(names) == ALL_TOOLS, names
-    run_id = created["visibility_run"]["run_id"]
-    assert created["next_action"]["tool"] == "get_sleepwalker_visibility_run_status"
-    assert final["status"] == "completed", probe_problems(final.get("probes") or [])
-    assert final["source"] == "mcp"
-
-    assert not listed.isError
-    mcp_ids = [item["run_id"] for item in listed.structuredContent["runs"]]
-    assert run_id in mcp_ids
-    if stack_state.get("api_run_id"):
-        # Runs started through the API show up for MCP clients too.
-        assert stack_state["api_run_id"] in mcp_ids
-    if saved is not None:
-        # The saved test's scheduled run, read through MCP.
-        assert not saved.isError, redaction.mask(saved.content)
+        listed = await _call(session, "list_sleepwalker_visibility_runs", {"limit": 50})
+        ids = [item["run_id"] for item in listed["runs"]]
+        assert run_id in ids
+        if stack_state.get("api_run_id"):
+            # Runs started through the API show up for MCP clients too.
+            assert stack_state["api_run_id"] in ids
         if stack_state.get("saved_run_id"):
-            assert stack_state["saved_run_id"] in json.dumps(saved.structuredContent)
+            # The saved test's scheduled run, read through MCP.
+            saved = await _call(session, "get_sleepwalker_test_results", {"test_id": stack_state["saved_test_id"]})
+            assert stack_state["saved_run_id"] in json.dumps(saved)
+        return run_id
+
+    run_id = await _in_mcp_session(stack.mcp_url, mcp_token.secret, scenario)
 
     # Results stay connected: the run the agent started is in the API list.
     api_runs = engine.json("GET", "/v1/visibility/runs", headers=bearer(api_key.secret), params={"limit": 50})["runs"]
     by_id = {item["run_id"]: item for item in api_runs}
     assert run_id in by_id and by_id[run_id]["source"] == "mcp" and by_id[run_id]["status"] == "completed"
+
+
+@pytest.mark.providers
+def test_deleting_a_saved_test_deletes_its_runs(engine, api_key, stack_state, e2e_settings):
+    test_id = stack_state.get("saved_test_id")
+    if not test_id:
+        pytest.skip("needs the saved test of the scheduler check")
+    headers = bearer(api_key.secret)
+    run_path = f"/v1/tests/{test_id}/runs/{stack_state['saved_run_id']}"
+    engine.request("GET", run_path, headers=headers)
+    engine.request("DELETE", f"/v1/tests/{test_id}", headers=headers)
+    engine.request("GET", run_path, headers=headers, expect=(404,))
+    reports = engine.json("GET", "/v1/reports/by-url", headers=headers, params={"url": e2e_settings.page_url})
+    assert test_id not in [match["test"]["id"] for match in reports["matches"]]
+    activity = engine.json("GET", "/v1/activity", headers=headers, params={"limit": 100})["items"]
+    assert stack_state.get("saved_run_id") not in [item["run_id"] for item in activity]
 
 
 # The CLI ------------------------------------------------------------------------------
@@ -570,13 +560,13 @@ def _node_version(node: str) -> tuple[int, ...]:
     return tuple(int(part) for part in re.findall(r"\d+", output)[:3])
 
 
-@pytest.mark.cli
-@pytest.mark.providers
-def test_cli_doctor_and_a_watched_visibility_run(stack, engine, api_key, stack_platforms, e2e_settings, tmp_path):
-    s = e2e_settings
+@pytest.fixture
+def cli(stack, api_key, e2e_settings, tmp_path):
+    """Runs the CLI from packages/cli with --json and returns what it printed."""
+
     node = shutil.which("node")
-    if not node or _node_version(node) < (18, 17):
-        skip_or_fail(s, "the CLI test needs Node 18.17 or newer on PATH")
+    if not node or _node_version(node) < (20,):
+        skip_or_fail(e2e_settings, "the CLI tests need Node.js 20 or newer on PATH")
     home = tmp_path / "cli-home"
     home.mkdir()
     # The key reaches the CLI through its environment only. A private config
@@ -590,27 +580,38 @@ def test_cli_doctor_and_a_watched_visibility_run(stack, engine, api_key, stack_p
         "NO_COLOR": "1",
     }
 
-    def cli(*args: str, timeout: float) -> dict[str, Any]:
+    def run(*args: str, timeout: float = 60) -> dict[str, Any]:
         completed = subprocess.run(
             [node, str(CLI_ENTRY), *args, "--json"],
             capture_output=True, text=True, env=env, timeout=timeout, cwd=str(tmp_path),
         )
+        what = f"sleepwalker {' '.join(args[:2])}"
         if completed.returncode != 0:
             pytest.fail(
-                f"sleepwalker {args[0]} exited with {completed.returncode}: "
+                f"{what} exited with {completed.returncode}: "
                 f"{redaction.mask(completed.stderr)[-1500:]} {redaction.mask(completed.stdout)[-1500:]}",
                 pytrace=False,
             )
         try:
             return json.loads(completed.stdout)
         except ValueError:
-            pytest.fail(f"sleepwalker {args[0]} printed no JSON: {redaction.mask(completed.stdout)[:500]}", pytrace=False)
+            pytest.fail(f"{what} printed no JSON: {redaction.mask(completed.stdout)[:500]}", pytrace=False)
 
-    doctor = cli("doctor", timeout=60)
+    return run
+
+
+@pytest.mark.cli
+def test_cli_doctor(stack, cli):
+    doctor = cli("doctor")
     assert doctor["ready"] is True, doctor["checks"]
     assert doctor["api_base_url"] == stack.engine_url and doctor["api_key_source"] == "env"
     assert doctor["credits"]["available_credit_units"]
 
+
+@pytest.mark.cli
+@pytest.mark.providers
+def test_cli_watches_a_visibility_run(engine, api_key, cli, stack_platforms, e2e_settings):
+    s = e2e_settings
     run = cli(
         "visibility", "run", s.page_url,
         "--brand", s.brand,
@@ -629,31 +630,27 @@ def test_cli_doctor_and_a_watched_visibility_run(stack, engine, api_key, stack_p
 # Revocation -----------------------------------------------------------------------------
 
 
-@pytest.mark.anyio
-async def test_revoked_keys_and_tokens_stop_working(stack, engine, account, e2e_settings):
-    key = create_credential(engine, account, API_KEYS_PATH, "e2e revoked key", READ_SCOPES)
-    token = create_credential(engine, account, MCP_TOKENS_PATH, "e2e revoked token", READ_SCOPES)
+def test_revoked_keys_and_tokens_stop_working(stack, engine, admin, account, mcp_base):
+    key = admin.create_credential("keys", account.user_id, f"e2e key {uuid.uuid4().hex[:8]}", "--read-only")
+    token = admin.create_credential("tokens", account.user_id, f"e2e token {uuid.uuid4().hex[:8]}", "--read-only")
+
+    def ask_mcp() -> httpx.Response:
+        return httpx.post(
+            stack.mcp_url, timeout=30,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers={**bearer(token.secret), "Accept": "application/json, text/event-stream"},
+        )
+
     engine.request("GET", "/v1/usage", headers=bearer(key.secret))
+    # A read-only key cannot change anything.
+    engine.request("DELETE", f"/v1/tests/{uuid.uuid4()}", headers=bearer(key.secret), expect=(403,))
+    assert ask_mcp().status_code == 200
 
-    revoke_credential(engine, account, API_KEYS_PATH, key.id)
-    revoke_credential(engine, account, MCP_TOKENS_PATH, token.id)
+    admin.run("keys", "revoke", key.id)
+    admin.run("tokens", "revoke", token.id)
 
-    # validate_api_key: a revoked key gets 403 "API key has been revoked".
-    rejected = engine.request("GET", "/v1/usage", headers=bearer(key.secret), expect=(401, 403))
-    assert "revoked" in rejected.text
-    assert key.id not in [row["id"] for row in engine.json("GET", "/v1/api/keys", headers=bearer(account.access_token))["keys"]]
-    assert token.id not in [
-        row["id"] for row in engine.json("GET", "/v1/mcp/tokens", headers=bearer(account.access_token))["tokens"]
-    ]
-
-    base = _mcp_base(stack.mcp_url)
-    ok, _reason = reachable(f"{base}/health")
-    if ok:
-        # validate_mcp_token: a revoked token gets 401 "MCP token has been revoked".
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                stack.mcp_url,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-                headers={**bearer(token.secret), "Accept": "application/json, text/event-stream"},
-            )
-        assert response.status_code == 401 and "revoked" in response.text
+    # validate_api_key answers 403, validate_mcp_token 401.
+    assert "revoked" in engine.request("GET", "/v1/usage", headers=bearer(key.secret), expect=(403,)).text
+    refused = ask_mcp()
+    assert refused.status_code == 401 and "revoked" in refused.text
+    assert " revoked " in admin.row("keys", key.name) and " revoked " in admin.row("tokens", token.name)

@@ -1,106 +1,85 @@
 ---
 title: Status and result tools
-description: Poll MCP-created runs and fetch bounded result details.
+description: Use MCP to follow a run until it is finished and to read its results in small pieces.
 ---
 
-MCP action tools that create saved runs return a `run_id`.
-
-Follow the returned `next_action` when it is present. It points to the right
-tool for the run.
-
-## Status tools
+The tools that create runs return a `run_id` at once. The run itself goes on in
+the background. These tools follow it and read its results. All of them need the
+scope `runs:read`, and none uses credits.
 
 | Tool | Use it for |
 |---|---|
-| `get_sleepwalker_visibility_run_status` | Poll direct AI Visibility runs. |
-| `list_sleepwalker_visibility_runs` | List direct AI Visibility runs. |
-| `get_sleepwalker_content_run_status` | Poll direct Content Intelligence runs. |
-| `list_sleepwalker_content_runs` | List direct Content Intelligence runs. |
-| `get_sleepwalker_run_result` | Fetch saved console run details, including saved test Content Intelligence reruns. |
-| `get_sleepwalker_prompt_response` | Fetch one AI Visibility prompt response chunk. |
-
-Required scope:
-
-```text
-runs:read
-```
+| `get_sleepwalker_visibility_run_status` | The status and results of an AI Visibility run. |
+| `list_sleepwalker_visibility_runs` | Finding earlier AI Visibility runs. |
+| `get_sleepwalker_content_run_status` | The status and result of a Content Intelligence run. |
+| `list_sleepwalker_content_runs` | Finding earlier Content Intelligence runs. |
+| `get_sleepwalker_run_result` | The result of a run that belongs to a saved test. |
+| `get_sleepwalker_prompt_response` | One answer of an AI Visibility run. |
 
 ## Polling pattern
 
 ```text
-create run
-  -> store run_id
-  -> poll status every 10 to 30 seconds
-  -> stop when terminal
-  -> fetch heavier result details only if needed
+create the run
+  -> keep the run_id
+  -> read the status every 10 to 30 seconds
+  -> stop when the run is finished
+  -> read details only when the user needs them
 ```
 
-MCP create and status responses can include `next_action`. Treat it as the
-recommended next tool call for the current run state.
-
-`next_action.version` is `1`. The `next_action.type` values are:
+The answers of these tools can contain `next_action`, which names the next tool
+call:
 
 | Type | Meaning |
 |---|---|
-| `poll_status` | Poll the named status tool after the suggested delay. |
-| `fetch_result` | Fetch the full result only if the user needs detailed evidence. |
-| `explain_terminal_status` | Explain a failed or cancelled run before retrying. |
+| `poll_status` | The run is not finished. Call the named tool again after `poll_after_seconds`, until the status is one of `stop_when_status_in`. |
+| `fetch_result` | The run is finished. Call the named tool when the user needs the full result. |
+| `explain_terminal_status` | The run failed or was cancelled. Explain that to the user before you start another one. |
 
 ## Common statuses
 
 | Status | Meaning |
 |---|---|
-| `queued` | Accepted and waiting to start. |
+| `queued` | The run waits for the worker. |
+| `partially_queued` | The balance covered only some of the probes. The others were skipped. |
 | `running` | Work has started. |
-| `completed` | Work finished and result data is available. |
-| `failed` | Work could not complete. |
-| `cancelled` | Work did not run or was stopped. |
-| `partially_queued` | Some requested probes were queued and some were skipped. |
+| `completed` | The run is finished, and its results are available. |
+| `partially_completed` | The run is finished, but some probes failed or were cancelled. |
+| `failed` | The run ended without a result. |
+| `cancelled` | The run was stopped. |
 
 See [Enums](../../reference/enums.md) for every status value.
 
-MCP accepts common status wording such as `done`, `complete` and
-`in progress`, and maps it to the canonical status.
+When a run stays `queued`, the worker is probably not running. See
+[Troubleshooting](../reference/troubleshooting.md#a-run-stays-queued).
 
 ## Include flags
 
-Status and result tools return compact data by default.
+The status tools return compact answers unless you ask for more:
 
-| Tool | Flag | Use when |
+| Tool | Flag | Adds |
 |---|---|---|
-| `get_sleepwalker_visibility_run_status` | `include_probes` | You need the status of each probe. |
-| `get_sleepwalker_visibility_run_status` | `include_results` | You need the available probe results, with their citations and search traces. |
-| `get_sleepwalker_content_run_status` | `include_result` | You need the full Content Intelligence result. |
+| `get_sleepwalker_visibility_run_status` | `include_probes` | The status of each probe. On by default. |
+| `get_sleepwalker_visibility_run_status` | `include_results` | The answers, with their citations and search traces. |
+| `get_sleepwalker_content_run_status` | `include_result` | The full Content Intelligence result. |
 
-Use include flags on purpose. Large payloads are harder for MCP clients to
-handle.
+Large answers are hard to handle for many MCP clients, so set `include_results`
+and `include_result` only when the user needs the details.
 
-## Prompt response drilldown
+## Single answers
 
-For any AI Visibility run, saved test or direct, fetch individual prompt
-responses with `get_sleepwalker_prompt_response`.
-
-This is the preferred way to read a large run: one answer at a time instead of
-the full `include_results` payload. The response includes the model that
-answered, the full text (capped), the citations and the
-[search trace](../../workflows/ai-visibility.md#search-traces).
-
-| Input | Type | Notes |
-|---|---|---|
-| `run_id` | string | Required run ID. |
-| `result_index` | integer | Fetch by flattened result index, in the same order as the status `ca_result`. |
-| `platform` | string | Fetch by platform. Canonical values and common labels such as `ChatGPT` or `Grok` are accepted. |
-| `prompt_index` | integer | Fetch by prompt position. |
-| `max_chars` | integer | 1 to 25,000. |
-| `offset` | integer | Continue long text from an offset. |
-| `include_citations` | boolean | Defaults to true. When false, the citations and the pages in `search_trace` are left out, and only their counts are returned. |
+`get_sleepwalker_prompt_response` reads one answer of any AI Visibility run,
+from a saved test or created directly. For a large run, this works better than
+`include_results`. The answer has the text, the model that wrote it, its
+citations and its [search
+trace](../../workflows/ai-visibility.md#search-traces). See [Read
+tools](read-tools.md#get_sleepwalker_prompt_response) for the inputs.
 
 ## Example prompts
 
 ```text
-Poll this Sleepwalker run until it completes, then summarize the result.
+Check this Sleepwalker run until it is finished, then summarize the result.
 ```
 
 ```text
-Fetch the first prompt response with citations for this visibility run.
+Show me the first answer of this AI Visibility run, with its citations.
 ```

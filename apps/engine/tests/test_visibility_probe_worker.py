@@ -1,4 +1,5 @@
 import json
+import threading
 from urllib.error import HTTPError
 
 import pytest
@@ -58,6 +59,7 @@ def test_config_defaults_to_local_engine_and_loop_mode(monkeypatch):
     assert config.once is False
     assert config.worker_url == "http://localhost:8000/v1/internal/visibility/probes/process"
     assert config.content_worker_url == "http://localhost:8000/v1/internal/content-intelligence/runs/process"
+    assert (config.timeout_seconds, config.content_timeout_seconds) == (600, 600)
 
     monkeypatch.setenv("ENGINE_INTERNAL_BASE_URL", "http://engine:8000/")
     config = visibility_probe_worker.config_from_env([])
@@ -140,7 +142,7 @@ def test_config_from_env_parses_bounded_values(monkeypatch):
         assert visibility_probe_worker.config_from_env(['--once']).limit == boundary
 
 
-def test_run_worker_batch_posts_expected_payload(monkeypatch):
+def test_each_queue_posts_the_expected_payload(monkeypatch):
     captured = []
 
     def fake_urlopen(request, timeout):
@@ -192,7 +194,8 @@ def test_run_worker_batch_posts_expected_payload(monkeypatch):
         content_timeout_seconds=300,
     )
 
-    summary = visibility_probe_worker.run_worker_batch(config)
+    visibility = visibility_probe_worker.run_visibility_worker_batch(config)
+    content = visibility_probe_worker.run_content_worker_batch(config)
 
     assert captured == [
         {
@@ -226,12 +229,60 @@ def test_run_worker_batch_posts_expected_payload(monkeypatch):
             "method": "POST",
         },
     ]
-    assert summary["visibility"]["completed_probe_ids"] == ["probe-1"]
-    assert summary["visibility"]["refreshed_run_ids"] == ["run-1"]
-    assert summary["content_runs"]["completed_run_ids"] == ["ci-run-1"]
+    assert visibility["completed_probe_ids"] == ["probe-1"]
+    assert visibility["refreshed_run_ids"] == ["run-1"]
+    assert content["completed_run_ids"] == ["ci-run-1"]
 
 
-def test_run_worker_batch_raises_on_http_error(monkeypatch):
+@pytest.mark.parametrize("enabled", ["true", "false"])
+@pytest.mark.parametrize("failing", [None, "process", "content"])
+def test_one_round_works_on_both_queues_even_when_one_fails(monkeypatch, caplog, failing, enabled):
+    asked = []
+
+    def fake_urlopen(request, timeout):
+        queue = request.full_url.rsplit("/", 1)[1]
+        asked.append(queue)
+        if queue == failing:
+            raise TimeoutError("timed out")
+        return FakeResponse({"claimed_count": 1})
+
+    monkeypatch.setattr(visibility_probe_worker, "urlopen", fake_urlopen)
+    monkeypatch.setenv("VISIBILITY_WORKER_SECRET", WORKER_SECRET)
+    monkeypatch.setenv("VISIBILITY_WORKER_URL", "http://engine.test/process")
+    monkeypatch.setenv("CONTENT_RUN_WORKER_URL", "http://engine.test/content")
+    monkeypatch.setenv("CONTENT_RUN_WORKER_ENABLED", enabled)
+
+    expected = ["process", "content"] if enabled == "true" else ["process"]
+    assert visibility_probe_worker.main(["--once"]) == (1 if failing in expected else 0)
+    assert asked == expected
+    assert caplog.text.count("worker batch failed: worker endpoint request failed: timed out") == (failing in expected)
+
+
+def test_a_slow_queue_does_not_hold_up_the_other_one(monkeypatch):
+    content_rounds = threading.Event()
+    rounds = []
+
+    def fake_urlopen(request, timeout):
+        if request.full_url.endswith("/content"):
+            rounds.append(1)
+            if len(rounds) == 3:
+                content_rounds.set()
+            return FakeResponse({"claimed_count": 1})
+        # This batch takes longer than three rounds of the other queue.
+        assert content_rounds.wait(10)
+        raise SystemExit
+
+    monkeypatch.setattr(visibility_probe_worker, "urlopen", fake_urlopen)
+    monkeypatch.setattr(visibility_probe_worker.time, "sleep", lambda seconds: content_rounds.wait(0.01))
+    monkeypatch.setenv("VISIBILITY_WORKER_SECRET", WORKER_SECRET)
+    monkeypatch.setenv("VISIBILITY_WORKER_URL", "http://engine.test/process")
+    monkeypatch.setenv("CONTENT_RUN_WORKER_URL", "http://engine.test/content")
+
+    with pytest.raises(SystemExit):
+        visibility_probe_worker.main([])
+
+
+def test_an_http_error_names_the_status_and_the_answer(monkeypatch):
     def fake_urlopen(request, timeout):
         raise HTTPError(
             url=request.full_url,
@@ -256,7 +307,7 @@ def test_run_worker_batch_raises_on_http_error(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="worker endpoint failed with HTTP 401"):
-        visibility_probe_worker.run_worker_batch(config)
+        visibility_probe_worker.run_visibility_worker_batch(config)
 
 
 @pytest.mark.parametrize("value", ["", "   ", "verbose", "debug", "WARNING"])

@@ -5,7 +5,7 @@ import { createUser } from './helpers.mjs';
 export async function testWorkerRecovery(client, pg) {
   const user = await createUser(client), grant = randomUUID();
   await client.query(`INSERT INTO credit_grants(id,user_id,source,credit_units,remaining_credit_units)
-    VALUES ($1,$2,'system',100,100)`, [grant,user]);
+    VALUES ($1,$2,'admin',100,100)`, [grant,user]);
   for (const target of [3, 0]) {
     const id = randomUUID(), actionId = randomUUID();
     const action = { id: actionId, user_id: user, allowed: true, estimated_credits: 3, reason: 'allowed',
@@ -29,7 +29,8 @@ export async function testWorkerRecovery(client, pg) {
       owner = results.find(r => r.rows[0].claim.claimed_count === 1).rows[0].claim.worker_id;
     } finally { await second.end(); }
     await client.query(`UPDATE content_runs SET lease_expires_at=now()-interval '1 second' WHERE id=$1`, [id]);
-    assert.equal((await client.query(`SELECT claim_content_runs(1,'replacement',60) AS claim`)).rows[0].claim.claimed_count, 1);
+    const again = (await client.query(`SELECT claim_content_runs(1,'replacement',60) AS claim`)).rows[0].claim;
+    assert.deepEqual([again.claimed_count, again.runs[0].id, again.runs[0].attempt_count], [1, id, 2], 'Every claim is one attempt');
     const payload = { status: 'completed', completed_at: new Date().toISOString(), ca_result: { scores: { overall_score: 72 } },
       overall_score: 72, metadata: { credits_enforced: true, billing_status: 'pending', settlement_target_credits: target } };
     const finish = (worker, body = payload) => client.query(`SELECT complete_owned_content_run('content_runs',$1,$2,$3) AS updated`, [id,worker,body]);

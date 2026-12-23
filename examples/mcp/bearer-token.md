@@ -1,10 +1,18 @@
 # MCP bearer token setup
 
-For custom or local MCP clients, create an MCP bearer token on the **MCP**
-screen of your Sleepwalker console. The console shows the token once.
+Clients on your own computer, and your own programs, connect to the MCP server
+with an MCP token. `manage.py setup` prints the first one. This creates another
+one:
 
-MCP endpoint of a local instance (start the MCP server with
-`docker compose -f deploy/compose/docker-compose.yml --profile mcp up`):
+```bash
+docker compose -f deploy/compose/docker-compose.yml exec engine \
+  python manage.py tokens create --name "Claude Desktop"
+```
+
+The token is shown once. Add `--read-only` for a client that should not start or
+change anything.
+
+MCP endpoint of a server on your own computer:
 
 ```text
 http://localhost:8002/mcp
@@ -16,9 +24,8 @@ Authorization header:
 Authorization: Bearer $SLEEPWALKER_MCP_TOKEN
 ```
 
-Keep bearer tokens private. Do not commit them to source control.
-
-Example MCP client configuration with the `mcp-remote` proxy:
+Clients that support Streamable HTTP, such as Claude Code and Cursor, need only
+these two. Claude Desktop connects through the `mcp-remote` program:
 
 ```json
 {
@@ -42,8 +49,7 @@ Example MCP client configuration with the `mcp-remote` proxy:
 }
 ```
 
-Use your MCP server's HTTPS address instead when it does not run on your
-machine. Prefer environment variables or a local secret store to a token in a
-shared configuration file.
+Use the HTTPS address of your MCP server when it does not run on your computer.
+Keep tokens out of source control and shared configuration files.
 
 Details: `apps/docs/src/content/docs/mcp/setup.md`.

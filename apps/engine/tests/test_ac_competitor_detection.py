@@ -5,7 +5,6 @@ Tests the _is_whole_word_match and _detect_competitors_in_result functions
 to ensure proper word boundary matching and avoid false positives.
 """
 
-import pytest
 from sleepwalker.ac_query import _is_whole_word_match, _detect_competitors_in_result
 
 

@@ -1,36 +1,18 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { asRole, createUser } from './helpers.mjs';
+import { createSavedTest, createUser, creditBalance, startScheduledTest } from './helpers.mjs';
 
 export async function testScheduler(admin, pg) {
   const user = await createUser(admin), other = await createUser(admin);
-  await admin.query("INSERT INTO credit_grants(user_id,source,credit_units,remaining_credit_units) VALUES ($1,'system',20,20)", [user]);
+  await admin.query("INSERT INTO credit_grants(user_id,source,credit_units,remaining_credit_units) VALUES ($1,'admin',20,20)", [user]);
   const balance = async () => Number((await admin.query('SELECT sum(remaining_credit_units) AS n FROM credit_grants WHERE user_id=$1', [user])).rows[0].n);
-  const seed = async () => {
-    const id = randomUUID();
-    await admin.query(`INSERT INTO tests(id,user_id,name,url,test_type,schedule,status)
-      VALUES ($1,$2,'Scheduled test','https://example.test','content_intelligence','daily','idle')`, [id,user]);
-    return id;
-  };
+  const seed = () => createSavedTest(admin, user, { schedule: 'daily' });
   const a = pg.getPgClient(), b = pg.getPgClient();
   await a.connect();
   try {
     await b.connect();
-    await a.query('SET ROLE service_role');
-    await b.query('SET ROLE service_role');
     const claim = async client => (await client.query('SELECT claim_due_scheduled_test() AS result')).rows[0].result;
     const finish = async (row, reason = 'skipped') => a.query('SELECT finish_scheduled_test_claim($1,$2,$3)', [row.id,row._schedule_claim,reason]);
-    const start = async (row, owner = user) => {
-      const actionId = randomUUID();
-      const action = { id: actionId, user_id: owner, source: 'scheduler', actor_type: 'scheduler', actor_id: row.id,
-        action_name: 'content_intelligence.runs.create', allowed: true, estimated_credits: 3,
-        resource_type: 'one_off_action', resource_id: actionId, requested_work: { test_id: row.id } };
-      const usage = { id: randomUUID(), user_id: owner, action_decision_id: actionId, source: 'scheduler',
-        actor_type: 'scheduler', action_name: action.action_name, resource_type: 'one_off_action', resource_id: actionId,
-        credit_units: 3, event_type: 'reservation', status: 'reserved' };
-      await a.query('SELECT start_scheduled_test_claim($1,$2,$3,$4)', [row.id,row._schedule_claim,action,usage]);
-      return actionId;
-    };
+    const start = (row, owner = user) => startScheduledTest(a, row, { userId: owner });
 
     const id = await seed();
     const competing = await Promise.all([claim(a), claim(b)]);
@@ -41,7 +23,7 @@ export async function testScheduler(admin, pg) {
     assert.equal(await balance(), 20);
     const actionId = await start(owned);
     assert.equal(await balance(), 17);
-    await assert.rejects(admin.query('DELETE FROM tests WHERE id=$1', [id]), /active scheduled run/);
+    await assert.rejects(admin.query('DELETE FROM tests WHERE id=$1', [id]), /This test is running/);
     await assert.rejects(start(owned), /claim is not available/);
     assert.equal(await balance(), 17, 'Retrying start cannot reserve twice');
     // Simulate an interrupted request after the reservation commit.
@@ -110,7 +92,7 @@ export async function testScheduler(admin, pg) {
     assert.equal(deleting.id, deletingId);
     await start(deleting);
     await finish(deleting, 'interrupted');
-    await asRole(admin, 'supabase_auth_admin', () => admin.query('DELETE FROM auth.users WHERE id=$1', [user]));
+    await admin.query('DELETE FROM profiles WHERE id=$1', [user]);
     assert.equal((await admin.query('SELECT count(*) FROM scheduled_test_claims WHERE user_id=$1', [user])).rows[0].count, '0');
     assert.equal((await admin.query('SELECT count(*) FROM profiles WHERE id=$1', [user])).rows[0].count, '0');
     console.log('PASS: shared schedule claim, fair skips, held paid work, owned reservation, atomic result/settlement/summary, replay, account deletion');
@@ -118,4 +100,69 @@ export async function testScheduler(admin, pg) {
     await a.end();
     await b.end();
   }
+}
+
+// An engine that stops in the middle of a scheduled run leaves its claim behind. After six
+// hours the run is recorded as failed, its credits go back and the test is due again as usual.
+export async function testInterruptedSchedules(client) {
+  await client.query('DELETE FROM profiles');
+  const user = await createUser(client, { credits: 20 });
+  const claimNext = async () => (await client.query('SELECT claim_due_scheduled_test() AS result')).rows[0].result;
+  const close = async (...after) => (await client.query(
+    `SELECT close_interrupted_scheduled_tests(${after.length ? '$1' : ''}) AS n`, after)).rows[0].n;
+  const begin = async (hours, { billed = true, state = 'executing' } = {}) => {
+    const id = await createSavedTest(client, user, { schedule: 'daily', url: `https://example.test/${hours}` });
+    const claim = await claimNext();
+    assert.equal(claim.id, id);
+    const actionId = state !== 'claimed' && billed ? await startScheduledTest(client, claim) : null;
+    await client.query(`UPDATE scheduled_test_claims SET state = $2, claimed_at = date_trunc('second', now() - make_interval(hours => $3))
+      WHERE test_id = $1`, [id, state, hours]);
+    return { id, actionId, token: claim._schedule_claim };
+  };
+  const lost = await begin(7), held = await begin(8, { state: 'held' });
+  const unbilled = await begin(9, { billed: false }), recent = await begin(5);
+  assert.equal(await creditBalance(client, user), 11);
+
+  assert.equal(await close(), 3, 'Only runs that started more than six hours ago are closed');
+  assert.equal(await close(), 0);
+  await client.query('SELECT reconcile_credit_settlements(20)');
+  assert.equal(await creditBalance(client, user), 17, 'The credits of both billed runs are back, exactly');
+  for (const { id, actionId, token } of [lost, held, unbilled]) {
+    const { rows: [run] } = await client.query(`SELECT r.id, r.status, r.explanation, r.url = t.url AS same_url,
+        r.created_at = c.claimed_at AS same_start, t.status AS test_status, t.last_run = c.claimed_at AS counted, c.state
+      FROM runs r JOIN tests t ON t.id = r.test_id JOIN scheduled_test_claims c ON c.test_id = t.id WHERE t.id = $1`, [id]);
+    assert.match(run.explanation, /was interrupted before it finished/);
+    assert.deepEqual({ ...run, explanation: null }, { id: token, status: 'fail', explanation: null, same_url: true,
+      same_start: true, test_status: 'fail', counted: true, state: 'completed' });
+    if (actionId) {
+      assert.deepEqual((await client.query(`SELECT l.status AS ledger, u.status AS usage FROM credit_ledger l
+        JOIN usage_events u ON u.id = l.usage_event_id WHERE l.action_decision_id = $1`, [actionId])).rows,
+      [{ ledger: 'released', usage: 'released' }]);
+    }
+  }
+  assert.equal((await client.query('SELECT state FROM scheduled_test_claims WHERE test_id = $1', [recent.id])).rows[0].state, 'executing');
+
+  // The first engine was only slow and delivers its result after all.
+  const late = (await client.query(`SELECT complete_scheduled_test_claim($1, $2, $3, NULL, 3) AS result`,
+    [lost.id, lost.token, { status: 'good', url: 'https://example.test/7' }])).rows[0].result;
+  assert.deepEqual(late, { already_completed: true });
+  await client.query('SELECT reconcile_credit_settlements(20)');
+  assert.equal(await creditBalance(client, user), 17);
+  assert.equal((await client.query('SELECT count(*)::int AS n FROM runs WHERE test_id = $1', [lost.id])).rows[0].n, 1);
+
+  assert.equal(await claimNext(), null, 'An interrupted run is not repeated at once');
+  await client.query(`UPDATE tests SET last_run = now() - interval '25 hours' WHERE id = $1`, [lost.id]);
+  const next = await claimNext();
+  assert.equal(next.id, lost.id, 'It runs again at its next turn');
+  assert.notEqual(next._schedule_claim, lost.token);
+  assert.equal(await close('30 minutes'), 1, 'The waiting time can be given');
+
+  await client.query('DELETE FROM profiles');
+  const many = await createUser(client);
+  await client.query(`WITH added AS (INSERT INTO tests (user_id, name, url, test_type, schedule)
+      SELECT $1, 'Test ' || n, 'https://example.test', 'ai_citations', 'daily' FROM generate_series(1, 25) n RETURNING *)
+    INSERT INTO scheduled_test_claims (test_id, user_id, claim_token, state, test_snapshot, claimed_at)
+    SELECT id, user_id, gen_random_uuid(), 'executing', to_jsonb(added), now() - interval '1 day' FROM added`, [many]);
+  assert.deepEqual([await close(), await close(), await close()], [20, 5, 0], 'A long list is closed in steps');
+  console.log('PASS: interrupted scheduled runs are recorded as failed once, with exact credits, and run again at their next turn');
 }

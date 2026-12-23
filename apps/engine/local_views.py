@@ -413,10 +413,14 @@ def _mcp_competitor_mentions(results: List[Dict[str, Any]], competitors: List[st
 
 
 def _mcp_platform_rates(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    """The mention rate of each platform that answered. One that only failed has none."""
+
     rates: Dict[str, int] = {}
     for platform in sorted({_mcp_text(item.get("platform") or "unknown") for item in results}):
         platform_results = [item for item in results if _mcp_text(item.get("platform") or "unknown") == platform]
-        rates[platform] = int(_ac_summary_with_rollup(platform_results).get("mention_rate") or 0)
+        summary = _ac_summary_with_rollup(platform_results)
+        if summary.get("total_prompts"):
+            rates[platform] = int(summary.get("mention_rate") or 0)
     return rates
 
 
@@ -472,6 +476,9 @@ def _mcp_ac_summary_values(run: Dict[str, Any], test: Optional[Dict[str, Any]] =
     ca_result = _mcp_dict(run.get("ca_result"))
     results = [item for item in (ca_result.get("results") or []) if isinstance(item, dict)]
     summary = _ac_summary_with_rollup(results) if results else _mcp_dict(ca_result.get("summary"))
+    if summary.get("errored_count") and not summary.get("total_prompts"):
+        # Every question failed, so nothing was measured: no rate, instead of 0%.
+        summary = {**summary, "mention_rate": None}
     derived_score, derived_band = _derive_ac_rollup(ca_result)
     overall_score = run.get("overall_score") if run.get("overall_score") is not None else derived_score
     overall_band = run.get("overall_band") or derived_band
@@ -542,7 +549,8 @@ def _build_mcp_run_summary(run: Dict[str, Any], test: Dict[str, Any], previous_r
                         reasons.append(f"{platform} visibility recovered from 0")
         if delta is not None and abs(delta) >= 10:
             reasons.append(f"mention rate changed by {delta:+d} points")
-        if previous and current.get("top_competitor") != previous.get("top_competitor"):
+        # No delta: this is the first run, or one of the two runs got no answers.
+        if delta is not None and current.get("top_competitor") != previous.get("top_competitor"):
             reasons.append("top competitor changed")
         attempted = int(current.get("attempted_count") or 0)
         errored = int(current.get("errored_count") or 0)
@@ -566,16 +574,18 @@ def _build_mcp_run_summary(run: Dict[str, Any], test: Dict[str, Any], previous_r
         delta = _mcp_score_delta(current.get("overall_score"), previous.get("overall_score"))
         if delta is not None and abs(delta) >= 10:
             reasons.append(f"overall score changed by {delta:+d} points")
-        if previous and current.get("overall_band") != previous.get("overall_band"):
+        # No delta: this is the first run, or one of the two runs got no score.
+        band_changed = delta is not None and current.get("overall_band") != previous.get("overall_band")
+        if band_changed:
             reasons.append("overall band changed")
-        if int(current.get("new_meaningful_trends_count") or 0) > 0:
+        if delta is not None and int(current.get("new_meaningful_trends_count") or 0) > 0:
             reasons.append("new meaningful trends detected")
         if _mcp_text(current.get("overall_band")).lower() in {"weak", "critical", "poor"}:
             reasons.append("overall band needs attention")
         base.update(current)
         base.update({
             "delta_overall_score": delta,
-            "band_changed": bool(previous and current.get("overall_band") != previous.get("overall_band")),
+            "band_changed": band_changed,
         })
 
     base["meaningful_change"] = bool(reasons)
@@ -1215,17 +1225,12 @@ def _content_run_status_response(
 
 
 def _format_ci_explanation(
-    overall_band: Optional[str],
+    overall_band: str,
     overall_score: Optional[int],
     ca_result: Optional[Dict[str, Any]] = None,
     previous_score: Optional[int] = None,
 ) -> str:
     """Return a user-facing Content Intelligence explanation."""
-    if not overall_band:
-        if overall_score is not None:
-            return "Content Intelligence analysis completed."
-        return "Analysis completed. Score unavailable."
-
     label = overall_band.replace("_", " ").title()
     if previous_score is not None and overall_score is not None:
         if overall_score > previous_score:

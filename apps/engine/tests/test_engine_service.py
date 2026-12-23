@@ -2,12 +2,16 @@ from fastapi.testclient import TestClient
 from decimal import Decimal
 from datetime import datetime, timezone
 from types import SimpleNamespace
-import json
 import re
-import hashlib
+import uuid
+from unittest.mock import Mock
+
 import pytest
 
 import engine_service
+from api_security import generate_api_key, hash_api_key
+from database import DatabaseUnavailable
+from tests.fake_database import FakeCall, FakeDatabase, FakeQuery
 
 
 def _normalize_public_test_url(url):
@@ -30,304 +34,27 @@ def credits_not_enforced(monkeypatch):
     monkeypatch.setattr(engine_service, "ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT", False, raising=False)
 
 
-class _FakeResponse:
-    def __init__(self, data=None):
-        self.data = data
+def _as_user(monkeypatch, user_id):
+    """Every request comes with a working API key of this account.
+
+    The checks of the keys themselves are covered by the tests that send a real one.
+    """
+
+    monkeypatch.setattr(engine_service, "_require_public_api_auth", lambda request, **_scopes: {
+        "user_id": user_id, "api_key_id": "api-key-1", "actor_type": "api_key",
+    })
 
 
-class _FakeTable:
-    def __init__(self, client, name):
-        self.client = client
-        self.name = name
-        self._op = None
-        self._payload = None
-        self._filters = {}
-        self._not_null_fields = set()
-        self._neq_filters = {}
-        self._or_filter = None
-        self._order_key = None
-        self._order_desc = False
-        self._limit = None
-        self._gte_filters = {}
-        self._single = False
-        self._range = None
+class _FakeDatabase:
+    """The tables most engine tests need, over the in-memory queries of fake_database.py."""
 
-    def select(self, _fields):
-        self._op = "select"
-        return self
-
-    @property
-    def not_(self):
-        return _FakeNegatedFilter(self)
-
-    def eq(self, key, value):
-        self._filters[key] = value
-        return self
-
-    def neq(self, key, value):
-        self._neq_filters[key] = value
-        return self
-
-    def or_(self, filters):
-        self._or_filter = filters
-        return self
-
-    def gte(self, key, value):
-        self._gte_filters[key] = value
-        return self
-
-    def in_(self, key, values):
-        self._filters[key] = set(values)
-        return self
-
-    def order(self, key, desc=False):
-        self._order_key = key
-        self._order_desc = desc
-        return self
-
-    def limit(self, value):
-        self._limit = value
-        return self
-
-    def range(self, start, end):
-        self._range = (start, end)
-        return self
-
-    def single(self):
-        self._single = True
-        return self
-
-    def insert(self, payload):
-        self._op = "insert"
-        self._payload = payload
-        return self
-
-    def update(self, payload):
-        self._op = "update"
-        self._payload = payload
-        return self
-
-    def execute(self):
-        if self.name == "tests" and self._op == "select":
-            rows = []
-            for row in self.client.tests.values():
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items()):
-                    rows.append(dict(row))
-            if self._order_key:
-                rows.sort(key=lambda row: row.get(self._order_key) or "", reverse=self._order_desc)
-            if self._limit is not None:
-                rows = rows[: self._limit]
-            if self._single:
-                return _FakeResponse(rows[0] if rows else None)
-            return _FakeResponse(rows)
-
-        if self.name == "tests" and self._op == "update":
-            for test_id, row in self.client.tests.items():
-                if all(row.get(key) == value for key, value in self._filters.items()):
-                    updated = dict(row)
-                    updated.update(self._payload)
-                    self.client.tests[test_id] = updated
-                    return _FakeResponse(dict(updated))
-            return _FakeResponse(None)
-
-        if self.name == "runs" and self._op == "select":
-            rows = [dict(row) for row in self.client.runs]
-            rows = [
-                row for row in rows
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items())
-            ]
-            rows = [
-                row for row in rows
-                if all((row.get(key) or "") >= value for key, value in self._gte_filters.items())
-            ]
-            for field in self._not_null_fields:
-                rows = [row for row in rows if row.get(field) is not None]
-            if self._order_key:
-                rows.sort(key=lambda row: row.get(self._order_key) or "", reverse=self._order_desc)
-            if self._limit is not None:
-                rows = rows[: self._limit]
-            return _FakeResponse(rows)
-
-        if self.name == "runs" and self._op == "insert":
-            row = dict(self._payload)
-            self.client.run_inserts.append(row)
-            self.client.runs.append(row)
-            return _FakeResponse(row)
-
-        if self.name == "runs" and self._op == "update":
-            updated_rows = []
-            for idx, row in enumerate(self.client.runs):
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items()):
-                    updated = dict(row)
-                    updated.update(self._payload)
-                    self.client.runs[idx] = updated
-                    updated_rows.append(dict(updated))
-            return _FakeResponse(updated_rows)
-
-        if self.name == "visibility_probes" and self._op == "select":
-            rows = [dict(row) for row in self.client.visibility_probes]
-            rows = [
-                row
-                for row in rows
-                if all(
-                    (row.get(key) in value)
-                    if isinstance(value, set)
-                    else (row.get(key) == value)
-                    for key, value in self._filters.items()
-                )
-            ]
-            rows = [
-                row
-                for row in rows
-                if all(
-                    (row.get(key) or "") >= value
-                    for key, value in self._gte_filters.items()
-                )
-            ]
-            if self._order_key:
-                rows.sort(
-                    key=lambda row: row.get(self._order_key) or "",
-                    reverse=self._order_desc,
-                )
-            if self._range is not None:
-                start, end = self._range
-                rows = rows[start : end + 1]
-            elif self._limit is not None:
-                rows = rows[: self._limit]
-            return _FakeResponse(rows)
-
-        if self.name == "profiles" and self._op == "select":
-            rows = [dict(row) for row in self.client.profiles.values()]
-            rows = [
-                row for row in rows
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items())
-            ]
-            rows = [
-                row for row in rows
-                if all((row.get(key) or "") >= value for key, value in self._gte_filters.items())
-            ]
-            for field in self._not_null_fields:
-                rows = [row for row in rows if row.get(field) is not None]
-            if self._limit is not None:
-                rows = rows[: self._limit]
-            if len(rows) == 1:
-                return _FakeResponse(rows[0])
-            return _FakeResponse(rows)
-
-        if self.name == "security_events" and self._op == "insert":
-            row = dict(self._payload)
-            self.client.security_events.append(row)
-            return _FakeResponse(row)
-
-        if self.name == "mcp_tokens" and self._op == "select":
-            rows = [dict(row) for row in self.client.mcp_tokens]
-            rows = [
-                row for row in rows
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items())
-            ]
-            if self._order_key:
-                rows.sort(key=lambda row: row.get(self._order_key) or "", reverse=self._order_desc)
-            return _FakeResponse(rows[: self._limit] if self._limit is not None else rows)
-
-        if self.name == "mcp_tokens" and self._op == "insert":
-            row = {"id": f"mcp-token-{len(self.client.mcp_tokens) + 1}", "status": "active", "created_at": "2026-05-23T21:30:00+00:00", **dict(self._payload)}
-            self.client.mcp_tokens.append(row)
-            return _FakeResponse([dict(row)])
-
-        if self.name == "mcp_tokens" and self._op == "update":
-            updated_rows = []
-            for idx, row in enumerate(self.client.mcp_tokens):
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items()):
-                    updated = dict(row)
-                    updated.update(self._payload)
-                    self.client.mcp_tokens[idx] = updated
-                    updated_rows.append(dict(updated))
-            return _FakeResponse(updated_rows)
-
-        if self.name == "api_keys" and self._op == "select":
-            rows = [dict(row) for row in self.client.api_keys]
-            rows = [
-                row for row in rows
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items())
-            ]
-            if self._order_key:
-                rows.sort(key=lambda row: row.get(self._order_key) or "", reverse=self._order_desc)
-            return _FakeResponse(rows[: self._limit] if self._limit is not None else rows)
-
-        if self.name == "api_keys" and self._op == "insert":
-            row = {"id": f"api-key-{len(self.client.api_keys) + 1}", "status": "active", "created_at": "2026-06-07T16:50:00+00:00", **dict(self._payload)}
-            self.client.api_keys.append(row)
-            return _FakeResponse([dict(row)])
-
-        if self.name == "api_keys" and self._op == "update":
-            updated_rows = []
-            for idx, row in enumerate(self.client.api_keys):
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items()):
-                    updated = dict(row)
-                    updated.update(self._payload)
-                    self.client.api_keys[idx] = updated
-                    updated_rows.append(dict(updated))
-            return _FakeResponse(updated_rows)
-
-        if self.name == "api_audit_events" and self._op == "select":
-            rows = [dict(row) for row in self.client.api_audit_events]
-            rows = [
-                row for row in rows
-                if all((row.get(key) in value) if isinstance(value, set) else (row.get(key) == value) for key, value in self._filters.items())
-            ]
-            rows = [
-                row for row in rows
-                if all(row.get(key) != value for key, value in self._neq_filters.items())
-            ]
-            if self._or_filter == "error_code.is.null,error_code.neq.rate_limited":
-                rows = [
-                    row for row in rows
-                    if row.get("error_code") is None or row.get("error_code") != "rate_limited"
-                ]
-            rows = [
-                row for row in rows
-                if all((row.get(key) or "") >= value for key, value in self._gte_filters.items())
-            ]
-            if self._limit is not None:
-                rows = rows[: self._limit]
-            return _FakeResponse(rows)
-
-        if self.name == "api_audit_events" and self._op == "insert":
-            row = {"id": f"api-audit-{len(self.client.api_audit_events) + 1}", **dict(self._payload)}
-            self.client.api_audit_events.append(row)
-            return _FakeResponse([dict(row)])
-
-        raise AssertionError(f"Unsupported fake query: table={self.name} op={self._op}")
-
-
-class _FakeNegatedFilter:
-    def __init__(self, table):
-        self.table = table
-
-    def is_(self, key, value):
-        if value == "null":
-            self.table._not_null_fields.add(key)
-            return self.table
-        raise AssertionError(f"Unsupported fake negated filter: {key} IS NOT {value}")
-
-
-class _FakeSupabaseClient:
-    def __init__(
-        self,
-        tests,
-        runs=None,
-        profiles=None,
-        mcp_tokens=None,
-        api_keys=None,
-        api_audit_events=None,
-        visibility_probes=None,
-    ):
+    def __init__(self, tests, runs=None, profiles=None, mcp_tokens=None, api_keys=None, api_audit_events=None):
         self.tests = {row["id"]: dict(row) for row in tests}
         self.run_inserts = []
         self.runs = [dict(row) for row in (runs or [])]
         default_profiles = [
             {"id": row.get("user_id"), "email": None, "suspended_at": None, "suspended_reason": None}
-            for row in tests
+            for row in [*tests, *(api_keys or [])]
             if row.get("user_id")
         ]
         self.profiles = {row["id"]: dict(row) for row in (profiles or default_profiles) if row.get("id")}
@@ -335,19 +62,36 @@ class _FakeSupabaseClient:
         self.mcp_tokens = [dict(row) for row in (mcp_tokens or [])]
         self.api_keys = [dict(row) for row in (api_keys or [])]
         self.api_audit_events = [dict(row) for row in (api_audit_events or [])]
-        self.visibility_probes = [dict(row) for row in (visibility_probes or [])]
         self.rpc_calls = []
 
     def table(self, name):
-        return _FakeTable(self, name)
+        rows = getattr(self, name)
+
+        def add(row):
+            if name == "runs":
+                self.run_inserts.append(row)
+            if isinstance(rows, dict):
+                row.setdefault("id", str(uuid.uuid4()))
+                rows[row["id"]] = row
+            else:
+                row.setdefault("id", f"{name}-{len(rows) + 1}")
+                rows.append(row)
+
+        def remove(row):
+            if isinstance(rows, dict):
+                rows.pop(row["id"])
+            else:
+                rows.remove(row)
+
+        return FakeQuery(rows.values() if isinstance(rows, dict) else rows, add, remove)
 
     def rpc(self, name, params):
         self.rpc_calls.append((name, params))
         if name == "refresh_saved_test_summary":
             self.tests[params["p_test_id"]]["status"] = "running"
-            return SimpleNamespace(execute=lambda: _FakeResponse(None))
+            return FakeCall(None)
         if name == "complete_scheduled_test_claim":
-            return SimpleNamespace(execute=lambda: _FakeResponse({"already_completed": False}))
+            return FakeCall({"already_completed": False})
         raise AssertionError(f"Unsupported test RPC: {name}")
 
 
@@ -1005,119 +749,6 @@ class _VisibilityFakeRpc:
         )
 
 
-class _VisibilityFakeTable:
-    def __init__(self, client, name):
-        self.client = client
-        self.name = name
-        self._op = None
-        self._payload = None
-        self._filters = {}
-        self._contains_filters = {}
-        self._in_filters = {}
-        self._lt_filters = {}
-        self._limit = None
-        self._single = False
-        self._order = None
-
-    def select(self, _fields):
-        self._op = "select"
-        return self
-
-    def eq(self, key, value):
-        if key == "ca_result" and isinstance(value, str):
-            value = json.loads(value)
-        self._filters[key] = value
-        return self
-
-    def contains(self, key, value):
-        self._contains_filters[key] = value
-        return self
-
-    def _matches_contains(self, row):
-        def contains(actual, expected):
-            return isinstance(actual, dict) and all(
-                contains(actual.get(k), v) if isinstance(v, dict) else actual.get(k) == v
-                for k, v in expected.items())
-        return all(contains(row.get(k), v) for k, v in self._contains_filters.items())
-
-    def in_(self, key, values):
-        self._in_filters[key] = set(values)
-        return self
-
-    def lt(self, key, value):
-        self._lt_filters[key] = value
-        return self
-
-    def limit(self, value):
-        self._limit = value
-        return self
-
-    def order(self, key, desc=False):
-        self._order = (key, bool(desc))
-        return self
-
-    def single(self):
-        self._single = True
-        return self
-
-    def insert(self, payload):
-        self._op = "insert"
-        self._payload = payload
-        return self
-
-    def update(self, payload):
-        self._op = "update"
-        self._payload = payload
-        return self
-
-    def execute(self):
-        rows = self.client.tables.setdefault(self.name, [])
-        if self._op == "select":
-            selected = [
-                dict(row)
-                for row in rows
-                if all(row.get(key) == value for key, value in self._filters.items())
-                and all(row.get(key) in values for key, values in self._in_filters.items())
-                and all(str(row.get(key) or "") < str(value) for key, value in self._lt_filters.items())
-                and self._matches_contains(row)
-            ]
-            if self._order:
-                key, desc = self._order
-                selected.sort(key=lambda row: row.get(key) or "", reverse=desc)
-            if self._limit is not None:
-                selected = selected[: self._limit]
-            if self._single:
-                return _VisibilityFakeResponse(selected[0] if selected else None)
-            return _VisibilityFakeResponse(selected)
-
-        if self._op == "insert":
-            payloads = (
-                self._payload
-                if isinstance(self._payload, list)
-                else [self._payload]
-            )
-            inserted = []
-            for payload in payloads:
-                row = dict(payload)
-                rows.append(row)
-                inserted.append(row)
-            return _VisibilityFakeResponse(inserted)
-
-        if self._op == "update":
-            updated = []
-            for idx, row in enumerate(rows):
-                if all(row.get(key) == value for key, value in self._filters.items()) and self._matches_contains(row):
-                    new_row = dict(row)
-                    new_row.update(self._payload)
-                    rows[idx] = new_row
-                    updated.append(new_row)
-            return _VisibilityFakeResponse(updated)
-
-        raise AssertionError(
-            f"Unsupported visibility fake query: {self.name} {self._op}"
-        )
-
-
 class _VisibilityFakeClient:
     def __init__(
         self,
@@ -1165,7 +796,8 @@ class _VisibilityFakeClient:
         self.rpc_calls = []
 
     def table(self, name):
-        return _VisibilityFakeTable(self, name)
+        rows = self.tables.setdefault(name, [])
+        return FakeQuery(rows, rows.append, rows.remove)
 
     def rpc(self, fn_name, params):
         return _VisibilityFakeRpc(self, fn_name, params)
@@ -1177,6 +809,13 @@ def test_engine_api_docs_disabled_by_default():
     assert client.get("/docs").status_code == 404
     assert client.get("/redoc").status_code == 404
     assert client.get("/openapi.json").status_code == 404
+
+
+def test_the_api_description_lists_the_public_routes_only():
+    paths = engine_service.app.openapi()["paths"]
+
+    assert {"/v1/tests", "/v1/visibility/runs", "/v1/usage"} <= set(paths)
+    assert [path for path in paths if "/internal/" in path] == []
 
 
 
@@ -1314,73 +953,12 @@ def test_execute_ci_run_full_depth_runs_prompt_and_recommendation_layers(monkeyp
     assert ca_result["scores"]["top_recommendation_labels"] == ["Add Agent Examples"]
 
 
-def test_ac_generate_prompts_requires_supabase_user_auth(monkeypatch):
-    """Prompt generation is expensive and must not run without a user JWT."""
-
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-
-    called = []
-    monkeypatch.setattr(engine_service, "process_url", lambda *a, **kw: called.append(1))
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/ac/generate-prompts",
-        json={"url": "https://example.com", "brand_name": "Example"},
-    )
-
-    assert resp.status_code == 401
-    assert called == []
-
-
-def test_ac_generate_prompts_with_supabase_user_auth(monkeypatch, credits_not_enforced):
-    """Authenticated prompt generation keeps the existing extraction/generation flow."""
-
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-1", "email": "u@example.com", "role": "authenticated"},
-    )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
-        "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
-    }]))
-    monkeypatch.setattr(
-        engine_service,
-        "process_url",
-        lambda *a, **kw: {"ssr": {"http_status": 200, "body_text": "Useful page content"}},
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "serialize_for_content_analysis",
-        lambda extraction, url: "This is enough content for prompt generation and exceeds the minimum length.",
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "generate_ac_prompts",
-        lambda **kw: {"prompts": ["Prompt one", "Prompt two"], "model": "fake-model"},
-    )
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/ac/generate-prompts",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"url": "example.com", "brand_name": "Example"},
-    )
-
-    assert resp.status_code == 200
-    assert resp.json()["prompts"] == ["Prompt one", "Prompt two"]
-    assert resp.json()["url"] == "https://example.com"
-    assert "billing" not in resp.json()
-    assert "payload_limits" not in resp.json()
-
-
 def test_internal_mcp_suggest_visibility_prompts_returns_compact_billable_payload(monkeypatch, credits_not_enforced):
-    """MCP prompt suggestion reuses dashboard logic without returning raw content."""
+    """The MCP route returns the prompts and the credits, not the text of the page."""
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(
@@ -1445,7 +1023,7 @@ def test_internal_mcp_serialize_page_content_returns_bounded_payload(monkeypatch
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     captured = {}
@@ -1504,7 +1082,7 @@ def test_internal_mcp_serialize_page_content_empty_extraction_is_not_success(mon
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(engine_service, "process_url", lambda *args, **kwargs: {"ssr": {}})
@@ -1531,7 +1109,7 @@ def test_internal_mcp_serialize_page_content_settles_one_off_credits_when_enforc
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "10.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(
         engine_service,
         "process_url",
@@ -1573,7 +1151,7 @@ def test_internal_mcp_serialize_page_content_releases_one_off_credits_for_blocke
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "10.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(
         engine_service,
         "process_url",
@@ -1607,7 +1185,7 @@ def test_internal_mcp_score_content_denies_before_work_when_one_off_credits_are_
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "1.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "process_url", lambda *args, **kwargs: pytest.fail("work should not start"))
 
     client = TestClient(engine_service.app)
@@ -1636,7 +1214,7 @@ def test_internal_mcp_discover_content_trends_returns_compact_billable_payload(m
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(
@@ -1724,7 +1302,7 @@ def test_internal_mcp_score_content_with_supplied_trends_returns_compact_payload
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(
@@ -1842,7 +1420,7 @@ def test_internal_mcp_score_content_without_trends_discovers_them(monkeypatch, c
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(
@@ -1913,9 +1491,9 @@ def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credit
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
-            "id": "ci-1",
+            "id": "00000000-0000-4000-8000-0000000000c1",
             "user_id": "user-1",
             "name": "Homepage CI",
             "url": "example.com",
@@ -1924,7 +1502,7 @@ def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credit
             "country": "US",
         }
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_execute_ci_run", lambda **kwargs: pytest.fail("CI run should not execute synchronously"))
 
     client = TestClient(engine_service.app)
@@ -1934,7 +1512,7 @@ def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credit
         json={
             "user_id": "user-1",
             "token_id": "tok-1",
-            "test_id": "ci-1",
+            "test_id": "00000000-0000-4000-8000-0000000000c1",
             "analysis_depth": "score",
             "idempotency_key": "idem-1",
         },
@@ -1942,7 +1520,7 @@ def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credit
 
     assert resp.status_code == 200
     payload = resp.json()["content_run"]
-    assert payload["test_id"] == "ci-1"
+    assert payload["test_id"] == "00000000-0000-4000-8000-0000000000c1"
     assert payload["test_name"] == "Homepage CI"
     assert payload["status"] == "running"
     assert payload["source"] == "mcp"
@@ -1964,7 +1542,7 @@ def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credit
     assert len(fake_db.run_inserts) == 1
     inserted = fake_db.run_inserts[0]
     assert inserted["id"] == payload["run_id"]
-    assert inserted["test_id"] == "ci-1"
+    assert inserted["test_id"] == "00000000-0000-4000-8000-0000000000c1"
     assert inserted["user_id"] == "user-1"
     assert inserted["status"] == "running"
     assert inserted["overall_score"] is None
@@ -1977,8 +1555,8 @@ def test_internal_mcp_create_content_run_queues_saved_ci_run(monkeypatch, credit
         "queued_at": inserted["created_at"],
         "queued_by": "mcp",
     }
-    assert fake_db.tests["ci-1"]["status"] == "running"
-    assert "last_run" not in fake_db.tests["ci-1"]
+    assert fake_db.tests["00000000-0000-4000-8000-0000000000c1"]["status"] == "running"
+    assert "last_run" not in fake_db.tests["00000000-0000-4000-8000-0000000000c1"]
 
 
 def test_internal_mcp_content_run_status_falls_back_to_saved_ci_run(monkeypatch):
@@ -2021,7 +1599,7 @@ def test_internal_mcp_content_run_status_falls_back_to_saved_ci_run(monkeypatch)
             }
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -2057,7 +1635,7 @@ def test_internal_mcp_create_content_run_queues_direct_url_content_run(monkeypat
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
     fake_db = _VisibilityFakeClient()
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_execute_ci_run", lambda **kwargs: pytest.fail("CI run should not execute synchronously"))
 
     client = TestClient(engine_service.app)
@@ -2097,7 +1675,7 @@ def test_list_content_runs_supports_cursor_pagination():
     fake_db = _VisibilityFakeClient(
         content_runs=[
             {
-                "id": "content-old",
+                "id": "00000000-0000-4000-8000-00000000c001",
                 "user_id": "user-1",
                 "status": "completed",
                 "source": "api",
@@ -2108,7 +1686,7 @@ def test_list_content_runs_supports_cursor_pagination():
                 "settled_credits": "3.00",
             },
             {
-                "id": "content-new",
+                "id": "00000000-0000-4000-8000-00000000c002",
                 "user_id": "user-1",
                 "status": "completed",
                 "source": "api",
@@ -2129,20 +1707,20 @@ def test_list_content_runs_supports_cursor_pagination():
     )
 
     assert page_one.has_more is True
-    assert page_one.next_starting_after == "content-new"
-    assert [run.run_id for run in page_one.runs] == ["content-new"]
+    assert page_one.next_starting_after == "00000000-0000-4000-8000-00000000c002"
+    assert [run.run_id for run in page_one.runs] == ["00000000-0000-4000-8000-00000000c002"]
 
     page_two = engine_service._list_content_runs_for_user(
         fake_db,
         user_id="user-1",
         status="completed",
         limit=1,
-        starting_after="content-new",
+        starting_after="00000000-0000-4000-8000-00000000c002",
     )
 
     assert page_two.has_more is False
     assert page_two.next_starting_after is None
-    assert [run.run_id for run in page_two.runs] == ["content-old"]
+    assert [run.run_id for run in page_two.runs] == ["00000000-0000-4000-8000-00000000c001"]
 
 
 def test_internal_mcp_create_content_run_reserves_credits_when_enforced(monkeypatch):
@@ -2152,7 +1730,7 @@ def test_internal_mcp_create_content_run_reserves_credits_when_enforced(monkeypa
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "20.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_execute_ci_run", lambda **kwargs: pytest.fail("CI run should not execute synchronously"))
 
     client = TestClient(engine_service.app)
@@ -2188,7 +1766,7 @@ def test_internal_mcp_create_content_run_denies_when_enforced_credits_are_insuff
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "2.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -2252,7 +1830,7 @@ def test_content_run_worker_endpoint_processes_queued_saved_ci_run(monkeypatch):
             }
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_acquire_managed_run_slot", lambda user_id: None)
     monkeypatch.setattr(engine_service, "_release_managed_run_slot", lambda user_id: None)
     captured = {}
@@ -2339,7 +1917,7 @@ def test_content_run_worker_endpoint_processes_direct_url_content_run(monkeypatc
             "metadata": {},
         }
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_acquire_managed_run_slot", lambda user_id: None)
     monkeypatch.setattr(engine_service, "_release_managed_run_slot", lambda user_id: None)
     captured = {}
@@ -2403,7 +1981,7 @@ def test_content_run_worker_endpoint_settles_enforced_direct_url_content_run(mon
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "20.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_acquire_managed_run_slot", lambda user_id: None)
     monkeypatch.setattr(engine_service, "_release_managed_run_slot", lambda user_id: None)
 
@@ -2465,7 +2043,7 @@ def test_content_run_worker_endpoint_releases_enforced_direct_url_content_run_on
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"id": "grant-a", "user_id": "user-1", "remaining_credit_units": "20.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_acquire_managed_run_slot", lambda user_id: None)
     monkeypatch.setattr(engine_service, "_release_managed_run_slot", lambda user_id: None)
 
@@ -2521,149 +2099,26 @@ def test_content_run_worker_endpoint_releases_enforced_direct_url_content_run_on
     assert fake_db.tables["credit_grants"][0]["remaining_credit_units"] == "20.00"
 
 
-def test_ac_generate_prompts_insufficient_content_returns_manual_prompt_issue(monkeypatch, credits_not_enforced):
-    """Low-content extraction is a manual-prompt warning, not a red 400."""
-
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-1", "email": "u@example.com", "role": "authenticated"},
-    )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
-        "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
-    }]))
-    monkeypatch.setattr(engine_service, "process_url", lambda *a, **kw: {"ssr": {"http_status": None}})
-    monkeypatch.setattr(engine_service, "serialize_for_content_analysis", lambda extraction, url: "too short")
-
-    called = []
-    monkeypatch.setattr(engine_service, "generate_ac_prompts", lambda **kw: called.append(kw))
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/ac/generate-prompts",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"url": "https://www.bank.example", "brand_name": "Example Bank"},
-    )
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert payload["prompts"] == []
-    assert payload["prompt_generation_issue"] is True
-    assert payload["issue_kind"] == "insufficient_content"
-    assert "add your own prompts" in payload["issue_message"]
-    assert called == []
-
-
-def test_mcp_token_create_returns_raw_token_once_and_stores_hash(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-mcp", "email": "mcp@example.com", "role": "authenticated"},
-    )
-    fake_db = _FakeSupabaseClient([], profiles=[{
-        "id": "user-mcp", "email": "mcp@example.com", "suspended_at": None, "suspended_reason": None,
-    }])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/mcp/tokens",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"name": "Claude"},
-    )
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    raw_token = payload["token"]
-    assert raw_token.startswith("sw_mcp_live_")
-    assert payload["token_record"]["name"] == "Claude"
-    stored = fake_db.mcp_tokens[0]
-    assert stored["scopes"] == ["runs:read", "tests:read"]
-    assert stored["token_hash"] == "sha256:" + hashlib.sha256(raw_token.encode()).hexdigest()
-    assert raw_token not in json.dumps(stored)
-    assert "token_hash" not in payload["token_record"]
-
-
-def test_api_key_create_returns_raw_key_once_and_stores_hash(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-api", "email": "api@example.com", "role": "authenticated"},
-    )
-    fake_db = _FakeSupabaseClient([], profiles=[{
-        "id": "user-api", "email": "api@example.com", "suspended_at": None, "suspended_reason": None,
-    }])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/api/keys",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"name": "Production API"},
-    )
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    raw_key = payload["key"]
-    assert raw_key.startswith("sw_api_live_")
-    assert payload["key_record"]["name"] == "Production API"
-    stored = fake_db.api_keys[0]
-    # No scopes in the request means a read-only key.
-    assert stored["scopes"] == ["runs:read", "tests:read"]
-    assert stored["key_hash"] == "sha256:" + hashlib.sha256(raw_key.encode()).hexdigest()
-    assert raw_key not in json.dumps(stored)
-    assert "key_hash" not in payload["key_record"]
-
-
-def test_api_key_create_rejects_write_scope_when_disabled(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(engine_service, "ENABLE_API_KEY_WRITE_SCOPES", False, raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-api", "email": "api@example.com", "role": "authenticated"},
-    )
-    fake_db = _FakeSupabaseClient([], profiles=[{
-        "id": "user-api", "email": "api@example.com", "suspended_at": None, "suspended_reason": None,
-    }])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/api/keys",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"name": "Automation", "scopes": ["runs:read", "visibility:runs:create"]},
-    )
-
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["reason"] == "api_write_keys_disabled"
-    assert fake_db.api_keys == []
-
-
 def test_api_page_serialization_accepts_scoped_api_key(monkeypatch):
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
-    raw_key = engine_service.generate_api_key()
-    fake_db = _FakeSupabaseClient(
+    raw_key = generate_api_key()
+    fake_db = _FakeDatabase(
         [],
         api_keys=[{
             "id": "api-key-1",
             "user_id": "user-api",
             "name": "Automation",
-            "key_hash": engine_service.hash_api_key(raw_key),
+            "key_hash": hash_api_key(raw_key),
             "scopes": ["pages:content:serialize"],
             "status": "active",
             "revoked_at": None,
             "expires_at": None,
         }],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     captured = {}
 
-    def fake_serialize(supabase_client, user_info, **kwargs):
+    def fake_serialize(db, user_info, **kwargs):
         captured["user_info"] = dict(user_info)
         captured["kwargs"] = dict(kwargs)
         return {
@@ -2695,14 +2150,14 @@ def test_api_page_serialization_accepts_scoped_api_key(monkeypatch):
 def test_api_key_rate_limit_blocks_before_endpoint_work(monkeypatch):
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "API_KEY_RATE_LIMIT_PER_HOUR", 1, raising=False)
-    raw_key = engine_service.generate_api_key()
-    fake_db = _FakeSupabaseClient(
+    raw_key = generate_api_key()
+    fake_db = _FakeDatabase(
         [],
         api_keys=[{
             "id": "api-key-1",
             "user_id": "user-api",
             "name": "Automation",
-            "key_hash": engine_service.hash_api_key(raw_key),
+            "key_hash": hash_api_key(raw_key),
             "scopes": ["pages:content:serialize"],
             "status": "active",
             "revoked_at": None,
@@ -2718,7 +2173,7 @@ def test_api_key_rate_limit_blocks_before_endpoint_work(monkeypatch):
             "created_at": "2999-01-01T00:00:00+00:00",
         }],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(
         engine_service,
         "_serialize_page_content_for_user",
@@ -2741,14 +2196,14 @@ def test_api_key_rate_limit_blocks_before_endpoint_work(monkeypatch):
 def test_api_key_rate_limit_ignores_prior_rate_limited_rows(monkeypatch):
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "API_KEY_RATE_LIMIT_PER_HOUR", 1, raising=False)
-    raw_key = engine_service.generate_api_key()
-    fake_db = _FakeSupabaseClient(
+    raw_key = generate_api_key()
+    fake_db = _FakeDatabase(
         [],
         api_keys=[{
             "id": "api-key-1",
             "user_id": "user-api",
             "name": "Automation",
-            "key_hash": engine_service.hash_api_key(raw_key),
+            "key_hash": hash_api_key(raw_key),
             "scopes": ["pages:content:serialize"],
             "status": "active",
             "revoked_at": None,
@@ -2765,11 +2220,11 @@ def test_api_key_rate_limit_ignores_prior_rate_limited_rows(monkeypatch):
             "created_at": "2999-01-01T00:00:00+00:00",
         }],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(
         engine_service,
         "_serialize_page_content_for_user",
-        lambda supabase_client, user_info, **kwargs: {
+        lambda db, user_info, **kwargs: {
             "url": kwargs["url"],
             "content_view": "Title: Sleepwalker",
             "content_view_chars": 18,
@@ -2789,9 +2244,9 @@ def test_api_key_rate_limit_ignores_prior_rate_limited_rows(monkeypatch):
     assert fake_db.api_audit_events[-1]["success"] is True
 
 
-def test_api_list_tests_accepts_scoped_api_key_and_excludes_tm(monkeypatch):
-    raw_key = engine_service.generate_api_key()
-    fake_db = _FakeSupabaseClient(
+def test_api_list_tests_accepts_scoped_api_key(monkeypatch):
+    raw_key = generate_api_key()
+    fake_db = _FakeDatabase(
         [
             {
                 "id": "ci-test",
@@ -2804,11 +2259,11 @@ def test_api_list_tests_accepts_scoped_api_key_and_excludes_tm(monkeypatch):
                 "created_at": "2026-06-07T10:00:00+00:00",
             },
             {
-                "id": "tm-test",
-                "user_id": "user-api",
-                "name": "TM",
+                "id": "someone-elses",
+                "user_id": "user-other",
+                "name": "Not theirs",
                 "url": "https://example.com",
-                "test_type": "technical_monitoring",
+                "test_type": "content_intelligence",
                 "status": "active",
                 "created_at": "2026-06-07T09:00:00+00:00",
             },
@@ -2817,14 +2272,14 @@ def test_api_list_tests_accepts_scoped_api_key_and_excludes_tm(monkeypatch):
             "id": "api-key-1",
             "user_id": "user-api",
             "name": "Automation",
-            "key_hash": engine_service.hash_api_key(raw_key),
+            "key_hash": hash_api_key(raw_key),
             "scopes": ["tests:read"],
             "status": "active",
             "revoked_at": None,
             "expires_at": None,
         }],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.get(
@@ -2835,15 +2290,15 @@ def test_api_list_tests_accepts_scoped_api_key_and_excludes_tm(monkeypatch):
     assert resp.status_code == 200
     payload = resp.json()
     assert [test["id"] for test in payload["tests"]] == ["ci-test"]
-    assert payload["excluded_test_types"] == ["technical_monitoring"]
+    assert payload["has_more"] is False and payload["next_starting_after"] is None
 
 
 def test_api_reports_by_url_accepts_runs_scope(monkeypatch):
     from datetime import datetime, timezone
 
     created_at = datetime.now(timezone.utc).isoformat()
-    raw_key = engine_service.generate_api_key()
-    fake_db = _FakeSupabaseClient(
+    raw_key = generate_api_key()
+    fake_db = _FakeDatabase(
         [
             {
                 "id": "ac-test",
@@ -2869,14 +2324,14 @@ def test_api_reports_by_url_accepts_runs_scope(monkeypatch):
             "id": "api-key-1",
             "user_id": "user-api",
             "name": "Automation",
-            "key_hash": engine_service.hash_api_key(raw_key),
+            "key_hash": hash_api_key(raw_key),
             "scopes": ["runs:read"],
             "status": "active",
             "revoked_at": None,
             "expires_at": None,
         }],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.get(
@@ -2896,12 +2351,7 @@ def test_api_usage_returns_credit_summary_without_plan_fields(monkeypatch):
 
     active_grant_expires_at = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
 
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-1", "email": "user@example.com", "role": "authenticated"},
-    )
+    _as_user(monkeypatch, "user-1")
     fake_db = _VisibilityFakeClient(
         profiles=[
             {
@@ -3030,7 +2480,7 @@ def test_api_usage_returns_credit_summary_without_plan_fields(monkeypatch):
         return table
 
     fake_db.table = recording_table
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.get(
@@ -3068,12 +2518,7 @@ def test_api_usage_returns_credit_summary_without_plan_fields(monkeypatch):
 
 
 def test_api_activity_returns_unified_recent_run_timeline(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-1", "email": "user@example.com", "role": "authenticated"},
-    )
+    _as_user(monkeypatch, "user-1")
     fake_db = _VisibilityFakeClient(
         profiles=[
             {
@@ -3172,7 +2617,7 @@ def test_api_activity_returns_unified_recent_run_timeline(monkeypatch):
             }
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.get(
@@ -3194,6 +2639,7 @@ def test_api_activity_returns_unified_recent_run_timeline(monkeypatch):
     assert payload["items"][1]["summary"]["overall_score"] == 50
     assert payload["items"][1]["summary"]["overall_band"] == "Good"
     assert payload["items"][2]["detail_endpoint"] == "/v1/tests/ci-test"
+    assert payload["items"][2]["result_endpoint"] == "/v1/tests/ci-test/runs/saved-run-1"
     assert payload["items"][2]["source"] == "saved_test"
     assert payload["items"][2]["summary"]["overall_score"] == 81
 
@@ -3209,94 +2655,6 @@ def test_api_activity_returns_unified_recent_run_timeline(monkeypatch):
         headers={"Authorization": "Bearer valid-token"},
     )
     assert invalid.status_code == 400
-
-
-def test_mcp_token_create_rejects_write_scope_when_disabled(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(engine_service, "ENABLE_MCP_WRITE_TOKEN_SCOPES", False, raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-mcp", "email": "mcp@example.com", "role": "authenticated"},
-    )
-    fake_db = _FakeSupabaseClient([], profiles=[{
-        "id": "user-mcp", "email": "mcp@example.com", "suspended_at": None, "suspended_reason": None,
-    }])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/mcp/tokens",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"name": "Automation", "scopes": ["tests:read", "runs:read", "runs:write"]},
-    )
-
-    assert resp.status_code == 400
-    assert resp.json()["detail"]["reason"] == "mcp_write_tokens_disabled"
-    assert fake_db.mcp_tokens == []
-
-
-def test_mcp_token_create_accepts_explicit_write_scope_when_enabled(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(engine_service, "ENABLE_MCP_WRITE_TOKEN_SCOPES", True, raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-mcp", "email": "mcp@example.com", "role": "authenticated"},
-    )
-    fake_db = _FakeSupabaseClient([], profiles=[{
-        "id": "user-mcp", "email": "mcp@example.com", "suspended_at": None, "suspended_reason": None,
-    }])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.post(
-        "/v1/mcp/tokens",
-        headers={"Authorization": "Bearer valid-token"},
-        json={"name": "Automation", "scopes": ["tests:read", "runs:read", "visibility:runs:create"]},
-    )
-
-    assert resp.status_code == 200
-    assert fake_db.mcp_tokens[0]["scopes"] == ["runs:read", "tests:read", "visibility:runs:create"]
-    assert resp.json()["token_record"]["scopes"] == ["runs:read", "tests:read", "visibility:runs:create"]
-
-
-def test_mcp_token_revoke_is_owner_scoped(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": "user-mcp", "email": "mcp@example.com", "role": "authenticated"},
-    )
-    fake_db = _FakeSupabaseClient([], profiles=[{
-        "id": "user-mcp", "email": "mcp@example.com", "suspended_at": None, "suspended_reason": None,
-    }], mcp_tokens=[{
-        "id": "00000000-0000-4000-8000-000000000101",
-        "user_id": "user-mcp",
-        "name": "Claude",
-        "token_prefix": "sw_mcp_live_abc12345",
-        "token_hash": "sha256:redacted",
-        "scopes": ["tests:read", "runs:read"],
-        "status": "active",
-        "created_at": "2026-05-23T21:30:00+00:00",
-    }])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.post("/v1/mcp/tokens/00000000-0000-4000-8000-000000000101/revoke", headers={"Authorization": "Bearer valid-token"})
-
-    assert resp.status_code == 200
-    assert fake_db.mcp_tokens[0]["status"] == "revoked"
-    assert fake_db.mcp_tokens[0]["revoked_at"]
-    assert resp.json()["tokens"][0]["id"] == "00000000-0000-4000-8000-000000000101"
-    assert "token_hash" not in resp.json()["tokens"][0]
-
-    foreign = {**fake_db.mcp_tokens[0], "id": "00000000-0000-4000-8000-000000000102", "user_id": "other-user",
-               "status": "active", "revoked_at": None}
-    fake_db.mcp_tokens.append(dict(foreign))
-    resp = client.post("/v1/mcp/tokens/00000000-0000-4000-8000-000000000102/revoke", headers={"Authorization": "Bearer valid-token"})
-    assert resp.status_code == 404
-    assert fake_db.mcp_tokens[1] == foreign
 
 
 def test_internal_mcp_endpoints_require_internal_secret(monkeypatch):
@@ -3319,8 +2677,8 @@ def test_internal_mcp_auth_happens_before_body_validation(monkeypatch):
     assert resp.json()["detail"] == "Invalid internal MCP secret"
 
 
-def test_internal_mcp_list_tests_is_ci_ac_only(monkeypatch):
-    fake_db = _FakeSupabaseClient([
+def test_internal_mcp_list_tests_returns_the_newest_first(monkeypatch):
+    fake_db = _FakeDatabase([
         {
             "id": "ci-1",
             "user_id": "user-1",
@@ -3340,15 +2698,8 @@ def test_internal_mcp_list_tests_is_ci_ac_only(monkeypatch):
             "country": "US",
             "created_at": "2026-05-03T00:00:00+00:00",
         },
-        {
-            "id": "tm-1",
-            "user_id": "user-1",
-            "url": "https://example.com/tm",
-            "test_type": "technical_monitoring",
-            "created_at": "2026-05-04T00:00:00+00:00",
-        },
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3364,14 +2715,13 @@ def test_internal_mcp_list_tests_is_ci_ac_only(monkeypatch):
     assert data["tests"][0]["competitors"] == ["CompetitorX", "CompetitorY"]
     assert data["tests"][0]["language"] == "en"
     assert data["tests"][0]["country"] == "US"
-    assert data["excluded_test_types"] == ["technical_monitoring"]
 
 
 def test_internal_mcp_reports_by_url_matches_normalized_owned_tests(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
     recent = datetime.now(timezone.utc) - timedelta(days=2)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [
             {
                 "id": "ci-1",
@@ -3424,7 +2774,7 @@ def test_internal_mcp_reports_by_url_matches_normalized_owned_tests(monkeypatch)
             },
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3448,7 +2798,7 @@ def test_internal_mcp_reports_by_url_matches_normalized_owned_tests(monkeypatch)
 
 
 def test_internal_mcp_run_route_is_not_exposed(monkeypatch):
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: (_ for _ in ()).throw(AssertionError("db called")))
+    monkeypatch.setattr(engine_service, "get_database", lambda: (_ for _ in ()).throw(AssertionError("db called")))
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3464,7 +2814,7 @@ def test_internal_mcp_results_return_compact_history_without_raw_payload(monkeyp
     from datetime import datetime, timedelta, timezone
 
     recent = datetime.now(timezone.utc) - timedelta(days=1)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [
             {
                 "id": "00000000-0000-4000-8000-000000000101",
@@ -3491,7 +2841,7 @@ def test_internal_mcp_results_return_compact_history_without_raw_payload(monkeyp
             },
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3542,11 +2892,11 @@ def test_internal_mcp_results_honor_limit_and_exclude_old_runs(monkeypatch):
         "overall_score": 10,
         "created_at": (now - timedelta(days=45)).isoformat(),
     })
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [{"id": "00000000-0000-4000-8000-000000000101", "user_id": "user-1", "url": "https://example.com/ci", "test_type": "content_intelligence"}],
         runs=runs,
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3577,11 +2927,11 @@ def test_internal_mcp_run_result_omits_ca_result_and_exposes_prompt_response_han
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [{"id": "ac-1", "user_id": "user-1", "name": "AC", "url": "https://example.com", "test_type": "ai_citations", "brand_name": "Example"}],
         runs=[{"id": "00000000-0000-4000-8000-000000000102", "test_id": "ac-1", "user_id": "user-1", "status": "completed", "url": "https://example.com", "created_at": now.isoformat(), "ca_result": {"results": [{"platform": "openai", "prompt": "p", "response_text": "long provider body", "mentioned": True}]}}],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3620,7 +2970,7 @@ def test_internal_mcp_run_result_returns_clear_not_found_for_missing_run(monkeyp
         def table(self, _name):
             return _RaisingTable()
 
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _RaisingClient())
+    monkeypatch.setattr(engine_service, "get_database", lambda: _RaisingClient())
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3637,11 +2987,11 @@ def test_internal_mcp_prompt_response_returns_one_capped_response(monkeypatch):
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [{"id": "ac-1", "user_id": "user-1", "name": "AC", "url": "https://example.com", "test_type": "ai_citations", "brand_name": "Example"}],
         runs=[{"id": "00000000-0000-4000-8000-000000000102", "test_id": "ac-1", "user_id": "user-1", "status": "completed", "url": "https://example.com", "created_at": now.isoformat(), "ca_result": {"results": [{"platform": "openai", "prompt": "p0", "response_text": "first"}, {"platform": "openai", "prompt": "p1", "response_text": "abcdefghijklmnopqrstuvwxyz", "citations": ["https://example.com/a"]}]}}],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3665,11 +3015,11 @@ def test_internal_mcp_prompt_response_accepts_prompt_index_without_platform(monk
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [{"id": "ac-1", "user_id": "user-1", "name": "AC", "url": "https://example.com", "test_type": "ai_citations", "brand_name": "Example"}],
         runs=[{"id": "00000000-0000-4000-8000-000000000102", "test_id": "ac-1", "user_id": "user-1", "status": "completed", "url": "https://example.com", "created_at": now.isoformat(), "ca_result": {"results": [{"platform": "openai", "prompt": "p0", "response_text": "first"}, {"platform": "perplexity", "prompt": "p1", "response_text": "second"}]}}],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -3689,9 +3039,9 @@ def test_internal_mcp_summaries_include_triage_fields_and_previous_run(monkeypat
     from datetime import datetime, timedelta, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [{
-            "id": "ac-1",
+            "id": "00000000-0000-4000-8000-0000000000a1",
             "user_id": "user-1",
             "name": "AC",
             "url": "https://example.com",
@@ -3705,7 +3055,7 @@ def test_internal_mcp_summaries_include_triage_fields_and_previous_run(monkeypat
         runs=[
             {
                 "id": "run-new",
-                "test_id": "ac-1",
+                "test_id": "00000000-0000-4000-8000-0000000000a1",
                 "user_id": "user-1",
                 "status": "completed",
                 "url": "https://example.com",
@@ -3714,7 +3064,7 @@ def test_internal_mcp_summaries_include_triage_fields_and_previous_run(monkeypat
             },
             {
                 "id": "run-prev",
-                "test_id": "ac-1",
+                "test_id": "00000000-0000-4000-8000-0000000000a1",
                 "user_id": "user-1",
                 "status": "completed",
                 "url": "https://example.com",
@@ -3723,13 +3073,13 @@ def test_internal_mcp_summaries_include_triage_fields_and_previous_run(monkeypat
             },
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
         "/v1/internal/mcp/runs/summaries",
         headers={"x-internal-mcp-secret": engine_service.ENGINE_INTERNAL_MCP_SECRET},
-        json={"user_id": "user-1", "token_id": "tok-1", "days": 30, "limit": 5, "test_id": "ac-1"},
+        json={"user_id": "user-1", "token_id": "tok-1", "days": 30, "limit": 5, "test_id": "00000000-0000-4000-8000-0000000000a1"},
     )
 
     assert resp.status_code == 200
@@ -3760,9 +3110,9 @@ def test_internal_mcp_ci_summaries_include_market_and_classification_metadata(mo
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [{
-            "id": "ci-1",
+            "id": "00000000-0000-4000-8000-0000000000c1",
             "user_id": "user-1",
             "name": "CI",
             "url": "https://example.com/ci",
@@ -3772,7 +3122,7 @@ def test_internal_mcp_ci_summaries_include_market_and_classification_metadata(mo
         }],
         runs=[{
             "id": "run-ci",
-            "test_id": "ci-1",
+            "test_id": "00000000-0000-4000-8000-0000000000c1",
             "user_id": "user-1",
             "status": "good",
             "url": "https://example.com/ci",
@@ -3791,13 +3141,13 @@ def test_internal_mcp_ci_summaries_include_market_and_classification_metadata(mo
             },
         }],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
         "/v1/internal/mcp/runs/summaries",
         headers={"x-internal-mcp-secret": engine_service.ENGINE_INTERNAL_MCP_SECRET},
-        json={"user_id": "user-1", "token_id": "tok-1", "days": 30, "limit": 5, "test_id": "ci-1"},
+        json={"user_id": "user-1", "token_id": "tok-1", "days": 30, "limit": 5, "test_id": "00000000-0000-4000-8000-0000000000c1"},
     )
 
     assert resp.status_code == 200
@@ -3818,26 +3168,28 @@ def test_internal_mcp_consistent_recommendations_groups_repeated_ci_actions(monk
     from datetime import datetime, timedelta, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
-        [{"id": "ci-1", "user_id": "user-1", "name": "CI", "url": "https://example.com/ci", "test_type": "content_intelligence", "language": "en", "country": "US"}],
+    fake_db = _FakeDatabase(
+        [{"id": "00000000-0000-4000-8000-0000000000c1", "user_id": "user-1", "name": "CI", "url": "https://example.com/ci", "test_type": "content_intelligence", "language": "en", "country": "US"}],
         runs=[
-            {"id": "run-1", "test_id": "ci-1", "user_id": "user-1", "status": "good", "created_at": now.isoformat(), "ca_result": {"scores": {"trend_scores": [{"canonical_id": "trend-a", "topic": "AI evidence", "recommendation": "Add AI evidence section", "coverage_score": 20, "relevance_score": 90}]}}},
-            {"id": "run-2", "test_id": "ci-1", "user_id": "user-1", "status": "good", "created_at": (now - timedelta(days=1)).isoformat(), "ca_result": {"scores": {"trend_scores": [{"canonical_id": "trend-a", "topic": "AI evidence", "recommendation": "Add AI evidence examples", "coverage_score": 30, "relevance_score": 80}]}}},
-            {"id": "run-3", "test_id": "ci-1", "user_id": "user-1", "status": "good", "created_at": (now - timedelta(days=2)).isoformat(), "ca_result": {"scores": {"top_recommendations": ["One-off recommendation"]}}},
+            {"id": "run-1", "test_id": "00000000-0000-4000-8000-0000000000c1", "user_id": "user-1", "status": "good", "created_at": now.isoformat(), "ca_result": {"scores": {"trend_scores": [{"canonical_id": "trend-a", "topic": "AI evidence", "recommendation": "Add AI evidence section", "coverage_score": 20, "relevance_score": 90}]}}},
+            {"id": "run-2", "test_id": "00000000-0000-4000-8000-0000000000c1", "user_id": "user-1", "status": "good", "created_at": (now - timedelta(days=1)).isoformat(), "ca_result": {"scores": {"trend_scores": [{"canonical_id": "trend-a", "topic": "AI evidence", "recommendation": "Add AI evidence examples", "coverage_score": 30, "relevance_score": 80}]}}},
+            {"id": "run-3", "test_id": "00000000-0000-4000-8000-0000000000c1", "user_id": "user-1", "status": "good", "created_at": (now - timedelta(days=2)).isoformat(), "ca_result": {"scores": {"top_recommendations": ["One-off recommendation"]}}},
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
         "/v1/internal/mcp/recommendations/consistent",
         headers={"x-internal-mcp-secret": engine_service.ENGINE_INTERNAL_MCP_SECRET},
-        json={"user_id": "user-1", "token_id": "tok-1", "test_id": "ci-1", "limit": 3, "min_frequency": 2},
+        json={"user_id": "user-1", "token_id": "tok-1", "test_id": "00000000-0000-4000-8000-0000000000c1", "limit": 3, "min_frequency": 2},
     )
 
     assert resp.status_code == 200
     data = resp.json()
     assert data["runs_analyzed"] == 3
+    assert data["test"]["id"] == "00000000-0000-4000-8000-0000000000c1"
+    assert data["test"]["platforms"] == [] and "ai_models" not in data["test"], "The test looks as in every other answer"
     item = data["consistent_recommendations"][0]
     assert item["key"] == "trend a"
     assert item["frequency"] == 2
@@ -3849,17 +3201,17 @@ def test_internal_mcp_consistent_recommendations_explains_insufficient_history(m
     from datetime import datetime, timezone
 
     now = datetime.now(timezone.utc)
-    fake_db = _FakeSupabaseClient(
-        [{"id": "ci-1", "user_id": "user-1", "name": "CI", "url": "https://example.com/ci", "test_type": "content_intelligence"}],
-        runs=[{"id": "run-1", "test_id": "ci-1", "user_id": "user-1", "status": "good", "created_at": now.isoformat(), "ca_result": {"scores": {"top_recommendations": ["Only one run"]}}}],
+    fake_db = _FakeDatabase(
+        [{"id": "00000000-0000-4000-8000-0000000000c1", "user_id": "user-1", "name": "CI", "url": "https://example.com/ci", "test_type": "content_intelligence"}],
+        runs=[{"id": "run-1", "test_id": "00000000-0000-4000-8000-0000000000c1", "user_id": "user-1", "status": "good", "created_at": now.isoformat(), "ca_result": {"scores": {"top_recommendations": ["Only one run"]}}}],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
         "/v1/internal/mcp/recommendations/consistent",
         headers={"x-internal-mcp-secret": engine_service.ENGINE_INTERNAL_MCP_SECRET},
-        json={"user_id": "user-1", "token_id": "tok-1", "test_id": "ci-1", "limit": 5, "min_frequency": 2},
+        json={"user_id": "user-1", "token_id": "tok-1", "test_id": "00000000-0000-4000-8000-0000000000c1", "limit": 5, "min_frequency": 2},
     )
 
     assert resp.status_code == 200
@@ -3885,12 +3237,9 @@ def test_internal_mcp_consistent_recommendations_explains_insufficient_history(m
 def test_run_managed_ci_persists_ci_fields(monkeypatch, credits_not_enforced):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-2",
-        "email": "ci@example.com",
-    })
+    _as_user(monkeypatch, "user-2")
 
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "00000000-0000-4000-8000-000000000101",
             "user_id": "user-2",
@@ -3900,7 +3249,7 @@ def test_run_managed_ci_persists_ci_fields(monkeypatch, credits_not_enforced):
             "test_type": "content_intelligence",
         }
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     monkeypatch.setattr(engine_service, "_execute_ci_run", lambda **kwargs: {
         "status": "strong",
@@ -3950,12 +3299,9 @@ def test_run_managed_ci_persists_ci_fields(monkeypatch, credits_not_enforced):
 def test_run_managed_ac_persists_visibility_rollup(monkeypatch, credits_not_enforced):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-3",
-        "email": "ac@example.com",
-    })
+    _as_user(monkeypatch, "user-3")
 
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "00000000-0000-4000-8000-000000000101",
             "user_id": "user-3",
@@ -3967,7 +3313,7 @@ def test_run_managed_ac_persists_visibility_rollup(monkeypatch, credits_not_enfo
             "test_type": "ai_citations",
         }
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     monkeypatch.setattr(engine_service, "query_citations", lambda **kwargs: {
         # Deliberately stale historical-style summary. The saved run must
@@ -4202,21 +3548,7 @@ def test_visibility_run_endpoint_creates_queued_run_when_enabled(monkeypatch):
         True,
         raising=False,
     )
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_URL",
-        "https://project.supabase.co",
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {
-            "sub": "user-1",
-            "email": "user@example.com",
-            "role": "authenticated",
-        },
-    )
+    _as_user(monkeypatch, "user-1")
     monkeypatch.setattr(
         engine_service,
         "_normalize_url",
@@ -4225,7 +3557,7 @@ def test_visibility_run_endpoint_creates_queued_run_when_enabled(monkeypatch):
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"user_id": "user-1", "remaining_credit_units": "20.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -4267,7 +3599,7 @@ def test_internal_mcp_visibility_run_create_uses_mcp_actor(monkeypatch):
     fake_db = _VisibilityFakeClient(
         credit_grants=[{"user_id": "user-1", "remaining_credit_units": "20.00"}]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -4303,25 +3635,11 @@ def test_visibility_run_list_endpoint_filters_owner_status_and_limit(monkeypatch
         True,
         raising=False,
     )
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_URL",
-        "https://project.supabase.co",
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {
-            "sub": "user-1",
-            "email": "user@example.com",
-            "role": "authenticated",
-        },
-    )
+    _as_user(monkeypatch, "user-1")
     fake_db = _VisibilityFakeClient(
         visibility_runs=[
             {
-                "id": "run-old",
+                "id": "00000000-0000-4000-8000-00000000d001",
                 "user_id": "user-1",
                 "status": "completed",
                 "source": "api",
@@ -4335,7 +3653,7 @@ def test_visibility_run_list_endpoint_filters_owner_status_and_limit(monkeypatch
                 "summary": {"mention_rate": 50},
             },
             {
-                "id": "run-new",
+                "id": "00000000-0000-4000-8000-00000000d002",
                 "user_id": "user-1",
                 "status": "completed",
                 "source": "api",
@@ -4366,7 +3684,7 @@ def test_visibility_run_list_endpoint_filters_owner_status_and_limit(monkeypatch
             },
         ]
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.get(
@@ -4378,15 +3696,15 @@ def test_visibility_run_list_endpoint_filters_owner_status_and_limit(monkeypatch
     data = resp.json()
     assert data["limit"] == 1
     assert data["has_more"] is True
-    assert data["next_starting_after"] == "run-new"
-    assert [run["run_id"] for run in data["runs"]] == ["run-new"]
+    assert data["next_starting_after"] == "00000000-0000-4000-8000-00000000d002"
+    assert [run["run_id"] for run in data["runs"]] == ["00000000-0000-4000-8000-00000000d002"]
     assert data["runs"][0]["requested_probe_count"] == 3
     assert data["runs"][0]["summary"]["mention_rate"] == 100
     assert "probes" not in data["runs"][0]
     assert "ca_result" not in data["runs"][0]
 
     page_two = client.get(
-        "/v1/visibility/runs?status=completed&limit=1&starting_after=run-new",
+        "/v1/visibility/runs?status=completed&limit=1&starting_after=00000000-0000-4000-8000-00000000d002",
         headers={"Authorization": "Bearer valid-token"},
     )
 
@@ -4394,40 +3712,16 @@ def test_visibility_run_list_endpoint_filters_owner_status_and_limit(monkeypatch
     page_two_data = page_two.json()
     assert page_two_data["has_more"] is False
     assert page_two_data["next_starting_after"] is None
-    assert [run["run_id"] for run in page_two_data["runs"]] == ["run-old"]
+    assert [run["run_id"] for run in page_two_data["runs"]] == ["00000000-0000-4000-8000-00000000d001"]
 
 
-def test_visibility_run_list_rejects_invalid_cursor(monkeypatch):
-    monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(
-        engine_service,
-        "ENABLE_VISIBILITY_ACTION_ENDPOINTS",
-        True,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_URL",
-        "https://project.supabase.co",
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {
-            "sub": "user-1",
-            "email": "user@example.com",
-            "role": "authenticated",
-        },
-    )
-    fake_db = _VisibilityFakeClient(visibility_runs=[])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+@pytest.mark.parametrize("cursor", ["missing-run", "00000000-0000-4000-8000-00000000ffff"])
+@pytest.mark.parametrize("path", ["/v1/visibility/runs", "/v1/content-intelligence/runs", "/v1/tests"])
+def test_lists_reject_a_cursor_that_is_not_in_them(monkeypatch, path, cursor):
+    _as_user(monkeypatch, "user-1")
+    monkeypatch.setattr(engine_service, "get_database", lambda: _VisibilityFakeClient())
 
-    client = TestClient(engine_service.app)
-    resp = client.get(
-        "/v1/visibility/runs?starting_after=missing-run",
-        headers={"Authorization": "Bearer valid-token"},
-    )
+    resp = TestClient(engine_service.app).get(f"{path}?starting_after={cursor}")
 
     assert resp.status_code == 400
     assert resp.json()["detail"]["error"] == "invalid_cursor"
@@ -4459,21 +3753,7 @@ def test_visibility_run_status_endpoint_returns_owner_scoped_compact_results(
         True,
         raising=False,
     )
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_URL",
-        "https://project.supabase.co",
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {
-            "sub": "user-1",
-            "email": "user@example.com",
-            "role": "authenticated",
-        },
-    )
+    _as_user(monkeypatch, "user-1")
     fake_db = _VisibilityFakeClient(
         visibility_runs=[
             {
@@ -4540,7 +3820,7 @@ def test_visibility_run_status_endpoint_returns_owner_scoped_compact_results(
             }
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.get(
@@ -4657,33 +3937,17 @@ def test_visibility_run_status_returns_404_for_other_user(monkeypatch):
         raise AssertionError("Expected non-owned visibility run to be hidden")
 
 
-def test_visibility_run_status_maps_postgrest_no_rows_to_404():
-    class _NotFoundQuery:
-        def select(self, _fields):
-            return self
+def test_unknown_visibility_run_is_404_and_storage_trouble_is_503():
+    run_id = "00000000-0000-4000-8000-0000000000e1"
+    with pytest.raises(engine_service.HTTPException) as missing:
+        engine_service._get_visibility_run_status_for_user(_VisibilityFakeClient(), user_id="user-1", run_id=run_id)
+    assert missing.value.status_code == 404
+    assert missing.value.detail == "Visibility run not found"
 
-        def eq(self, _key, _value):
-            return self
-
-        def single(self):
-            return self
-
-        def execute(self):
-            raise RuntimeError("PGRST116: JSON object requested, multiple (or no) rows returned")
-
-    class _NotFoundClient:
-        def table(self, _name):
-            return _NotFoundQuery()
-
-    with pytest.raises(engine_service.HTTPException) as exc_info:
-        engine_service._get_visibility_run_status_for_user(
-            _NotFoundClient(),
-            user_id="user-1",
-            run_id="fabricated-run-id",
-        )
-
-    assert exc_info.value.status_code == 404
-    assert exc_info.value.detail == "Visibility run not found"
+    broken = SimpleNamespace(table=Mock(side_effect=DatabaseUnavailable("connection lost")))
+    with pytest.raises(engine_service.HTTPException) as unavailable:
+        engine_service._get_visibility_run_status_for_user(broken, user_id="user-1", run_id=run_id)
+    assert unavailable.value.status_code == 503
 
 
 def test_v1_responses_are_not_cacheable():
@@ -4696,29 +3960,6 @@ def test_v1_responses_are_not_cacheable():
 
 
 _CANCEL_RUN_ID = "33333333-3333-4333-8333-333333333333"
-
-
-class _CancelRpcClient:
-    """Minimal fake supabase client for the cancel_visibility_run RPC path."""
-
-    def __init__(self, data):
-        self._data = data
-        self.calls = []
-
-    def rpc(self, fn_name, params):
-        self.calls.append((fn_name, params))
-        data = self._data
-
-        class _Result:
-            def execute(self):
-                class _Resp:
-                    pass
-
-                resp = _Resp()
-                resp.data = data
-                return resp
-
-        return _Result()
 
 
 def _cancel_rpc_payload(**overrides):
@@ -4749,20 +3990,9 @@ def test_cancel_visibility_run_endpoint_maps_refund_and_forwards_owner(monkeypat
     monkeypatch.setattr(
         engine_service, "ENABLE_VISIBILITY_ACTION_ENDPOINTS", True, raising=False
     )
-    monkeypatch.setattr(
-        engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {
-            "sub": "user-1",
-            "email": "user@example.com",
-            "role": "authenticated",
-        },
-    )
-    fake_db = _CancelRpcClient(_cancel_rpc_payload())
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    _as_user(monkeypatch, "user-1")
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: _cancel_rpc_payload()})
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -4781,7 +4011,7 @@ def test_cancel_visibility_run_endpoint_maps_refund_and_forwards_owner(monkeypat
     assert data["settled_credits"] == "228.00"
     assert data["released_credits"] == "372.00"
     assert data["billing_pending"] is False
-    assert fake_db.calls == [
+    assert fake_db.rpc_calls == [
         (
             "cancel_visibility_run",
             {"p_run_id": _CANCEL_RUN_ID, "p_user_id": "user-1"},
@@ -4790,7 +4020,7 @@ def test_cancel_visibility_run_endpoint_maps_refund_and_forwards_owner(monkeypat
 
 
 def test_cancel_visibility_run_drain_reports_billing_pending():
-    fake_db = _CancelRpcClient(
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: 
         _cancel_rpc_payload(
             run_status="running",
             newly_cancelled_count=28,
@@ -4801,7 +4031,7 @@ def test_cancel_visibility_run_drain_reports_billing_pending():
             released_credits=0,
             billing_pending=True,
         )
-    )
+    })
 
     response = engine_service._cancel_visibility_run_for_user(
         fake_db, user_id="user-1", run_id=_CANCEL_RUN_ID
@@ -4815,7 +4045,7 @@ def test_cancel_visibility_run_drain_reports_billing_pending():
 
 
 def test_cancel_visibility_run_maps_not_found_and_forwards_owner():
-    fake_db = _CancelRpcClient({"not_found": True})
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: {"not_found": True}})
 
     try:
         engine_service._cancel_visibility_run_for_user(
@@ -4825,18 +4055,18 @@ def test_cancel_visibility_run_maps_not_found_and_forwards_owner():
         assert exc.status_code == 404
     else:
         raise AssertionError("Expected non-owned visibility run cancel to be hidden")
-    assert fake_db.calls == [("cancel_visibility_run", {"p_run_id": _CANCEL_RUN_ID, "p_user_id": "user-1"})]
+    assert fake_db.rpc_calls == [("cancel_visibility_run", {"p_run_id": _CANCEL_RUN_ID, "p_user_id": "user-1"})]
 
 
 def test_cancel_visibility_run_maps_already_terminal_response():
-    fake_db = _CancelRpcClient(
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: 
         _cancel_rpc_payload(
             run_status="partially_completed",
             already_terminal=True,
             newly_cancelled_count=0,
             released_credits=0,
         )
-    )
+    })
 
     response = engine_service._cancel_visibility_run_for_user(
         fake_db, user_id="user-1", run_id=_CANCEL_RUN_ID
@@ -4875,7 +4105,7 @@ def test_visibility_run_request_normalizes_blank_idempotency_key():
 
 
 def test_cancel_visibility_run_rejects_non_uuid_run_id():
-    fake_db = _CancelRpcClient(_cancel_rpc_payload())
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: _cancel_rpc_payload()})
 
     try:
         engine_service._cancel_visibility_run_for_user(
@@ -4885,7 +4115,7 @@ def test_cancel_visibility_run_rejects_non_uuid_run_id():
         assert exc.status_code == 404
     else:
         raise AssertionError("Expected non-UUID run id to 404")
-    assert fake_db.calls == []
+    assert fake_db.rpc_calls == []
 
 
 def test_cancel_visibility_run_endpoint_enforces_suspension(monkeypatch):
@@ -4893,20 +4123,9 @@ def test_cancel_visibility_run_endpoint_enforces_suspension(monkeypatch):
     monkeypatch.setattr(
         engine_service, "ENABLE_VISIBILITY_ACTION_ENDPOINTS", True, raising=False
     )
-    monkeypatch.setattr(
-        engine_service, "SUPABASE_URL", "https://project.supabase.co", raising=False
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {
-            "sub": "user-1",
-            "email": "user@example.com",
-            "role": "authenticated",
-        },
-    )
-    fake_db = _CancelRpcClient(_cancel_rpc_payload())
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    _as_user(monkeypatch, "user-1")
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: _cancel_rpc_payload()})
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     suspension_checks = []
 
@@ -4926,7 +4145,7 @@ def test_cancel_visibility_run_endpoint_enforces_suspension(monkeypatch):
 
     assert resp.status_code == 403
     assert suspension_checks == ["user-1"]
-    assert fake_db.calls == []
+    assert fake_db.rpc_calls == []
 
 
 def test_cancel_visibility_run_endpoint_is_disabled_by_default(monkeypatch):
@@ -4953,8 +4172,8 @@ def test_internal_mcp_cancel_visibility_run_requires_secret(monkeypatch):
     monkeypatch.setattr(
         engine_service, "_enforce_profile_not_suspended", lambda *a, **kw: None
     )
-    fake_db = _CancelRpcClient(_cancel_rpc_payload())
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    fake_db = FakeDatabase({"cancel_visibility_run": lambda _arguments: _cancel_rpc_payload()})
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
 
@@ -4973,7 +4192,7 @@ def test_internal_mcp_cancel_visibility_run_requires_secret(monkeypatch):
     data = resp.json()
     assert data["cancelled_now"] == 31
     assert data["released_credits"] == "372.00"
-    assert fake_db.calls[-1] == (
+    assert fake_db.rpc_calls[-1] == (
         "cancel_visibility_run",
         {"p_run_id": _CANCEL_RUN_ID, "p_user_id": "user-1"},
     )
@@ -5276,6 +4495,17 @@ def test_create_visibility_run_rejects_excessive_probe_count_before_queue(
     assert fake_db.tables["visibility_probes"] == []
     assert fake_db.tables["credit_ledger"] == []
     assert fake_db.rpc_calls == []
+
+
+@pytest.mark.parametrize("skipped,reason", [(0, None), (1, "insufficient_credits")])
+def test_repeated_create_call_tells_skipped_probes_from_cancelled_ones(skipped, reason):
+    response = engine_service._existing_visibility_response({
+        "id": "run-1", "status": "cancelled", "requested_probe_count": 2, "queued_probe_count": 0,
+        "cancelled_probe_count": 2, "metadata": {"skipped_probe_count": skipped},
+    })
+
+    assert response.status == "cancelled"
+    assert (response.skipped_probe_count, response.skipped_reason) == (skipped, reason)
 
 
 def test_create_visibility_run_returns_existing_idempotent_run(monkeypatch):
@@ -6001,10 +5231,10 @@ def test_visibility_probe_worker_endpoint_processes_bounded_batch(monkeypatch):
     monkeypatch.setattr(engine_service, "ENABLE_VISIBILITY_PROBE_WORKER", True, raising=False)
     fake_db = object()
     calls = []
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
-    def fake_process(supabase_client, **kwargs):
-        calls.append((supabase_client, kwargs))
+    def fake_process(db, **kwargs):
+        calls.append((db, kwargs))
         return {
             "claimed_count": 1,
             "completed_count": 1,
@@ -6197,8 +5427,6 @@ def test_format_ci_explanation_is_band_first():
         engine_service._format_ci_explanation("Strong", 88)
         == "Content Intelligence score: 'Strong'."
     )
-    assert engine_service._format_ci_explanation(None, 88) == "Content Intelligence analysis completed."
-    assert engine_service._format_ci_explanation(None, None) == "Analysis completed. Score unavailable."
 
 
 def test_format_ci_explanation_verb_tracks_previous_score():
@@ -6239,33 +5467,17 @@ def test_ci_score_crossed_alert_threshold_never_fires_on_first_run():
     assert engine_service._ci_score_crossed_alert_threshold(70, 30, is_first_run=False) is True
 
 
-def test_ci_score_crossed_alert_threshold_normalizes_legacy_numeric_values():
-    assert engine_service._canonical_ci_alert_threshold(75) == 70
-    assert engine_service._canonical_ci_alert_threshold(60) == 55
-    assert engine_service._canonical_ci_alert_threshold(20) == 40
-    assert engine_service._ci_score_crossed_alert_threshold(75, 72) is False
-    assert engine_service._ci_score_crossed_alert_threshold(75, 69) is True
-
-
 # ── AC Alert Threshold Tests ────────────────────────────────────────────────
 
 
-def test_canonical_ac_alert_threshold_validates_values():
-    """AC thresholds must be exactly 20, 30, or 50. Invalid values default to 20."""
-    # Valid thresholds
-    assert engine_service._canonical_ac_alert_threshold(20) == 20
-    assert engine_service._canonical_ac_alert_threshold(30) == 30
-    assert engine_service._canonical_ac_alert_threshold(50) == 50
-    # Invalid thresholds default to 20 (Moderate)
-    assert engine_service._canonical_ac_alert_threshold(25) == 20
-    assert engine_service._canonical_ac_alert_threshold(0) == 20
-    assert engine_service._canonical_ac_alert_threshold(100) == 20
-    # None returns None (alerts disabled)
-    assert engine_service._canonical_ac_alert_threshold(None) is None
-    # String that can be cast to valid int
-    assert engine_service._canonical_ac_alert_threshold("30") == 30
-    # Invalid string defaults to 20
-    assert engine_service._canonical_ac_alert_threshold("invalid") is None
+def test_alert_thresholds_are_used_exactly_as_given():
+    assert engine_service._ci_score_crossed_alert_threshold(75, 74) is True
+    assert engine_service._ci_score_crossed_alert_threshold(75, 75) is False
+    assert engine_service._ac_drop_crossed_alert_threshold(25, 60, 35) is True
+    assert engine_service._ac_drop_crossed_alert_threshold(25, 60, 36) is False
+    # 0 means no alert.
+    assert engine_service._ci_score_crossed_alert_threshold(0, 0) is False
+    assert engine_service._ac_drop_crossed_alert_threshold(0, 60, 10) is False
 
 
 def test_ac_drop_crossed_alert_threshold_basic():
@@ -6308,12 +5520,9 @@ def test_ac_drop_crossed_alert_threshold_handles_edge_cases():
 def test_run_managed_has_no_plan_based_run_limit(monkeypatch, credits_not_enforced):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-3",
-        "email": "limit@example.com",
-    })
+    _as_user(monkeypatch, "user-3")
 
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "00000000-0000-4000-8000-000000000101",
             "user_id": "user-3",
@@ -6323,7 +5532,7 @@ def test_run_managed_has_no_plan_based_run_limit(monkeypatch, credits_not_enforc
             "test_type": "content_intelligence",
         }
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     executed = {"called": False}
 
@@ -6351,12 +5560,9 @@ def test_run_managed_has_no_plan_based_run_limit(monkeypatch, credits_not_enforc
 def test_run_managed_blocks_fourth_active_user_run(monkeypatch):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-busy",
-        "email": "busy@example.com",
-    })
+    _as_user(monkeypatch, "user-busy")
 
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "00000000-0000-4000-8000-000000000101",
             "user_id": "user-busy",
@@ -6366,7 +5572,7 @@ def test_run_managed_blocks_fourth_active_user_run(monkeypatch):
             "test_type": "content_intelligence",
         }
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
     monkeypatch.setattr(engine_service, "_execute_ci_run", lambda **kwargs: (_ for _ in ()).throw(AssertionError("run executed")))
 
     engine_service._active_managed_runs_by_user["user-busy"] = engine_service._MAX_ACTIVE_MANAGED_RUNS_PER_USER
@@ -6384,35 +5590,48 @@ def test_run_managed_blocks_fourth_active_user_run(monkeypatch):
     assert fake_db.run_inserts == []
 
 
-def test_run_managed_requires_a_supabase_user_token(monkeypatch):
-    """A static bearer value is never accepted: saved test runs need a user JWT."""
+def test_a_managed_run_limit_of_zero_means_no_limit(monkeypatch):
+    monkeypatch.setattr(engine_service, "_MAX_ACTIVE_MANAGED_RUNS_PER_USER", 0)
+    monkeypatch.setattr(engine_service, "_active_managed_runs_by_user", {"user-1": 50})
 
-    monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://auth.example.test", raising=False)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: pytest.fail("no storage before auth"))
+    engine_service._acquire_managed_run_slot("user-1")
+    engine_service._release_managed_run_slot("user-1")
 
-    client = TestClient(engine_service.app)
-    resp = client.post(
+    assert engine_service._active_managed_runs_by_user == {"user-1": 50}
+
+
+@pytest.mark.parametrize("scopes,status", [(None, 401), (["tests:read", "runs:read"], 403)])
+def test_run_managed_requires_an_api_key_that_may_run_tests(monkeypatch, scopes, status):
+    raw_key = generate_api_key()
+    keys = [] if scopes is None else [{
+        "id": "api-key-1", "user_id": "user-1", "name": "Reports", "key_hash": hash_api_key(raw_key),
+        "scopes": scopes, "status": "active", "revoked_at": None, "expires_at": None,
+    }]
+    fake_db = _FakeDatabase([{
+        "id": "00000000-0000-4000-8000-000000000101", "user_id": "user-1", "url": "https://example.com",
+        "test_type": "content_intelligence",
+    }], api_keys=keys)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "_execute_ci_run", lambda **kwargs: pytest.fail("no run without the right key"))
+
+    resp = TestClient(engine_service.app).post(
         "/v1/tests/00000000-0000-4000-8000-000000000101/run",
-        headers={"Authorization": "Bearer static-shared-token"},
+        headers={"Authorization": f"Bearer {raw_key}"},
     )
 
-    assert resp.status_code == 401
-    assert resp.json()["detail"] == "Invalid or expired token"
+    assert resp.status_code == status
+    assert fake_db.run_inserts == []
 
 
 @pytest.mark.parametrize("test_type", [None, "content_intelligence", "ai_citations"])
 def test_run_managed_returns_404_for_missing_or_unowned_test(monkeypatch, test_type):
     monkeypatch.setattr(engine_service, "_enforce_profile_not_suspended", lambda *a: None)
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-4",
-        "email": "missing@example.com",
-    })
+    _as_user(monkeypatch, "user-4")
     rows = [] if test_type is None else [{"id": "00000000-0000-4000-8000-000000000101", "user_id": "other-user",
         "test_type": test_type, "url": "https://example.test"}]
-    db = _FakeSupabaseClient(rows)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: db)
+    db = _FakeDatabase(rows)
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
     work_calls = []
     def forbidden(*args, **kwargs):
         work_calls.append((args, kwargs))
@@ -6430,12 +5649,9 @@ def test_run_managed_returns_404_for_missing_or_unowned_test(monkeypatch, test_t
 
 def test_run_managed_rejects_unsafe_url_before_usage_and_audits(monkeypatch):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-unsafe",
-        "email": "unsafe@example.com",
-    })
+    _as_user(monkeypatch, "user-unsafe")
 
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "00000000-0000-4000-8000-000000000101",
             "user_id": "user-unsafe",
@@ -6445,7 +5661,7 @@ def test_run_managed_rejects_unsafe_url_before_usage_and_audits(monkeypatch):
             "test_type": "content_intelligence",
         }
     ])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post("/v1/tests/00000000-0000-4000-8000-000000000101/run", headers={"Authorization": "Bearer any-token"})
@@ -6458,12 +5674,9 @@ def test_run_managed_rejects_unsafe_url_before_usage_and_audits(monkeypatch):
 
 def test_run_managed_blocks_suspended_profile(monkeypatch):
     monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {
-        "user_id": "user-suspended",
-        "email": "suspended@example.com",
-    })
+    _as_user(monkeypatch, "user-suspended")
 
-    fake_db = _FakeSupabaseClient(
+    fake_db = _FakeDatabase(
         [
             {
                 "id": "00000000-0000-4000-8000-000000000101",
@@ -6483,7 +5696,7 @@ def test_run_managed_blocks_suspended_profile(monkeypatch):
             }
         ],
     )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post("/v1/tests/00000000-0000-4000-8000-000000000101/run", headers={"Authorization": "Bearer any-token"})
@@ -6492,218 +5705,6 @@ def test_run_managed_blocks_suspended_profile(monkeypatch):
     assert resp.json()["detail"] == "Account suspended"
     assert fake_db.run_inserts == []
     assert fake_db.security_events[0]["event_type"] == "blocked_suspended_user"
-
-
-def test_provider_health_excludes_suspended_users(monkeypatch):
-    """Errors from suspended accounts do not count toward shared provider status."""
-
-    monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://example.supabase.co", raising=False)
-    monkeypatch.setattr(engine_service, "SUPABASE_SERVICE_ROLE_KEY", "service-role", raising=False)
-    engine_service._provider_health_cache["computed_at"] = 0.0
-    engine_service._provider_health_cache["payload"] = None
-
-    suspended_id = "00000000-0000-4000-8000-0000000000aa"
-    recent_iso = engine_service.datetime.now(engine_service.timezone.utc).isoformat()
-    fake_db = _FakeSupabaseClient(
-        [],
-        runs=[
-            {
-                "created_at": recent_iso,
-                "user_id": suspended_id,
-                "ca_result": {"results": [{"platform": "openai", "error": "503"} for _ in range(5)]},
-            },
-            {
-                "created_at": recent_iso,
-                "user_id": "healthy-user",
-                "ca_result": {"results": [{"platform": "openai", "response_text": "ok"} for _ in range(5)]},
-            },
-        ],
-        profiles=[
-            {"id": "healthy-user", "suspended_at": None},
-            {"id": suspended_id, "suspended_at": "2026-05-19T16:00:00+00:00"},
-        ],
-        visibility_probes=[
-            {
-                "run_id": "suspended-infra-run",
-                "completed_at": recent_iso,
-                "user_id": suspended_id,
-                "platform": "gemini",
-                "status": "errored",
-            }
-            for _ in range(5)
-        ]
-        + [
-            {
-                "run_id": "healthy-infra-run",
-                "completed_at": recent_iso,
-                "user_id": "healthy-user",
-                "platform": "gemini",
-                "status": "succeeded",
-            }
-            for _ in range(3)
-        ],
-    )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.get("/api/provider_health")
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert payload["providers"]["openai"]["status"] == "operational"
-    assert payload["providers"]["openai"]["sample_size"] == 5
-    assert payload["providers"]["gemini"]["status"] == "operational"
-    assert payload["providers"]["gemini"]["sample_size"] == 3
-
-
-def test_provider_health_combines_legacy_and_infrastructure_runs(monkeypatch):
-    monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_URL",
-        "https://example.supabase.co",
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_SERVICE_ROLE_KEY",
-        "service-role",
-        raising=False,
-    )
-    engine_service._provider_health_cache["computed_at"] = 0.0
-    engine_service._provider_health_cache["payload"] = None
-
-    recent_iso = engine_service.datetime.now(engine_service.timezone.utc).isoformat()
-    fake_db = _FakeSupabaseClient(
-        [],
-        runs=[
-            {
-                "created_at": recent_iso,
-                "user_id": "healthy-user",
-                "ca_result": {
-                    "results": [
-                        {"platform": "openai", "response_text": "ok"} for _ in range(3)
-                    ]
-                },
-            }
-        ],
-        profiles=[{"id": "healthy-user", "suspended_at": None}],
-        visibility_probes=[
-            {
-                "run_id": "infra-run",
-                "completed_at": recent_iso,
-                "user_id": "healthy-user",
-                "platform": "gemini",
-                "status": "succeeded",
-            }
-            for _ in range(3)
-        ],
-    )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.get("/api/provider_health")
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert payload["providers"]["openai"]["status"] == "operational"
-    assert payload["providers"]["openai"]["sample_size"] == 3
-    assert payload["providers"]["gemini"]["status"] == "operational"
-    assert payload["providers"]["gemini"]["sample_size"] == 3
-
-
-def test_provider_health_returns_well_shaped_fallback_without_supabase(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "", raising=False)
-    monkeypatch.setattr(engine_service, "SUPABASE_SERVICE_ROLE_KEY", "", raising=False)
-    engine_service._provider_health_cache["computed_at"] = 0.0
-    engine_service._provider_health_cache["payload"] = None
-
-    client = TestClient(engine_service.app)
-    resp = client.get("/api/provider_health")
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert set(payload["providers"]) == {"perplexity", "openai", "grok", "gemini"}
-    assert all(
-        provider["status"] == "unknown" for provider in payload["providers"].values()
-    )
-    assert payload["computed_at"]
-
-
-def test_provider_health_probe_loader_paginates_past_supabase_row_limit():
-    recent_iso = engine_service.datetime.now(engine_service.timezone.utc).isoformat()
-    fake_db = _FakeSupabaseClient(
-        [],
-        visibility_probes=[
-            {
-                "run_id": f"infra-run-{index // 400}",
-                "completed_at": recent_iso,
-                "user_id": "healthy-user",
-                "platform": "gemini",
-                "status": "succeeded",
-            }
-            for index in range(1200)
-        ],
-    )
-
-    rows = engine_service._load_recent_provider_health_probes(
-        fake_db,
-        cutoff_iso=recent_iso,
-    )
-
-    assert len(rows) == 1200
-
-
-def test_provider_health_keeps_legacy_signal_when_probe_read_fails(monkeypatch):
-    monkeypatch.setattr(engine_service, "_init_engine", lambda: None)
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_URL",
-        "https://example.supabase.co",
-        raising=False,
-    )
-    monkeypatch.setattr(
-        engine_service,
-        "SUPABASE_SERVICE_ROLE_KEY",
-        "service-role",
-        raising=False,
-    )
-    engine_service._provider_health_cache["computed_at"] = 0.0
-    engine_service._provider_health_cache["payload"] = None
-
-    recent_iso = engine_service.datetime.now(engine_service.timezone.utc).isoformat()
-
-    class ProbeReadFailureClient(_FakeSupabaseClient):
-        def table(self, name):
-            if name == "visibility_probes":
-                raise RuntimeError("temporary probe read failure")
-            return super().table(name)
-
-    fake_db = ProbeReadFailureClient(
-        [],
-        runs=[
-            {
-                "created_at": recent_iso,
-                "user_id": "healthy-user",
-                "ca_result": {
-                    "results": [
-                        {"platform": "openai", "response_text": "ok"} for _ in range(3)
-                    ]
-                },
-            }
-        ],
-        profiles=[{"id": "healthy-user", "suspended_at": None}],
-    )
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: fake_db)
-
-    client = TestClient(engine_service.app)
-    resp = client.get("/api/provider_health")
-
-    assert resp.status_code == 200
-    payload = resp.json()
-    assert payload["providers"]["openai"]["status"] == "operational"
-    assert payload["providers"]["openai"]["sample_size"] == 3
 
 
 def test_engine_health_is_public():
@@ -6772,7 +5773,7 @@ def test_scheduled_ci_runs_static_without_a_browser(monkeypatch):
     # Keep the test from creating real directories under the user's home.
     monkeypatch.setattr(engine_service, "_build_run_dir", lambda *a, **kw: None)
 
-    # Build a fake supabase client that tracks writes
+    # A database that keeps every write
     db_writes = []
 
     class TrackingClient:
@@ -6781,7 +5782,7 @@ def test_scheduled_ci_runs_static_without_a_browser(monkeypatch):
         def rpc(self, *a, **kw):
             db_writes.append(("rpc", a, kw))
             class R:
-                def execute(self): return _FakeResponse({"already_completed": False})
+                def execute(self): return SimpleNamespace(data={"already_completed": False})
             return R()
 
     class TrackingTable:
@@ -6793,7 +5794,7 @@ def test_scheduled_ci_runs_static_without_a_browser(monkeypatch):
         def order(self, *a, **kw): return self
         def limit(self, *a): return self
         def execute(self):
-            return _FakeResponse([])  # no previous runs
+            return SimpleNamespace(data=[])  # no previous runs
         def update(self, payload):
             self.writes.append(("update", self.name, payload))
             return self
@@ -6806,7 +5807,7 @@ def test_scheduled_ci_runs_static_without_a_browser(monkeypatch):
         def is_(self, *a): return self
 
     result = engine_service._run_scheduled_ci_test(
-        supabase_client=TrackingClient(),
+        db=TrackingClient(),
         test={"id": "ci-busy", "user_id": "u1", "url": "https://example.com", "alert_threshold": None,
               "_schedule_claim": "claim-busy"},
         test_id="ci-busy",
@@ -6832,7 +5833,7 @@ def test_scheduled_ci_runs_static_without_a_browser(monkeypatch):
 def test_scheduled_ci_test_uses_score_depth(monkeypatch):
     """Scheduled CI should stay lighter than manual full-depth CI by default."""
 
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "ci-scheduled",
             "_schedule_claim": "claim-ci",
@@ -6870,7 +5871,7 @@ def test_scheduled_ci_test_uses_score_depth(monkeypatch):
     )
 
     result = engine_service._run_scheduled_ci_test(
-        supabase_client=fake_db,
+        db=fake_db,
         test=fake_db.tests["ci-scheduled"],
         test_id="ci-scheduled",
         user_id="u1",
@@ -6892,7 +5893,7 @@ def test_scheduled_ci_test_uses_score_depth(monkeypatch):
 
 
 def test_scheduled_ac_test_persists_visibility_rollup(monkeypatch):
-    fake_db = _FakeSupabaseClient([
+    fake_db = _FakeDatabase([
         {
             "id": "ac-scheduled",
             "_schedule_claim": "claim-ac",
@@ -6944,7 +5945,7 @@ def test_scheduled_ac_test_persists_visibility_rollup(monkeypatch):
     })
 
     result = engine_service._run_scheduled_ac_test(
-        supabase_client=fake_db,
+        db=fake_db,
         test=fake_db.tests["ac-scheduled"],
         test_id="ac-scheduled",
         user_id="u1",
@@ -7179,14 +6180,19 @@ def test_scheduler_tick_respects_batch_size(monkeypatch):
                 row = all_tests.pop(0) if all_tests else None
                 if row:
                     row["_schedule_claim"] = "claim-" + row["id"]
-                return SimpleNamespace(execute=lambda: _FakeResponse(row))
-            assert name in {"finish_scheduled_test_claim", "reconcile_credit_settlements"}
-            return SimpleNamespace(execute=lambda: _FakeResponse(True))
+                return SimpleNamespace(execute=lambda: SimpleNamespace(data=row))
+            assert name in {
+                "close_interrupted_scheduled_tests",
+                "release_interrupted_actions",
+                "finish_scheduled_test_claim",
+                "reconcile_credit_settlements",
+            }
+            return SimpleNamespace(execute=lambda: SimpleNamespace(data=True))
 
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: FakeSchedulerClient())
+    monkeypatch.setattr(engine_service, "get_database", lambda: FakeSchedulerClient())
 
     run_calls = []
-    def fake_run_scheduled_test(supabase_client, test):
+    def fake_run_scheduled_test(db, test):
         run_calls.append(test["id"])
         return {"test_id": test["id"], "status": "pass"}
 
@@ -7214,10 +6220,10 @@ def test_scheduler_tick_skips_when_a_tick_is_already_running(monkeypatch):
 
     def _should_not_run():
         raise AssertionError(
-            "_get_supabase_client must not be called while another tick holds the lock"
+            "get_database must not be called while another tick holds the lock"
         )
 
-    monkeypatch.setattr(engine_service, "_get_supabase_client", _should_not_run)
+    monkeypatch.setattr(engine_service, "get_database", _should_not_run)
 
     client = TestClient(engine_service.app)
     assert engine_service._scheduler_tick_lock.acquire(blocking=False)
@@ -7233,7 +6239,7 @@ def test_scheduler_tick_skips_when_a_tick_is_already_running(monkeypatch):
 
 
 def test_internal_mcp_list_endpoints_forward_starting_after(monkeypatch):
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: object())
+    monkeypatch.setattr(engine_service, "get_database", lambda: object())
     monkeypatch.setattr(engine_service, "_enforce_profile_not_suspended", lambda *a, **k: None)
     monkeypatch.setattr(engine_service, "_require_toolbox_action_endpoints_enabled", lambda: None)
     monkeypatch.setattr(engine_service, "_require_visibility_action_endpoints_enabled", lambda: None)
@@ -7283,34 +6289,9 @@ def test_internal_mcp_list_endpoints_forward_starting_after(monkeypatch):
 def test_internal_mcp_run_result_points_direct_url_runs_at_status_tools(monkeypatch):
     monkeypatch.setattr(engine_service, "_enforce_profile_not_suspended", lambda *a: None)
 
-    class _Table:
-        def __init__(self, name):
-            self._name = name
-
-        def select(self, *_args, **_kwargs):
-            return self
-
-        def eq(self, *_args, **_kwargs):
-            return self
-
-        def limit(self, *_args, **_kwargs):
-            return self
-
-        def single(self):
-            return self
-
-        def execute(self):
-            if self._name == "runs":
-                raise Exception("PGRST116: JSON object requested, multiple (or no) rows returned")
-            if self._name == "content_runs":
-                return type("R", (), {"data": [{"id": "00000000-0000-4000-8000-000000000101"}]})()
-            return type("R", (), {"data": []})()
-
-    class _Client:
-        def table(self, name):
-            return _Table(name)
-
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _Client())
+    run_id = "00000000-0000-4000-8000-000000000101"
+    fake_db = FakeDatabase(content_runs=[{"id": run_id, "user_id": "user-1"}])
+    monkeypatch.setattr(engine_service, "get_database", lambda: fake_db)
 
     client = TestClient(engine_service.app)
     resp = client.post(
@@ -7336,7 +6317,7 @@ def test_internal_mcp_serialize_blocks_bot_challenge_unbilled(monkeypatch, credi
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(engine_service, "process_url", lambda *a, **kw: {"ssr": {
@@ -7367,7 +6348,7 @@ def test_internal_mcp_serialize_stub_content_view_is_non_billable(monkeypatch, c
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     # No title, no body: the real serializer emits only the header stub, which
@@ -7484,7 +6465,7 @@ def _challenge_ssr_envelope(*a, **kw):
 def _mcp_guard_env(monkeypatch):
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(engine_service, "process_url", _challenge_ssr_envelope)
@@ -7568,7 +6549,7 @@ def test_internal_mcp_score_stub_content_is_refused_unbilled(monkeypatch, credit
 
     monkeypatch.setattr(engine_service, "ENABLE_TOOLBOX_ACTION_ENDPOINTS", True, raising=False)
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: _FakeSupabaseClient([], profiles=[{
+    monkeypatch.setattr(engine_service, "get_database", lambda: _FakeDatabase([], profiles=[{
         "id": "user-1", "email": "u@example.com", "suspended_at": None, "suspended_reason": None,
     }]))
     monkeypatch.setattr(engine_service, "process_url", lambda *a, **kw: {"ssr": {
@@ -7663,11 +6644,11 @@ def test_scheduled_ci_alert_suppressed_on_engine_switch(monkeypatch):
         def limit(self, *a): return self
         def update(self, *a): return self
         def insert(self, *a): return self
-        def execute(self): return _FakeResponse([])
+        def execute(self): return SimpleNamespace(data=[])
         def rpc(self, *a, **kw): return self
 
     result = engine_service._run_scheduled_ci_test(
-        supabase_client=_Client(),
+        db=_Client(),
         test={"id": "t1", "user_id": "u1", "url": "https://example.com", "alert_threshold": 70},
         test_id="t1",
         user_id="u1",

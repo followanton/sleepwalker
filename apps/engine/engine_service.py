@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-# Load .env file BEFORE any other imports that read os.environ
+# Load the .env file next to this file BEFORE any other imports that read os.environ
+from pathlib import Path
+
 from dotenv import load_dotenv
-load_dotenv()
+
+load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 import functools
-import hashlib
 import logging
 import math
 import os
@@ -15,6 +17,8 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Dict, Iterable, List, Optional
@@ -23,7 +27,6 @@ from contextvars import ContextVar
 from contextlib import asynccontextmanager, contextmanager
 from uuid import UUID, uuid4
 
-import jwt
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.encoders import jsonable_encoder
@@ -31,7 +34,7 @@ from fastapi.exception_handlers import http_exception_handler, request_validatio
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from sleepwalker.core import process_url
 from sleepwalker.ca_serializer import (
@@ -44,6 +47,7 @@ from sleepwalker.ca_compare import compare_ca_results
 from sleepwalker.ca_prompt_satisfaction import analyze_prompt_satisfaction
 from sleepwalker.ac_prompts import generate_prompts as generate_ac_prompts
 from sleepwalker.ac_query import query_citations, _is_errored_result, _build_summary, _parse_platforms
+from sleepwalker.redaction import provider_key_values, redact_secrets
 from sleepwalker.search_trace import normalize_search_trace, without_search_trace, without_source_lists
 from sleepwalker.storable import storable_json
 from sleepwalker.actions import (
@@ -72,52 +76,48 @@ from sleepwalker.ac_models import (
     visibility_model_catalog_payload,
     visibility_model_roles_payload,
 )
-from sleepwalker.provider_health import (
-    PLATFORMS as _PROVIDER_PLATFORMS,
-    RUNS_PER_PLATFORM as _PROVIDER_HEALTH_RUNS_PER_PLATFORM,
-    TERMINAL_VISIBILITY_PROBE_STATUSES as _PROVIDER_HEALTH_TERMINAL_PROBE_STATUSES,
-    compute_provider_health,
-)
 from sleepwalker.url_safety import UnsafeURL, validate_public_http_url
-from notifications import notify_test_result, smtp_config_problem
-from secret_policy import optional_strong_secret
-from mcp_security import (
-    DEFAULT_MCP_SCOPES,
-    MCP_WRITE_SCOPES,
-    SUPPORTED_MCP_SCOPES,
-    generate_mcp_token,
-    hash_mcp_token,
-    normalize_scopes,
-    token_display_prefix,
+from database import (
+    DatabaseConfigError,
+    DatabaseError,
+    DatabaseUnavailable,
+    RowNotFound,
+    connection_settings,
+    get_database,
 )
+from log_masking import mask_keys_in_logs
+from notifications import notify_test_result, smtp_config_problem
+from request_fields import Country, IdempotencyKey, Language, RunStatusFilter
+from saved_tests import (
+    InvalidSavedTest,
+    LIST_COLUMNS as SAVED_TEST_COLUMNS,
+    changed_columns as changed_saved_test_columns,
+    new_row as new_saved_test_row,
+    public_test,
+)
+from secret_policy import optional_strong_secret
 from api_security import (
-    API_READ_SCOPES,
     API_CONTENT_SCORE_SCOPE,
     API_CONTENT_RUNS_CREATE_SCOPE,
     API_CONTENT_TRENDS_DISCOVER_SCOPE,
     API_PAGES_CONTENT_SERIALIZE_SCOPE,
     API_RUNS_READ_SCOPE,
     API_TESTS_READ_SCOPE,
+    API_TESTS_RUN_SCOPE,
+    API_TESTS_WRITE_SCOPE,
     API_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
     API_VISIBILITY_RUNS_CREATE_SCOPE,
-    API_WRITE_SCOPES,
-    SUPPORTED_API_SCOPES,
     ApiAuthError,
     ApiKeyRecord,
-    api_key_display_prefix,
     bounded_audit_metadata,
-    generate_api_key,
-    hash_api_key,
-    is_plausible_api_key,
-    normalize_api_scopes,
     record_api_audit_event,
+    should_audit_rejection,
     validate_api_key,
 )
 
 logger = logging.getLogger(__name__)
 
 
-_CI_ALERT_BAND_THRESHOLDS = [85, 70, 55, 40]
 HOSTED_MCP_TEST_TYPES = {"content_intelligence", "ai_citations"}
 CI_ANALYSIS_DEPTH_SCORE = "score"
 CI_ANALYSIS_DEPTH_FULL = "full"
@@ -130,10 +130,6 @@ CREDIT_ESTIMATE_CONTENT_SCORE_WITH_TRENDS = Decimal("2.00")
 CREDIT_ESTIMATE_CONTENT_SCORE_WITH_DISCOVERY = Decimal("3.00")
 CREDIT_ESTIMATE_CONTENT_RUN_SCORE = Decimal("3.00")
 CREDIT_ESTIMATE_CONTENT_RUN_FULL = Decimal("6.00")
-
-
-def _env_text(name: str, default: str = "") -> str:
-    return (os.environ.get(name) or default).strip()
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -155,73 +151,43 @@ def _env_int(name: str, default: int) -> int:
         raise RuntimeError(f"{name} must be an integer") from exc
 
 
-def _env_list(name: str, default: str) -> List[str]:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        raw = default
-    return [item.strip() for item in raw.split(",") if item.strip()]
+def _env_list(name: str) -> List[str]:
+    return [item.strip() for item in (os.environ.get(name) or "").split(",") if item.strip()]
 
-
-# --- Supabase ---
-# The service role key bypasses RLS. The engine uses it to read and write
-# tests, runs and queues on behalf of the authenticated user.
-SUPABASE_URL = _env_text("SUPABASE_URL").rstrip("/")
-SUPABASE_SERVICE_ROLE_KEY = _env_text("SUPABASE_SERVICE_ROLE_KEY")
-
-# Optional HS256 verification of Supabase access tokens, for the Supabase CLI
-# local stack and projects without asymmetric signing keys. When unset, only
-# ES256/RS256 tokens verified through the project's JWKS are accepted.
-SUPABASE_JWT_SECRET = _env_text("SUPABASE_JWT_SECRET")
-# Optional: when set, a token's iss claim must equal this value.
-SUPABASE_JWT_ISSUER = _env_text("SUPABASE_JWT_ISSUER")
-_MIN_JWT_SECRET_LENGTH = 32
-if SUPABASE_JWT_SECRET and len(SUPABASE_JWT_SECRET) < _MIN_JWT_SECRET_LENGTH:
-    raise RuntimeError(
-        f"SUPABASE_JWT_SECRET must be at least {_MIN_JWT_SECRET_LENGTH} characters"
-    )
-# SHA-256 of the JWT secret that the Supabase CLI gives every local stack. The
-# value is published in the CLI's source, so anyone can sign access tokens with
-# it. Only the hash is kept here, so the value never appears in code or logs.
-_SUPABASE_CLI_DEFAULT_JWT_SECRET_SHA256 = "a064b502e61d27e94b8717290e5e1b32e36720e9fbdf952ec81a84c07128cb37"  # gitleaks:allow
-
-
-def _is_well_known_jwt_secret(secret: str) -> bool:
-    if not secret:
-        return False
-    digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
-    return hmac.compare_digest(digest, _SUPABASE_CLI_DEFAULT_JWT_SECRET_SHA256)
 
 # --- Shared secrets for internal callers ---
 # Each one is optional: when unset, its routes stay closed. When set, it must
 # be long and random (see secret_policy.py) or the engine refuses to start.
 SCHEDULER_SECRET = optional_strong_secret("SCHEDULER_SECRET") or ""
-# Lets the MCP server act for the user its token belongs to. Treat it like the
-# service role key.
+# Lets the MCP server act for the account its token belongs to. Treat it like the
+# database password.
 ENGINE_INTERNAL_MCP_SECRET = optional_strong_secret("ENGINE_INTERNAL_MCP_SECRET") or ""
 VISIBILITY_WORKER_SECRET = optional_strong_secret("VISIBILITY_WORKER_SECRET") or ""
 
 # Max tests to process per scheduler tick (prevents timeout on large backlogs)
 SCHEDULER_BATCH_SIZE = _env_int("SCHEDULER_BATCH_SIZE", 5)
 
-# API and MCP audit rows older than this many days are deleted by the
-# scheduler tick, at most once a day. Zero or less turns pruning off.
+# Log rows older than this many days are deleted by the scheduler tick, at most
+# once a day. Zero or less turns pruning off.
 AUDIT_RETENTION_DAYS = _env_int("AUDIT_RETENTION_DAYS", 90)
 
 # Larger request bodies are refused with 413 before any handler runs.
 MAX_REQUEST_BODY_BYTES = _env_int("MAX_REQUEST_BODY_BYTES", 2 * 1024 * 1024)
 
-# Per-user guard for backend-owned manual runs. This protects the engine from one
-# account opening multiple tabs or bypassing the UI and starting too many runs at
-# once. The count is per process; move it to a database lease before running
+# Per-user guard for saved-test runs. This protects the engine from one account
+# starting too many runs at once. The count is per process; move it to a database lease before running
 # several engine instances.
 _MAX_ACTIVE_MANAGED_RUNS_PER_USER = _env_int("MAX_ACTIVE_MANAGED_RUNS_PER_USER", 3)
 _active_managed_runs_by_user: Dict[str, int] = {}
 _active_managed_runs_lock = threading.Lock()
+# (user_id, test_id) of each saved test that somebody is running by hand.
+_running_managed_tests: Counter[tuple[str, str]] = Counter()
+_running_managed_tests_lock = threading.Lock()
 
 # The same kind of guard for one-off actions that fetch a page while the
 # request waits (serialization, prompt suggestions, trend discovery, content
-# scoring). It applies to every caller: console sessions, API keys and MCP
-# tokens. Zero or less turns it off. Also counted per process.
+# scoring). It applies to API keys and MCP tokens alike. Zero or less turns it
+# off. Also counted per process.
 _MAX_ACTIVE_PAGE_ACTIONS_PER_USER = _env_int("MAX_ACTIVE_PAGE_ACTIONS_PER_USER", 3)
 _active_page_actions_by_user: Dict[str, int] = {}
 _active_page_actions_lock = threading.Lock()
@@ -245,34 +211,19 @@ ENABLE_VISIBILITY_PROBE_WORKER = _env_flag("ENABLE_VISIBILITY_PROBE_WORKER", Tru
 # account could spend on your provider keys without limit.
 ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT = _env_flag("ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT", True)
 ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT = _env_flag("ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT", True)
-# Write scopes for new MCP tokens and API keys. Set to false to issue only
-# read-only credentials.
-ENABLE_MCP_WRITE_TOKEN_SCOPES = _env_flag("ENABLE_MCP_WRITE_TOKEN_SCOPES", True)
-ENABLE_API_KEY_WRITE_SCOPES = _env_flag("ENABLE_API_KEY_WRITE_SCOPES", True)
 API_KEY_RATE_LIMIT_PER_HOUR = _env_int("API_KEY_RATE_LIMIT_PER_HOUR", 300)
 
-# Browser origins allowed to call the engine (the console).
-ENGINE_CORS_ORIGINS = _env_list(
-    "ENGINE_CORS_ORIGINS",
-    "http://localhost:3000,http://127.0.0.1:3000",
-)
+# Web pages that may call this API from a browser. None by default.
+ENGINE_CORS_ORIGINS = _env_list("ENGINE_CORS_ORIGINS")
 
-# Fail fast on configuration that cannot work. Tests import the module without
-# Supabase credentials and replace the client.
+# Fail fast on configuration that cannot work. Tests import the module without a
+# database and replace it.
 _RUNNING_UNDER_PYTEST = "pytest" in sys.modules
 if not _RUNNING_UNDER_PYTEST:
-    _missing_required = [
-        name
-        for name, value in (
-            ("SUPABASE_URL", SUPABASE_URL),
-            ("SUPABASE_SERVICE_ROLE_KEY", SUPABASE_SERVICE_ROLE_KEY),
-        )
-        if not value
-    ]
-    if _missing_required:
-        raise RuntimeError(
-            "Missing required configuration: " + ", ".join(_missing_required)
-        )
+    try:
+        connection_settings(os.environ.get("DATABASE_URL"))
+    except DatabaseConfigError as exc:
+        raise RuntimeError(f"Missing or invalid configuration: {exc}") from None
 _smtp_problem = smtp_config_problem()
 if _smtp_problem:
     raise RuntimeError(_smtp_problem)
@@ -378,7 +329,7 @@ class _StorableJSONResponse(JSONResponse):
 app = FastAPI(
     title="Sleepwalker Engine API",
     default_response_class=_StorableJSONResponse,
-    version="0.1.0",
+    version="0.2.0",
     docs_url="/docs" if ENABLE_API_DOCS else None,
     redoc_url="/redoc" if ENABLE_API_DOCS else None,
     openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
@@ -415,15 +366,24 @@ async def _storable_validation_exception_handler(request: Request, exc: RequestV
         return _StorableJSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
 
 
+@app.exception_handler(DatabaseUnavailable)
+async def _database_unavailable_handler(request: Request, exc: DatabaseUnavailable):
+    """Say that the database cannot be reached, without its address or error text."""
+
+    logger.error("Database unavailable on %s: %s", _audit_endpoint(request), exc)
+    return JSONResponse({"detail": "The database is not available. Try again in a moment."}, status_code=503)
+
+
 # Added before CORS so CORS wraps it and 413 responses carry CORS headers.
 app.add_middleware(_RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ENGINE_CORS_ORIGINS,
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if ENGINE_CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ENGINE_CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 @app.get("/health")
@@ -459,14 +419,14 @@ class ContentRunCreateRequest(BaseModel):
     """Create a standalone queued Content Intelligence run for a direct URL."""
 
     url: str = Field(..., max_length=MAX_URL_CHARS, description="Target URL to analyse")
-    language: str = Field("en", max_length=20)
-    country: str = Field("US", max_length=20)
+    language: Language = "en"
+    country: Country = "US"
     analysis_depth: str = Field(
         CI_ANALYSIS_DEPTH_FULL,
         max_length=20,
         description="Content Intelligence depth: score|full",
     )
-    idempotency_key: Optional[str] = Field(None, max_length=160)
+    idempotency_key: Optional[IdempotencyKey] = None
 
 
 class ContentRunCreateResponse(BaseModel):
@@ -514,8 +474,41 @@ class ContentRunStatusResponse(ContentRunListItem):
     ca_result: Optional[Dict[str, Any]] = None
 
 
+class SavedTestUpdateRequest(BaseModel):
+    """Changes to a saved test. Fields that are left out stay as they are.
+
+    saved_tests.py checks the values. Unknown names are refused, so a typing
+    mistake is not mistaken for a change.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[_NameText] = None
+    url: Optional[str] = Field(None, max_length=MAX_URL_CHARS)
+    test_type: Optional[_ShortText] = Field(None, description="ai_citations or content_intelligence")
+    schedule: Optional[_ShortText] = Field(None, description="daily or weekly; off or null for no schedule")
+    brand_name: Optional[_NameText] = None
+    prompts: Optional[List[_PromptText]] = Field(None, max_length=MAX_LIST_ITEMS)
+    platforms: Optional[List[_ShortText]] = Field(None, max_length=20)
+    models: Optional[Dict[_ShortText, _ModelId]] = Field(None, max_length=20)
+    competitors: Optional[List[_NameText]] = Field(None, max_length=50)
+    tags: Optional[List[_NameText]] = Field(None, max_length=50)
+    language: Optional[str] = Field(None, max_length=20)
+    country: Optional[str] = Field(None, max_length=20)
+    alert_threshold: Optional[int] = None
+    notify: Optional[bool] = None
+
+
+class SavedTestCreateRequest(SavedTestUpdateRequest):
+    """A new saved test. ai_citations tests also need brand_name and prompts."""
+
+    name: _NameText
+    url: str = Field(..., max_length=MAX_URL_CHARS)
+    test_type: _ShortText = Field(..., description="ai_citations or content_intelligence")
+
+
 class ManagedTestRunResponse(BaseModel):
-    """Canonical response for a backend-owned manual test run."""
+    """The result of running a saved test now."""
 
     test_id: str
     test_type: str
@@ -523,10 +516,7 @@ class ManagedTestRunResponse(BaseModel):
     explanation: str
     url: str
     timestamp: str
-    rule: Optional[str] = None
     run_id: Optional[str] = None
-    run_dir: Optional[str] = None
-    engine_mode: Optional[str] = None
     overall_score: Optional[int] = None
     overall_band: Optional[str] = None
     ca_result: Dict[str, Any] = Field(default_factory=dict)
@@ -539,13 +529,13 @@ class VisibilityProbeInput(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=2000)
     platform: str = Field(..., min_length=1, max_length=40)
     model: Optional[str] = Field(None, max_length=120)
-    language: Optional[str] = Field(None, max_length=20)
-    country: Optional[str] = Field(None, max_length=20)
+    language: Optional[Language] = None
+    country: Optional[Country] = None
     target_entity: Optional[str] = Field(None, max_length=200)
 
 
 class VisibilityRunCreateRequest(BaseModel):
-    """Create a governed AI Visibility run from a matrix or explicit probes."""
+    """A new AI Visibility run: every prompt on every platform, or the probes you name."""
 
     url: str = Field(..., max_length=MAX_URL_CHARS, description="Target URL to test")
     target_entity: str = Field(..., min_length=1, max_length=200)
@@ -553,9 +543,9 @@ class VisibilityRunCreateRequest(BaseModel):
     platforms: List[_ShortText] = Field(default_factory=list, max_length=20)
     probes: List[VisibilityProbeInput] = Field(default_factory=list, max_length=1000)
     competitors: List[_NameText] = Field(default_factory=list, max_length=50)
-    language: str = Field("en", max_length=20)
-    country: str = Field("US", max_length=20)
-    idempotency_key: Optional[str] = Field(None, max_length=160)
+    language: Language = "en"
+    country: Country = "US"
+    idempotency_key: Optional[IdempotencyKey] = None
     # Matrix-mode per-platform model overrides, e.g. {"openai": "gpt-6.1-sol"}.
     # Validated against the visibility model catalog in actions.py; explicit
     # probes use probes[].model instead. GET /v1/visibility/models lists ids.
@@ -563,7 +553,7 @@ class VisibilityRunCreateRequest(BaseModel):
 
 
 class VisibilityRunCreateResponse(BaseModel):
-    """Queued visibility run persisted through the governed action boundary."""
+    """The AI Visibility run that was put into the queue."""
 
     action_decision_id: str
     run_id: str
@@ -713,62 +703,12 @@ class ContentRunWorkerResponse(BaseModel):
     errored_run_ids: List[Any] = Field(default_factory=list)
 
 
-class MCPTokenCreateRequest(BaseModel):
-    """Create a per-user MCP token. Raw token is returned once."""
-
-    name: str = Field("Claude", min_length=1, max_length=80)
-    expires_at: Optional[str] = Field(
-        None,
-        max_length=64,
-        description="Optional ISO timestamp when the token expires",
-    )
-    scopes: Optional[List[_NameText]] = Field(
-        None,
-        max_length=50,
-        description="Optional MCP scopes. Defaults to read-only tests:read and runs:read.",
-    )
-
-
-class MCPTokenListResponse(BaseModel):
-    tokens: List[Dict[str, Any]] = Field(default_factory=list)
-
-
-class ACGeneratePromptsRequest(BaseModel):
+class VisibilityPromptSuggestRequest(BaseModel):
     """Request to generate AI Citations prompts for a URL."""
     url: str = Field(..., max_length=MAX_URL_CHARS, description="Target URL to extract content from")
     brand_name: str = Field(..., max_length=MAX_NAME_CHARS, description="Brand/company name to track")
-    language: Optional[str] = Field(None, max_length=20, description="ISO 639-1 language code (e.g., 'nl', 'ja', 'de') for prompt language")
-    country: Optional[str] = Field(None, max_length=20, description="ISO 3166-1 country code (e.g., 'NL', 'JP', 'EE') for market context")
-
-
-class MCPTokenCreateResponse(BaseModel):
-    token: str
-    token_record: Dict[str, Any]
-
-
-class APIKeyCreateRequest(BaseModel):
-    """Create a per-user public API key. Raw key is returned once."""
-
-    name: str = Field("API key", min_length=1, max_length=80)
-    expires_at: Optional[str] = Field(
-        None,
-        max_length=64,
-        description="Optional ISO timestamp when the key expires",
-    )
-    scopes: Optional[List[_NameText]] = Field(
-        None,
-        max_length=50,
-        description="Optional API scopes. Defaults to the full Sleepwalker API action surface.",
-    )
-
-
-class APIKeyListResponse(BaseModel):
-    keys: List[Dict[str, Any]] = Field(default_factory=list)
-
-
-class APIKeyCreateResponse(BaseModel):
-    key: str
-    key_record: Dict[str, Any]
+    language: Optional[Language] = Field(None, description="Language of the prompts: a code such as nl, ja or de")
+    country: Optional[Country] = Field(None, description="Returned with the prompts, and not used to write them: a code such as NL or JP")
 
 
 class PageContentSerializeRequest(BaseModel):
@@ -785,8 +725,8 @@ class ContentTrendDiscoveryRequest(BaseModel):
 
     url: str = Field(..., min_length=1, max_length=MAX_URL_CHARS)
     extraction_mode: Optional[str] = Field("ssr", max_length=20, description="ssr, csr, or full")
-    language: Optional[str] = Field("en", max_length=20)
-    country: Optional[str] = Field("US", max_length=20)
+    language: Optional[Language] = "en"
+    country: Optional[Country] = "US"
 
 
 class ContentScoreRequest(BaseModel):
@@ -796,8 +736,8 @@ class ContentScoreRequest(BaseModel):
     extraction_mode: Optional[str] = Field("ssr", max_length=20, description="ssr, csr, or full")
     industry: Optional[str] = Field(None, max_length=MAX_NAME_CHARS)
     trends: Optional[List[Dict[str, Any]]] = Field(None, max_length=20)
-    language: Optional[str] = Field("en", max_length=20)
-    country: Optional[str] = Field("US", max_length=20)
+    language: Optional[Language] = "en"
+    country: Optional[Country] = "US"
 
 
 class InternalMCPRequest(BaseModel):
@@ -831,30 +771,45 @@ class InternalMCPRequest(BaseModel):
     results_offset: Optional[int] = None
     results_limit: Optional[int] = None
     competitors: List[_NameText] = Field(default_factory=list, max_length=50)
-    language: Optional[str] = Field(None, max_length=20)
-    country: Optional[str] = Field(None, max_length=20)
-    idempotency_key: Optional[str] = Field(None, max_length=160)
+    language: Optional[Language] = None
+    country: Optional[Country] = None
+    idempotency_key: Optional[IdempotencyKey] = None
     include_probes: Optional[bool] = None
     include_results: Optional[bool] = None
-    status: Optional[str] = Field(None, max_length=MAX_SHORT_TEXT_CHARS)
+    status: RunStatusFilter = None
+
+
+class InternalMCPSavedTestCreateRequest(BaseModel):
+    """A new saved test, sent by the MCP server for the account of a token."""
+
+    user_id: str = Field(..., min_length=1, max_length=MAX_ID_CHARS)
+    test: SavedTestCreateRequest
+
+
+class InternalMCPSavedTestUpdateRequest(BaseModel):
+    """Changes to a saved test, sent by the MCP server for the account of a token."""
+
+    user_id: str = Field(..., min_length=1, max_length=MAX_ID_CHARS)
+    test: SavedTestUpdateRequest
 
 
 def _sanitize_mcp_ca_result(ca_result: Any) -> Any:
-    """Return the UI-visible CI/AC payload for MCP callers.
-
-    MCP is authenticated per user and should expose the same owned run-result
-    content the user can see in Sleepwalker, including AI response text,
-    recommended prompts, gaps, trend explanations, citations, and scoring
-    details. Backend-only artifacts are stripped elsewhere.
-    """
+    """The stored result of a run for its owner: answers, citations, scores and gaps."""
 
     if not isinstance(ca_result, dict):
         return ca_result
-    return dict(ca_result)
+    # "mcp" is the engine's own note on where a run came from and what it cost.
+    return {key: value for key, value in ca_result.items() if key != "mcp"}
 
 
 def _mcp_text(value: Any) -> str:
     return "" if value is None else str(value)
+
+
+def _safe_error_text(error: Any) -> str:
+    """Error text that may be stored and shown. Providers can quote the key in an error."""
+
+    return redact_secrets(error, provider_key_values())
 
 
 def _mcp_test_type_label(test_type: Any) -> str:
@@ -876,23 +831,6 @@ def _mcp_dict(value: Any) -> Dict[str, Any]:
 
 def _mcp_is_errored_ac_result(result: Dict[str, Any]) -> bool:
     return bool(str(result.get("error") or "").strip()) or not bool(str(result.get("response_text") or ""))
-
-
-def _mcp_ac_summary(results: List[Dict[str, Any]]) -> Dict[str, Any]:
-    successful = [item for item in results if not _mcp_is_errored_ac_result(item)]
-    total = len(successful)
-    mentioned = sum(1 for item in successful if item.get("mentioned") or _mcp_mention_types(item))
-    return {
-        "total_prompts": total,
-        "mentioned_count": mentioned,
-        "mention_rate": int(math.ceil((mentioned / total) * 100)) if total else 0,
-        "errored_count": len(results) - total,
-        "attempted_count": len(results),
-        "brand_in_body_count": sum(1 for item in successful if _mcp_dict(item.get("body_mentions")).get("brand_mentioned")),
-        "brand_in_citations_count": sum(1 for item in successful if _mcp_dict(item.get("citation_mentions")).get("brand_mentioned")),
-        "url_in_citations_count": sum(1 for item in successful if _mcp_dict(item.get("citation_mentions")).get("url_mentioned")),
-        "domain_in_citations_count": sum(1 for item in successful if _mcp_dict(item.get("citation_mentions")).get("domain_mentioned")),
-    }
 
 
 def _classify_ac_visibility_band(score: int) -> str:
@@ -1097,15 +1035,18 @@ def _mcp_normalize_group_key(value: Any) -> str:
 
 
 def _mcp_is_not_found_error(exc: Exception) -> bool:
-    text = str(exc).lower()
-    return any(token in text for token in ("pgrst116", "0 rows", "no rows", "json object requested"))
+    return isinstance(exc, RowNotFound)
 
 
 def _mcp_platform_rates(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    """The mention rate of each platform that answered. One that only failed has none."""
+
     rates: Dict[str, int] = {}
     for platform in sorted({_mcp_text(item.get("platform") or "unknown") for item in results}):
         platform_results = [item for item in results if _mcp_text(item.get("platform") or "unknown") == platform]
-        rates[platform] = int(_ac_summary_with_rollup(platform_results).get("mention_rate") or 0)
+        summary = _ac_summary_with_rollup(platform_results)
+        if summary.get("total_prompts"):
+            rates[platform] = int(summary.get("mention_rate") or 0)
     return rates
 
 
@@ -1161,6 +1102,9 @@ def _mcp_ac_summary_values(run: Dict[str, Any], test: Optional[Dict[str, Any]] =
     ca_result = _mcp_dict(run.get("ca_result"))
     results = [item for item in (ca_result.get("results") or []) if isinstance(item, dict)]
     summary = _ac_summary_with_rollup(results) if results else _mcp_dict(ca_result.get("summary"))
+    if summary.get("errored_count") and not summary.get("total_prompts"):
+        # Every question failed, so nothing was measured: no rate, instead of 0%.
+        summary = {**summary, "mention_rate": None}
     derived_score, derived_band = _derive_ac_rollup(ca_result)
     overall_score = run.get("overall_score") if run.get("overall_score") is not None else derived_score
     overall_band = run.get("overall_band") or derived_band
@@ -1231,7 +1175,8 @@ def _build_mcp_run_summary(run: Dict[str, Any], test: Dict[str, Any], previous_r
                         reasons.append(f"{platform} visibility recovered from 0")
         if delta is not None and abs(delta) >= 10:
             reasons.append(f"mention rate changed by {delta:+d} points")
-        if previous and current.get("top_competitor") != previous.get("top_competitor"):
+        # No delta: this is the first run, or one of the two runs got no answers.
+        if delta is not None and current.get("top_competitor") != previous.get("top_competitor"):
             reasons.append("top competitor changed")
         attempted = int(current.get("attempted_count") or 0)
         errored = int(current.get("errored_count") or 0)
@@ -1257,16 +1202,18 @@ def _build_mcp_run_summary(run: Dict[str, Any], test: Dict[str, Any], previous_r
         delta = _mcp_score_delta(current.get("overall_score"), previous.get("overall_score"))
         if delta is not None and abs(delta) >= 10:
             reasons.append(f"overall score changed by {delta:+d} points")
-        if previous and current.get("overall_band") != previous.get("overall_band"):
+        # No delta: this is the first run, or one of the two runs got no score.
+        band_changed = delta is not None and current.get("overall_band") != previous.get("overall_band")
+        if band_changed:
             reasons.append("overall band changed")
-        if int(current.get("new_meaningful_trends_count") or 0) > 0:
+        if delta is not None and int(current.get("new_meaningful_trends_count") or 0) > 0:
             reasons.append("new meaningful trends detected")
         if _mcp_text(current.get("overall_band")).lower() in {"weak", "critical", "poor"}:
             reasons.append("overall band needs attention")
         base.update(current)
         base.update({
             "delta_overall_score": delta,
-            "band_changed": bool(previous and current.get("overall_band") != previous.get("overall_band")),
+            "band_changed": band_changed,
         })
 
     base["meaningful_change"] = bool(reasons)
@@ -1616,13 +1563,13 @@ def _merge_visibility_result_probe_metadata(
 
 
 def _build_and_store_visibility_ca_result(
-    supabase_client,
+    db,
     run_id: str,
 ) -> Dict[str, Any]:
-    """Persist current-dashboard-compatible AC output for a visibility run."""
+    """Store the result summary of a visibility run in the format of a saved run."""
 
     run_resp = (
-        supabase_client.table("visibility_runs")
+        db.table("visibility_runs")
         .select("*")
         .eq("id", run_id)
         .single()
@@ -1633,7 +1580,7 @@ def _build_and_store_visibility_ca_result(
         raise ValueError(f"visibility run not found: {run_id}")
 
     probes_resp = (
-        supabase_client.table("visibility_probes")
+        db.table("visibility_probes")
         .select("*")
         .eq("run_id", run_id)
         .execute()
@@ -1641,7 +1588,7 @@ def _build_and_store_visibility_ca_result(
     probe_rows = _as_rows(probes_resp.data)
 
     results_resp = (
-        supabase_client.table("visibility_probe_results")
+        db.table("visibility_probe_results")
         .select("*")
         .eq("run_id", run_id)
         .execute()
@@ -1653,7 +1600,7 @@ def _build_and_store_visibility_ca_result(
 
     ca_result = _build_visibility_ca_result(run, result_rows)
     (
-        supabase_client.table("visibility_runs")
+        db.table("visibility_runs")
         .update(
             {
                 "compatibility_ca_result": ca_result,
@@ -1676,14 +1623,14 @@ def _build_mcp_view(run: Dict[str, Any], test: Dict[str, Any]) -> Dict[str, Any]
     return {"type": test_type or "unknown"}
 
 
-_QUIET_LOGGERS = ("httpx", "httpcore", "hpack")
+_QUIET_LOGGERS = ("httpx", "httpcore", "hpack", "urllib3", "openai", "google_genai", "psycopg")
 
 
 def _configure_logging() -> None:
     """Log to stdout, and also to SW_LOG_FILE when it is set.
 
-    httpx and httpcore stay at WARNING: at INFO they log every Supabase REST
-    URL, including user ids and key-hash lookups.
+    The HTTP and provider libraries stay at WARNING. At DEBUG they would log whole
+    prompts, answers and page texts.
     """
 
     level_name = (os.environ.get("LOG_LEVEL") or "INFO").strip().upper()
@@ -1703,6 +1650,7 @@ def _configure_logging() -> None:
         handlers=handlers,
     )
     _quiet_http_client_loggers()
+    mask_keys_in_logs()
 
 
 def _quiet_http_client_loggers() -> None:
@@ -1715,21 +1663,6 @@ def _quiet_http_client_loggers() -> None:
 _quiet_http_client_loggers()
 
 
-def _warn_if_jwt_secret_is_well_known() -> None:
-    """Warn loudly at startup when tokens are verified with the CLI's public secret."""
-
-    if not _is_well_known_jwt_secret(SUPABASE_JWT_SECRET):
-        return
-    logger.warning(
-        "Security warning: SUPABASE_JWT_SECRET is the default JWT secret of the "
-        "Supabase CLI's local stack. It is published, so anyone who can reach this "
-        "engine can create access tokens for any user. Use this setup only on your "
-        "own computer. For an instance that other machines can reach, use your own "
-        "Supabase project with its own keys (docs: self-hosting/supabase, "
-        "\"Your own Supabase project\")."
-    )
-
-
 def _init_engine() -> None:
     """Best-effort one-time engine initialisation: logging and boot diagnostics."""
 
@@ -1737,7 +1670,6 @@ def _init_engine() -> None:
         _configure_logging()
     except Exception:  # pragma: no cover - logging failures must not break the API
         logger.exception("Failed to initialise logging")
-    _warn_if_jwt_secret_is_well_known()
     try:
         _log_visibility_model_resolution()
     except Exception:  # pragma: no cover - a logging aid must never block boot
@@ -1889,136 +1821,14 @@ def _safe_run_dir_segment(value: str, fallback: str) -> str:
 def _build_run_dir(url: str, test_id: Optional[str]) -> str:
     """Create and return a fresh artifact directory for one extraction run."""
 
-    from pathlib import Path
-
     netloc = urlsplit(url).netloc
     folder_domain = _safe_run_dir_segment(netloc.split(":")[0], "unknown")
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe_test_id = _safe_run_dir_segment(str(test_id), "") if test_id else ""
-    dir_name = f"{ts}_{safe_test_id}" if safe_test_id else ts
-
-    run_dir = Path(_run_output_base()) / _RUN_DIR_TENANT / folder_domain / dir_name
-    run_dir.mkdir(parents=True, exist_ok=True)
-    return str(run_dir)
-
-
-
-
-_ASYMMETRIC_JWT_ALGORITHMS = frozenset({"ES256", "RS256"})
-# A token with an unknown key id forces at most one JWKS refetch per this many
-# seconds, so made-up key ids cannot turn into a stream of outbound fetches.
-_JWKS_UNKNOWN_KID_REFETCH_SECONDS = 60.0
-_jwks_client: Any = None
-_jwks_client_url = ""
-_jwks_lock = threading.Lock()
-_jwks_last_forced_refetch: Optional[float] = None
-
-
-def _get_jwks_client():
-    """Return the process-wide JWKS client for SUPABASE_URL, creating it once."""
-
-    global _jwks_client, _jwks_client_url
-    jwks_url = f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json"
-    with _jwks_lock:
-        if _jwks_client is None or _jwks_client_url != jwks_url:
-            _jwks_client = jwt.PyJWKClient(
-                jwks_url,
-                cache_keys=True,
-                lifespan=600,
-                timeout=10,
-            )
-            _jwks_client_url = jwks_url
-        return _jwks_client
-
-
-def _jwks_signing_key(kid: str):
-    """Return the JWKS signing key for ``kid``, or None when it is unknown."""
-
-    global _jwks_last_forced_refetch
-    client = _get_jwks_client()
-    key = client.match_kid(client.get_signing_keys(), kid)
-    if key is not None:
-        return key
-    now = time.monotonic()
-    with _jwks_lock:
-        last = _jwks_last_forced_refetch
-        if last is not None and now - last < _JWKS_UNKNOWN_KID_REFETCH_SECONDS:
-            return None
-        _jwks_last_forced_refetch = now
-    # The project may have rotated its keys since the cached set was fetched.
-    return client.match_kid(client.get_signing_keys(refresh=True), kid)
-
-
-def _validate_supabase_jwt(token: str) -> Optional[Dict[str, Any]]:
-    """Verify a Supabase access token. Return its claims, or None when invalid.
-
-    The algorithm in the token header picks the verification path:
-
-    - ES256 or RS256: the signature is checked against the project's JWKS.
-    - HS256: accepted only when SUPABASE_JWT_SECRET is set, and checked with it.
-    - Anything else, including "none", is rejected.
-
-    The audience must be "authenticated", exp and sub must be present, and
-    when SUPABASE_JWT_ISSUER is set the iss claim must equal it.
-    """
-
-    try:
-        header = jwt.get_unverified_header(token)
-    except jwt.InvalidTokenError:
-        return None
-    algorithm = header.get("alg") if isinstance(header, dict) else None
-
-    try:
-        if algorithm == "HS256":
-            if not SUPABASE_JWT_SECRET:
-                logger.warning("Rejected an HS256 token: SUPABASE_JWT_SECRET is not set")
-                return None
-            key: Any = SUPABASE_JWT_SECRET
-        elif algorithm in _ASYMMETRIC_JWT_ALGORITHMS:
-            if not SUPABASE_URL:
-                return None
-            kid = header.get("kid")
-            if not isinstance(kid, str) or not kid:
-                logger.warning("Rejected a token without a key id")
-                return None
-            signing_key = _jwks_signing_key(kid)
-            if signing_key is None:
-                logger.warning("Rejected a token with an unknown key id")
-                return None
-            key = signing_key.key
-        else:
-            logger.warning("Rejected a token with unsupported algorithm %r", str(algorithm)[:20])
-            return None
-
-        required_claims = ["exp", "sub", "aud"]
-        decode_kwargs: Dict[str, Any] = {}
-        if SUPABASE_JWT_ISSUER:
-            required_claims.append("iss")
-            decode_kwargs["issuer"] = SUPABASE_JWT_ISSUER
-        payload = jwt.decode(
-            token,
-            key,
-            algorithms=[algorithm],
-            audience="authenticated",
-            options={"require": required_claims},
-            **decode_kwargs,
-        )
-    except jwt.ExpiredSignatureError:
-        logger.warning("JWT expired")
-        return None
-    except jwt.InvalidAudienceError:
-        logger.warning("JWT invalid audience")
-        return None
-    except jwt.InvalidIssuerError:
-        logger.warning("JWT invalid issuer")
-        return None
-    except jwt.InvalidTokenError as e:
-        logger.warning("JWT validation failed: %s", e)
-        return None
-    except Exception as e:
-        logger.warning("JWT validation error: %s", e)
-        return None
-    return payload if isinstance(payload, dict) else None
+    parent = Path(_run_output_base()) / _RUN_DIR_TENANT / folder_domain
+    parent.mkdir(parents=True, exist_ok=True)
+    # Two runs can start in the same second, so the name ends in random letters.
+    return tempfile.mkdtemp(prefix=f"{ts}_{safe_test_id}_" if safe_test_id else f"{ts}_", dir=parent)
 
 
 def _bearer_token(request: Request) -> str:
@@ -2030,27 +1840,6 @@ def _bearer_token(request: Request) -> str:
     if not token:
         raise HTTPException(status_code=401, detail="Empty bearer token")
     return token
-
-
-def _require_supabase_user_auth(request: Request) -> Dict[str, Any]:
-    """Require a valid Supabase user access token and return the user."""
-
-    if not SUPABASE_URL and not SUPABASE_JWT_SECRET:
-        raise HTTPException(status_code=500, detail="Supabase auth not configured")
-
-    token = _bearer_token(request)
-    payload = _validate_supabase_jwt(token)
-    if not payload or not payload.get("sub"):
-        raise HTTPException(status_code=401, detail="Invalid or expired token")
-
-    user_info = {
-        "user_id": payload.get("sub"),
-        "email": payload.get("email"),
-        "role": payload.get("role"),
-    }
-    _current_user.set(user_info)
-    logger.info("Authenticated Supabase user: %s", user_info.get("user_id"))
-    return user_info
 
 
 def _audit_endpoint(request: Request) -> str:
@@ -2068,74 +1857,56 @@ def _require_public_api_auth(
     *,
     required_scopes: Iterable[str] = (),
 ) -> Dict[str, Any]:
-    """Require either a Supabase user JWT or a scoped Sleepwalker API key.
-
-    Supabase JWTs keep the console compatible with public API routes.
-    Opaque `sw_api_live_...` keys are the external API auth path and must carry
-    the exact scope required by the endpoint.
-    """
+    """Require an API key that carries every scope the route needs."""
 
     token = _bearer_token(request)
-
-    if is_plausible_api_key(token):
-        supabase_client = _get_supabase_client()
-        endpoint = _audit_endpoint(request)
-        try:
-            api_key = validate_api_key(
-                supabase_client,
-                token,
-                required_scopes=required_scopes,
+    db = get_database()
+    endpoint = _audit_endpoint(request)
+    try:
+        api_key = validate_api_key(db, token, required_scopes=required_scopes)
+    except ApiAuthError as exc:
+        if not exc.key_id:
+            # Anyone can send unknown keys, so they are only logged.
+            logger.info("Rejected an unknown API key on %s", endpoint)
+        elif should_audit_rejection(exc.key_id, exc.message):
+            # A real key that cannot be used here: revoked, expired or missing a scope.
+            record_api_audit_event(
+                db,
+                key_id=exc.key_id,
+                user_id=exc.user_id,
+                endpoint=endpoint,
+                method=request.method,
+                success=False,
+                error_code=exc.message,
+                metadata={"required_scopes": list(required_scopes)},
             )
-        except ApiAuthError as exc:
-            if exc.key_id:
-                # A real key that cannot be used here (revoked, expired or
-                # missing a scope). Unknown keys are only logged: anyone can
-                # send those, and storing them would let them fill the database.
-                record_api_audit_event(
-                    supabase_client,
-                    key_id=exc.key_id,
-                    user_id=exc.user_id,
-                    endpoint=endpoint,
-                    method=request.method,
-                    success=False,
-                    error_code=exc.message,
-                    metadata={"required_scopes": list(required_scopes)},
-                )
-            else:
-                logger.info("Rejected an unknown API key on %s", endpoint)
-            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-        _enforce_api_key_rate_limit(
-            supabase_client,
-            api_key,
-            request,
-            required_scopes=required_scopes,
-        )
+    _enforce_api_key_rate_limit(db, api_key, request, required_scopes=required_scopes)
 
-        user_info = {
-            "user_id": api_key.user_id,
-            "api_key_id": api_key.key_id,
-            "api_key_name": api_key.name,
-            "api_scopes": list(api_key.scopes),
-            "actor_type": "api_key",
-        }
-        _current_user.set(user_info)
-        record_api_audit_event(
-            supabase_client,
-            key_id=api_key.key_id,
-            user_id=api_key.user_id,
-            endpoint=endpoint,
-            method=request.method,
-            success=True,
-            metadata={"required_scopes": list(required_scopes)},
-        )
-        return user_info
-
-    return _require_supabase_user_auth(request)
+    user_info = {
+        "user_id": api_key.user_id,
+        "api_key_id": api_key.key_id,
+        "api_key_name": api_key.name,
+        "api_scopes": list(api_key.scopes),
+        "actor_type": "api_key",
+    }
+    _current_user.set(user_info)
+    record_api_audit_event(
+        db,
+        key_id=api_key.key_id,
+        user_id=api_key.user_id,
+        endpoint=endpoint,
+        method=request.method,
+        success=True,
+        metadata={"required_scopes": list(required_scopes)},
+    )
+    _enforce_profile_not_suspended(db, api_key.user_id, request)
+    return user_info
 
 
 def _enforce_api_key_rate_limit(
-    supabase_client,
+    db,
     api_key: ApiKeyRecord,
     request: Request,
     *,
@@ -2147,28 +1918,29 @@ def _enforce_api_key_rate_limit(
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     try:
         resp = (
-            supabase_client.table("api_audit_events")
+            db.table("api_audit_events")
             .select("id")
             .eq("key_id", api_key.key_id)
-            .or_("error_code.is.null,error_code.neq.rate_limited")
+            .differs("error_code", "rate_limited")
             .gte("created_at", cutoff)
             .limit(API_KEY_RATE_LIMIT_PER_HOUR)
             .execute()
         )
         if len(resp.data or []) >= API_KEY_RATE_LIMIT_PER_HOUR:
-            record_api_audit_event(
-                supabase_client,
-                key_id=api_key.key_id,
-                user_id=api_key.user_id,
-                endpoint=_audit_endpoint(request),
-                method=request.method,
-                success=False,
-                error_code="rate_limited",
-                metadata={
-                    "limit_per_hour": API_KEY_RATE_LIMIT_PER_HOUR,
-                    "required_scopes": list(required_scopes),
-                },
-            )
+            if should_audit_rejection(api_key.key_id, "rate_limited"):
+                record_api_audit_event(
+                    db,
+                    key_id=api_key.key_id,
+                    user_id=api_key.user_id,
+                    endpoint=_audit_endpoint(request),
+                    method=request.method,
+                    success=False,
+                    error_code="rate_limited",
+                    metadata={
+                        "limit_per_hour": API_KEY_RATE_LIMIT_PER_HOUR,
+                        "required_scopes": list(required_scopes),
+                    },
+                )
             raise HTTPException(
                 status_code=429,
                 detail={
@@ -2243,14 +2015,6 @@ def _require_visibility_worker_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid visibility worker secret")
 
 
-def get_current_user() -> Optional[Dict[str, Any]]:
-    """Get the authenticated user info for the current request.
-
-    Returns None if no user is authenticated.
-    """
-    return _current_user.get()
-
-
 def _require_uuid(value: Any, *, not_found: str) -> str:
     """Return ``value`` as a canonical UUID string, or raise 404.
 
@@ -2285,7 +2049,7 @@ def _truncate_text(value: Optional[str], limit: int) -> Optional[str]:
 
 
 def _audit_security_event(
-    supabase_client,
+    db,
     event_type: str,
     *,
     severity: str = "warning",
@@ -2299,7 +2063,7 @@ def _audit_security_event(
 ) -> None:
     """Best-effort incident audit. Never block request handling on audit writes."""
     try:
-        supabase_client.table("security_events").insert({
+        db.table("security_events").insert({
             "event_type": event_type,
             "severity": severity,
             "user_id": user_id,
@@ -2315,10 +2079,10 @@ def _audit_security_event(
         logger.warning("security event audit failed (%s): %s", event_type, exc)
 
 
-def _enforce_profile_not_suspended(supabase_client, user_id: str, request: Optional[Request] = None) -> None:
+def _enforce_profile_not_suspended(db, user_id: str, request: Optional[Request] = None) -> None:
     """Require a successful account-status lookup before permitting work."""
     try:
-        resp = supabase_client.table("profiles").select(
+        resp = db.table("profiles").select(
             "id,email,suspended_at,suspended_reason"
         ).eq("id", user_id).single().execute()
     except Exception as exc:
@@ -2332,7 +2096,7 @@ def _enforce_profile_not_suspended(supabase_client, user_id: str, request: Optio
         reason = profile.get("suspended_reason") or "account_suspended"
         logger.warning("Suspended user attempted engine access: user_id=%s", user_id)
         _audit_security_event(
-            supabase_client,
+            db,
             "blocked_suspended_user",
             severity="critical",
             user_id=user_id,
@@ -2360,7 +2124,7 @@ def _get_referer_header() -> Optional[str]:
 
 
 def _fetch_previous_ca_result(
-    supabase_client,
+    db,
     test_id: str,
 ) -> Optional[Dict[str, Any]]:
     """Fetch the most recent successful ca_result for a test.
@@ -2369,10 +2133,10 @@ def _fetch_previous_ca_result(
     """
     try:
         resp = (
-            supabase_client.table("runs")
+            db.table("runs")
             .select("ca_result")
             .eq("test_id", test_id)
-            .not_.is_("ca_result", "null")
+            .not_.is_null("ca_result")
             .order("created_at", desc=True)
             .limit(10)
             .execute()
@@ -2388,7 +2152,7 @@ def _fetch_previous_ca_result(
 
 
 def _format_ci_explanation(
-    overall_band: Optional[str],
+    overall_band: str,
     overall_score: Optional[int],
     ca_result: Optional[Dict[str, Any]] = None,
     previous_score: Optional[int] = None,
@@ -2399,11 +2163,6 @@ def _format_ci_explanation(
     with the verb picked against the previous run's score (improved/dropped/held);
     a run with no history gets the neutral "Content Intelligence score: 'Weak'."
     """
-    if not overall_band:
-        if overall_score is not None:
-            return "Content Intelligence analysis completed."
-        return "Analysis completed. Score unavailable."
-
     label = overall_band.replace("_", " ").title()
     if previous_score is not None and overall_score is not None:
         if overall_score > previous_score:
@@ -2430,67 +2189,35 @@ def _format_ci_explanation(
     return base
 
 
-def _canonical_ci_alert_threshold(alert_threshold: Optional[int]) -> Optional[int]:
-    """Map any legacy numeric CI threshold to the nearest valid alert band floor.
-
-    Alert configuration is band-based in the product (`Strong`, `Good`, `Average`, `Weak`).
-    Older records may still contain raw numeric thresholds like 75 or 20. Normalize them
-    so backend enforcement matches the band shown in the UI.
-    """
-    if alert_threshold is None:
-        return None
-
-    try:
-        threshold = int(alert_threshold)
-    except (TypeError, ValueError):
-        return None
-
-    for lower_bound in _CI_ALERT_BAND_THRESHOLDS:
-        if threshold >= lower_bound:
-            return lower_bound
-
-    return _CI_ALERT_BAND_THRESHOLDS[-1]
-
-
 def _ci_score_crossed_alert_threshold(
     alert_threshold: Optional[int],
     overall_score: Optional[int],
     is_first_run: bool = False,
 ) -> bool:
-    """Notify only when a score drops below the selected band threshold.
+    """Whether a Content Intelligence score is below the test's alert threshold.
 
-    Never fires on the first run (no baseline to compare against).
+    Never on the first run: there is nothing to compare it with.
     """
-    if is_first_run:
+
+    if is_first_run or not alert_threshold or overall_score is None:
         return False
-    canonical_threshold = _canonical_ci_alert_threshold(alert_threshold)
-    return (
-        canonical_threshold is not None
-        and overall_score is not None
-        and overall_score < canonical_threshold
-    )
+    return overall_score < alert_threshold
 
 
-# AC alert thresholds: Moderate (20), Significant (30), Critical (50)
-_AC_ALERT_THRESHOLDS = [20, 30, 50]
+def _ci_alert_text(
+    overall_score: int,
+    overall_band: Optional[str],
+    alert_threshold: int,
+    previous_score: Optional[int],
+) -> str:
+    """What an alert e-mail says about a score. Never text written by an AI model,
+    which a web page could steer."""
 
-
-def _canonical_ac_alert_threshold(alert_threshold: Optional[int]) -> Optional[int]:
-    """Normalize AC alert threshold to valid values (20, 30, 50).
-
-    Returns the threshold if valid, or default (20 = Moderate) if invalid.
-    """
-    if alert_threshold is None:
-        return None
-    try:
-        threshold = int(alert_threshold)
-    except (TypeError, ValueError):
-        return None
-
-    if threshold in _AC_ALERT_THRESHOLDS:
-        return threshold
-    # Default to Moderate (20) if invalid
-    return 20
+    band = f" ({overall_band.replace('_', ' ').lower()})" if overall_band else ""
+    text = f"The content score is {overall_score}{band}, below the alert level of {alert_threshold}."
+    if previous_score is not None:
+        text += f" The previous score was {previous_score}."
+    return text
 
 
 def _ac_drop_crossed_alert_threshold(
@@ -2498,30 +2225,21 @@ def _ac_drop_crossed_alert_threshold(
     previous_rate: Optional[float],
     current_rate: Optional[float],
 ) -> bool:
-    """Check if mention rate dropped by at least the threshold (absolute percentage points).
+    """Whether the mention rate fell by at least the test's alert threshold.
 
-    Never fires on first run (when previous_rate is None).
-
-    Example: previous=30%, current=10%, threshold=20 → drop=20 → triggers alert
-    Example: previous=30%, current=20%, threshold=20 → drop=10 → no alert
+    Both rates are percentages. With a threshold of 20, a fall from 30 to 10
+    alerts and a fall from 30 to 20 does not. Never on the first run.
     """
-    canonical_threshold = _canonical_ac_alert_threshold(alert_threshold)
 
-    # No alert if: no threshold set, no previous rate (first run), or no current rate
-    if canonical_threshold is None or previous_rate is None or current_rate is None:
+    if not alert_threshold or previous_rate is None or current_rate is None:
         return False
-
-    # Calculate absolute drop in percentage points
-    drop = previous_rate - current_rate
-
-    # Alert if drop >= threshold
-    return drop >= canonical_threshold
+    return previous_rate - current_rate >= alert_threshold
 
 
 def _derive_ac_mention_rate(results: List[Dict[str, Any]]) -> Optional[float]:
     """Re-derive mention rate from the per-prompt results array.
 
-    Mirrors `_build_summary` in ac_query.py and `deriveAcRate` on the frontend:
+    Mirrors `_build_summary` in ac_query.py:
     errored prompts are excluded from the denominator and the rate uses
     `math.ceil` (so a single mention in many prompts never rounds to 0%).
 
@@ -2538,12 +2256,14 @@ def _derive_ac_mention_rate(results: List[Dict[str, Any]]) -> Optional[float]:
 
 
 def _fetch_previous_ac_mention_rate(
-    supabase_client,
+    db,
     test_id: str,
 ) -> Optional[float]:
-    """Fetch the mention rate from the most recent AC run for a test.
+    """Fetch the mention rate of the latest AC run of a test that got answers.
 
-    Returns the mention_rate (0-100), or None if no previous run exists.
+    Returns the mention_rate (0-100), or None if there is no such run. A run in
+    which every question failed is skipped, so that a drop is still noticed by
+    the run after it.
 
     NOTE: Re-derives from `ca_result.results` instead of trusting the persisted
     `summary.mention_rate` because runs predating the "honest math" fix have a
@@ -2552,24 +2272,24 @@ def _fetch_previous_ac_mention_rate(
     """
     try:
         resp = (
-            supabase_client.table("runs")
+            db.table("runs")
             .select("ca_result")
             .eq("test_id", test_id)
-            .not_.is_("ca_result", "null")
+            .not_.is_null("ca_result")
             .order("created_at", desc=True)
-            .limit(1)
+            .limit(10)
             .execute()
         )
-        rows = resp.data or []
-        if rows:
-            ca_result = rows[0].get("ca_result") or {}
+        for row in resp.data or []:
+            ca_result = row.get("ca_result") or {}
             results = ca_result.get("results") or []
-            derived = _derive_ac_mention_rate(results)
-            if derived is not None:
-                return derived
-            # Fallback: if results array is missing (unlikely; very old rows),
-            # fall back to the persisted summary value.
-            return (ca_result.get("summary") or {}).get("mention_rate")
+            if results:
+                rate = _derive_ac_mention_rate(results)
+            else:
+                # Very old rows have only the summary.
+                rate = (ca_result.get("summary") or {}).get("mention_rate")
+            if rate is not None:
+                return rate
     except Exception as e:
         logger.warning("Failed to fetch previous AC mention rate for test %s: %s", test_id, e)
     return None
@@ -2667,6 +2387,9 @@ def _run_ci_analysis_from_extraction(
 
         trends = discover_trends(content_view, url=url, language=language, country=country)
         scores = score_content(content_view, trends, url=url, prev_scores=prev_scores, language=language)
+        if scores.get("overall_score") is None:
+            # Ends the run as failed, so that it uses no credits.
+            raise ValueError(f"The page got no score. {scores.get('error') or ''}".strip())
 
         ca_result = {
             "analysis_depth": analysis_depth,
@@ -2703,7 +2426,7 @@ def _run_ci_analysis_from_extraction(
 
         overall_score = scores.get("overall_score")
         overall_band = scores.get("overall_band")
-        status = overall_band.lower() if overall_band else "completed"
+        status = overall_band.lower()
         explanation = _format_ci_explanation(
             overall_band,
             overall_score,
@@ -2713,7 +2436,7 @@ def _run_ci_analysis_from_extraction(
     except Exception as e:
         logger.exception("%s failed for %s: %s", log_context, url, e)
         if status not in ("denied", "site_error"):
-            explanation = f"CI pipeline failed: {e}"
+            explanation = f"CI pipeline failed: {_safe_error_text(e)}"
 
     return {
         "url": url,
@@ -2774,7 +2497,7 @@ def _execute_ci_run(
         )
     except Exception as e:
         logger.exception("CI extraction failed for %s: %s", url, e)
-        explanation = f"CI pipeline failed: {e}"
+        explanation = f"CI pipeline failed: {_safe_error_text(e)}"
         return {
             "url": url,
             "status": status,
@@ -2882,7 +2605,7 @@ def _execute_ac_run(
         return {
             "url": url,
             "status": "fail",
-            "explanation": f"AI Citations query failed: {e}",
+            "explanation": f"AI Citations query failed: {_safe_error_text(e)}",
             "ca_result": {},
         }
 
@@ -2903,6 +2626,18 @@ def _execute_ac_run(
     total = summary.get("total_prompts", 0)
     errored = summary.get("errored_count", 0)
     overall_score, overall_band = _derive_ac_rollup(ac_result)
+
+    if errored and not total:
+        # Nothing was measured, so the run failed and uses no credits.
+        first_error = next((_mcp_text(item.get("error")) for item in results if item.get("error")), "")
+        first_error = " ".join(_safe_error_text(first_error).split())[:300]
+        return {
+            "url": url,
+            "status": "fail",
+            "explanation": f"No answer: all {errored} question(s) failed."
+            + (f" First error: {first_error}" if first_error else ""),
+            "ca_result": ac_result,
+        }
 
     status = "completed"
     platform_label = platform.upper() if platform != "all" else "All platforms"
@@ -2925,37 +2660,31 @@ def _execute_ac_run(
 
 
 def _persist_managed_run(
-    supabase_client,
+    db,
     test: Dict[str, Any],
     user_id: str,
     result: Dict[str, Any],
     now_iso: str,
-) -> None:
-    """Persist a completed backend-owned manual run."""
+) -> Optional[str]:
+    """Store a finished run of a saved test and return the id of the run."""
 
-    run_record: Dict[str, Any] = {
+    run_record = {
         "test_id": test["id"],
         "user_id": user_id,
         "status": result["status"],
         "explanation": result["explanation"],
         "url": result["url"],
-    }
-    if test.get("test_type") not in {"content_intelligence", "ai_citations"}:
-        raise HTTPException(status_code=410, detail="Test type is not supported")
-    run_record.update({
         "ca_result": result.get("ca_result") or None,
         "overall_score": result.get("overall_score"),
         "overall_band": result.get("overall_band"),
-    })
-
-    supabase_client.table("runs").insert(run_record).execute()
-    supabase_client.table("tests").update({
+    }
+    inserted = _as_rows(db.table("runs").insert(run_record).execute().data)
+    db.table("tests").update({
         "status": result["status"],
         "last_run": now_iso,
         "updated_at": now_iso,
     }).eq("id", test["id"]).execute()
-
-
+    return inserted[0].get("id") if inserted else None
 
 
 def _acquire_managed_run_slot(user_id: str) -> None:
@@ -2963,7 +2692,7 @@ def _acquire_managed_run_slot(user_id: str) -> None:
 
     with _active_managed_runs_lock:
         active_count = _active_managed_runs_by_user.get(user_id, 0)
-        if active_count >= _MAX_ACTIVE_MANAGED_RUNS_PER_USER:
+        if 0 < _MAX_ACTIVE_MANAGED_RUNS_PER_USER <= active_count:
             raise HTTPException(
                 status_code=429,
                 detail={
@@ -2974,6 +2703,26 @@ def _acquire_managed_run_slot(user_id: str) -> None:
                 },
             )
         _active_managed_runs_by_user[user_id] = active_count + 1
+
+
+@contextmanager
+def _running_managed_test(user_id: str, test_id: str):
+    """Mark a saved test as running, so that it is not deleted meanwhile.
+
+    Set the mark before reading the test. A deletion holds the same lock, so the run
+    either finds the test gone, or the deletion finds the mark.
+    """
+
+    key = (user_id, test_id)
+    with _running_managed_tests_lock:
+        _running_managed_tests[key] += 1
+    try:
+        yield
+    finally:
+        with _running_managed_tests_lock:
+            _running_managed_tests[key] -= 1
+            if not _running_managed_tests[key]:
+                del _running_managed_tests[key]
 
 
 def _release_managed_run_slot(user_id: str) -> None:
@@ -3022,18 +2771,18 @@ def _page_action_slot(user_id: str):
 def _limit_active_page_actions(action):
     """Run a one-off page action inside one of its user's page action slots.
 
-    The wrapped helpers take (supabase_client, user_info, ...) and serve the
-    console, API keys and the MCP server alike, so the limit covers them all.
+    The wrapped helpers take (db, user_info, ...) and serve the API and the MCP
+    server alike, so the limit covers both.
     """
 
     @functools.wraps(action)
-    def run(supabase_client, user_info, *args, **kwargs):
+    def run(db, user_info, *args, **kwargs):
         user_id = str((user_info or {}).get("user_id") or "")
         if not user_id:
             # The helper refuses the request itself.
-            return action(supabase_client, user_info, *args, **kwargs)
+            return action(db, user_info, *args, **kwargs)
         with _page_action_slot(user_id):
-            return action(supabase_client, user_info, *args, **kwargs)
+            return action(db, user_info, *args, **kwargs)
 
     return run
 
@@ -3058,9 +2807,9 @@ def _managed_competitor_list(value: Any) -> List[str]:
 def _saved_test_limit_problem(test: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Return why a saved AI Visibility test breaks the action limits, or None.
 
-    Saved tests are rows users write through the database API, so they are
-    checked against the same limits as runs created through the API
-    (sleepwalker/actions.py) before any credit or provider work starts.
+    saved_tests.py checks a test when it is saved. This checks the stored row
+    again before any credit or provider work starts, because limits can change
+    and rows can be edited with SQL.
     """
 
     if test.get("test_type") != "ai_citations":
@@ -3107,11 +2856,7 @@ def _saved_test_limit_problem(test: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 
 def _managed_run_credit_plan(test: Dict[str, Any], test_type: str) -> Optional[Dict[str, Any]]:
-    """Return credit reservation metadata for saved dashboard runs.
-
-    Technical Monitoring remains outside the paid credit model while that
-    surface is parked; AI Visibility and Content Intelligence are metered.
-    """
+    """What a run of a saved test costs."""
 
     if test_type == "content_intelligence":
         estimated_credits = CREDIT_ESTIMATE_CONTENT_RUN_FULL
@@ -3164,12 +2909,12 @@ def _managed_run_credit_plan(test: Dict[str, Any], test_type: str) -> Optional[D
 
 
 def _reserve_managed_run_credits(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     *,
     test: Dict[str, Any],
     test_type: str,
-    actor_source: str = "dashboard",
+    actor_source: str = "api",
 ) -> Optional[Dict[str, Any]]:
     credit_plan = _managed_run_credit_plan(test, test_type)
     if not credit_plan:
@@ -3187,7 +2932,7 @@ def _reserve_managed_run_credits(
             },
         )
     return _reserve_one_off_action_credits(
-        supabase_client,
+        db,
         user_info,
         action_name=credit_plan["action_name"],
         required_scope=credit_plan["required_scope"],
@@ -3197,70 +2942,77 @@ def _reserve_managed_run_credits(
     )
 
 
+def _load_saved_test(db, user_id: str, test_id: str, columns: str = "*") -> Dict[str, Any]:
+    """The stored row of a saved test that belongs to the account, or a 404."""
+
+    try:
+        row = db.table("tests").select(columns).eq("id", test_id).eq("user_id", user_id).single().execute().data
+    except RowNotFound:
+        row = None
+    if not row:
+        raise HTTPException(status_code=404, detail="Test not found")
+    return row
+
+
+def _checked_test_url(
+    db,
+    user_info: Dict[str, Any],
+    url: Any,
+    request: Optional[Request],
+    *,
+    endpoint: str,
+    test_id: Optional[str] = None,
+) -> str:
+    """A public page address, or a 400 that is also written to the security log."""
+
+    try:
+        return _normalize_url(url or "")
+    except HTTPException as exc:
+        _audit_security_event(
+            db,
+            "unsafe_url_rejected",
+            severity="critical",
+            user_id=user_info.get("user_id"),
+            email=user_info.get("email"),
+            test_id=test_id,
+            url=url,
+            request=request,
+            reason=str(exc.detail),
+            metadata={"endpoint": endpoint},
+        )
+        raise
+
+
 def _run_managed_test_for_user(
     test_id: str,
     user_info: Dict[str, Any],
     request: Optional[Request] = None,
-    *,
-    allowed_test_types: Optional[set[str]] = None,
 ) -> ManagedTestRunResponse:
-    """Run an owned saved test while preserving persistence and usage accounting."""
+    """Run an owned saved test now, store the result and settle its credits."""
 
     user_id = user_info.get("user_id") if user_info else None
-    user_email = user_info.get("email") if user_info else None
     if not user_id:
-        raise HTTPException(status_code=401, detail="Managed test runs require Supabase user authentication")
+        raise HTTPException(status_code=401, detail="Authentication required")
 
-    logger.info("Managed run requested by user %s for test %s", user_id, test_id)
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    try:
-        test_resp = supabase_client.table("tests").select("*").eq("id", test_id).eq("user_id", user_id).single().execute()
-    except Exception as e:
-        logger.exception("Failed to load managed test %s for user %s: %s", test_id, user_id, e)
-        raise HTTPException(status_code=500, detail="Failed to load test")
-
-    test = test_resp.data or None
-    if not test:
-        raise HTTPException(status_code=404, detail="Test not found")
-
+    db = get_database()
+    _enforce_profile_not_suspended(db, user_id, request)
+    test = _load_saved_test(db, user_id, test_id)
     test_type = test.get("test_type")
-    if test_type not in {"content_intelligence", "ai_citations"}:
+    if test_type not in HOSTED_MCP_TEST_TYPES:
         raise HTTPException(status_code=410, detail="Test type is not supported")
-    if allowed_test_types is not None and test_type not in allowed_test_types:
-        raise HTTPException(status_code=403, detail="This test type is not available over MCP")
-
-    # Validate the stored target before usage checks or any extraction work.
-    # Unsafe URLs are rejected without incrementing usage or inserting a run.
-    try:
-        test["url"] = _normalize_url(test.get("url") or "")
-    except HTTPException as exc:
-        _audit_security_event(
-            supabase_client,
-            "unsafe_url_rejected",
-            severity="critical",
-            user_id=user_id,
-            email=user_email,
-            test_id=test_id,
-            url=test.get("url"),
-            request=request,
-            reason=str(exc.detail),
-            metadata={"endpoint": "run_managed_test"},
-        )
-        raise
+    logger.info("Running saved test %s for user %s", test_id, user_id)
 
     if test_type == "ai_citations":
         prompts = _managed_prompt_list(test.get("prompts"))
         brand_name = _mcp_text(test.get("brand_name") or "").strip()
         platforms = _parse_platforms(_mcp_text(test.get("ai_platforms") or "perplexity"))
         if not prompts:
-            raise HTTPException(status_code=400, detail="No prompts configured for this AI Citations test. Generate prompts first.")
+            raise HTTPException(status_code=400, detail="This saved test has no prompts. Add prompts first.")
         if not brand_name:
-            raise HTTPException(status_code=400, detail="No brand name configured for this AI Citations test.")
+            raise HTTPException(status_code=400, detail="This saved test has no brand name. Add one first.")
         if not platforms:
-            raise HTTPException(status_code=400, detail="No supported AI platforms configured for this AI Citations test.")
-        # The same action limits as API runs, before any credit or provider work.
+            raise HTTPException(status_code=400, detail="This saved test has no supported AI platform.")
+        # The same action limits as other runs, before any credit or provider work.
         limit_problem = _saved_test_limit_problem(test)
         if limit_problem:
             raise HTTPException(status_code=400, detail=limit_problem)
@@ -3271,27 +3023,27 @@ def _run_managed_test_for_user(
 
     _acquire_managed_run_slot(user_id)
     try:
+        # Looks the address up again: it may have moved since the test was saved.
+        test["url"] = _checked_test_url(
+            db, user_info, test.get("url"), request, endpoint="run_managed_test", test_id=test_id
+        )
         now_iso = datetime.now(timezone.utc).isoformat()
         billing_context = _reserve_managed_run_credits(
-            supabase_client,
+            db,
             user_info,
             test=test,
             test_type=test_type,
         )
-        billing_guard = _OneOffBillingGuard(supabase_client, billing_context)
-        # Extract i18n params (default to English/US)
-        i18n_language = test.get("language") or "en"
-        i18n_country = test.get("country") or "US"
-        logger.info("Managed test %s i18n: raw_lang=%s raw_country=%s → using lang=%s country=%s",
-                    test_id, test.get("language"), test.get("country"), i18n_language, i18n_country)
-        with billing_guard:
+        language = test.get("language") or "en"
+        country = test.get("country") or "US"
+        with _OneOffBillingGuard(db, billing_context) as billing_guard:
             if test_type == "content_intelligence":
-                # Fetch previous run for sequential comparison
-                prev_ca_result = _fetch_previous_ca_result(supabase_client, test_id)
+                # The previous run gives the comparison.
+                prev_ca_result = _fetch_previous_ca_result(db, test_id)
                 prev_scores = (prev_ca_result or {}).get("scores") if prev_ca_result else None
                 result = _execute_ci_run(
                     url=test["url"], test_id=test_id, prev_scores=prev_scores,
-                    language=i18n_language, country=i18n_country,
+                    language=language, country=country,
                     analysis_depth=CI_ANALYSIS_DEPTH_FULL,
                     prev_ca_result=prev_ca_result,
                 )
@@ -3301,61 +3053,51 @@ def _run_managed_test_for_user(
                 if ca_result:
                     ca_result["delta"] = compare_ca_results(prev_ca_result, ca_result)
                     result["ca_result"] = ca_result
-            elif test_type == "ai_citations":
-                prompts = test.get("prompts") or []
-                brand_name = test.get("brand_name") or ""
-                ai_platforms = test.get("ai_platforms") or "perplexity"  # Default to perplexity for backwards compat
-                competitors = test.get("competitors") or []
+            else:
                 result = _execute_ac_run(
                     url=test["url"],
-                    brand_name=brand_name,
-                    prompts=prompts,
+                    brand_name=test["brand_name"],
+                    prompts=test["prompts"],
                     test_id=test_id,
-                    platform=ai_platforms,
-                    competitors=competitors,
-                    language=i18n_language,
-                    country=i18n_country,
+                    platform=test.get("ai_platforms") or "perplexity",
+                    competitors=test["competitors"],
+                    language=language,
+                    country=country,
                     models=_sanitize_test_ai_models(test.get("ai_models"), test_id),
                 )
-            try:
-                _persist_managed_run(supabase_client, test, user_id, result, now_iso)
-            except Exception as e:
-                logger.exception("Failed to persist managed run for test %s: %s", test_id, e)
-                raise HTTPException(status_code=500, detail="Failed to persist run")
 
-            response_payload = {
-                "test_id": test_id,
-                "test_type": test_type,
-                "status": result["status"],
-                "explanation": result["explanation"],
-                "url": result["url"],
-                "timestamp": now_iso,
-                "rule": test.get("rule"),
-                "run_id": result.get("run_id"),
-                "run_dir": result.get("run_dir"),
-                "engine_mode": result.get("engine_mode"),
-                "overall_score": result.get("overall_score"),
-                "overall_band": result.get("overall_band"),
-                "ca_result": result.get("ca_result") or {},
-            }
             billable = _mcp_text(result.get("status")).strip().lower() not in {"fail", "denied", "site_error"}
+            try:
+                run_id = _persist_managed_run(db, test, user_id, result, now_iso)
+            except Exception as exc:
+                # The provider calls are paid for by now. A result that cannot be
+                # stored, for example because the test was deleted while it ran,
+                # still uses its credits.
+                billing_guard.finalize({}, billable=billable, reason="managed_run_not_saved")
+                logger.exception("Could not store the run of saved test %s", test_id)
+                raise HTTPException(
+                    status_code=500, detail="The run finished, but its result could not be saved"
+                ) from exc
+
             response_payload = billing_guard.finalize(
-                response_payload,
+                {
+                    "test_id": test_id,
+                    "test_type": test_type,
+                    "status": result["status"],
+                    "explanation": result["explanation"],
+                    "url": result["url"],
+                    "timestamp": now_iso,
+                    "run_id": run_id,
+                    "overall_score": result.get("overall_score"),
+                    "overall_band": result.get("overall_band"),
+                    "ca_result": _sanitize_mcp_ca_result(result.get("ca_result") or {}),
+                },
                 billable=billable,
                 reason="managed_run_completed" if billable else "managed_run_not_billable",
             )
             return ManagedTestRunResponse(**response_payload)
     finally:
         _release_managed_run_slot(user_id)
-
-
-@app.post("/v1/tests/{test_id}/run", response_model=ManagedTestRunResponse)
-def run_managed_test(test_id: str, request: Request) -> ManagedTestRunResponse:
-    """Run a saved test with backend-owned persistence and usage accounting."""
-
-    user_info = _require_supabase_user_auth(request)
-    test_id = _require_uuid(test_id, not_found="Test not found")
-    return _run_managed_test_for_user(test_id, user_info, request)
 
 
 def _visibility_run_request_from_body(
@@ -3405,7 +3147,7 @@ def _parse_credit_expiry(value: Any) -> Optional[datetime]:
 
 
 def _get_available_credit_units(
-    supabase_client,
+    db,
     user_id: str,
     *,
     now: Optional[datetime] = None,
@@ -3414,7 +3156,7 @@ def _get_available_credit_units(
 
     now_dt = now or datetime.now(timezone.utc)
     resp = (
-        supabase_client.table("credit_grants")
+        db.table("credit_grants")
         .select("remaining_credit_units,expires_at")
         .eq("user_id", user_id)
         .execute()
@@ -3480,6 +3222,7 @@ def _visibility_probe_execution_error(
 ) -> Dict[str, Any]:
     prompt = _mcp_text(probe.get("prompt"))
     platform = _mcp_text(probe.get("platform") or "unknown")
+    message = _safe_error_text(message)
     return {
         "probe_id": probe.get("id"),
         "run_id": probe.get("run_id"),
@@ -3663,7 +3406,7 @@ def _visibility_probe_execution_settled_credits(
 
 
 def _complete_visibility_probe(
-    supabase_client,
+    db,
     execution: Dict[str, Any],
     *,
     worker_id: str,
@@ -3692,12 +3435,12 @@ def _complete_visibility_probe(
             else None
         ),
     }
-    resp = supabase_client.rpc("complete_visibility_probe", params).execute()
+    resp = db.rpc("complete_visibility_probe", params).execute()
     return resp.data or {}
 
 
 def _claim_visibility_probes(
-    supabase_client,
+    db,
     *,
     worker_id: str,
     platform: Optional[str] = None,
@@ -3717,14 +3460,14 @@ def _claim_visibility_probes(
         "p_lease_seconds": lease_seconds,
         "p_max_attempts": max_attempts,
     }
-    resp = supabase_client.rpc("claim_visibility_probes", params).execute()
+    resp = db.rpc("claim_visibility_probes", params).execute()
     data = resp.data or {}
     probes = data.get("probes") if isinstance(data, dict) else []
     return [probe for probe in probes if isinstance(probe, dict)]
 
 
 def _extend_visibility_probe_leases(
-    supabase_client,
+    db,
     probe_ids: List[Any],
     *,
     worker_id: str,
@@ -3751,7 +3494,7 @@ def _extend_visibility_probe_leases(
     ).isoformat()
     try:
         (
-            supabase_client.table("visibility_probes")
+            db.table("visibility_probes")
             .update({"lease_expires_at": new_deadline})
             .in_("id", ids)
             .eq("worker_id", worker_id)
@@ -3762,11 +3505,15 @@ def _extend_visibility_probe_leases(
         logger.warning("Failed to renew visibility probe leases (non-fatal): %s", exc)
 
 
+# A lease is renewed after a third of its time, but not more often than this.
+_LEASE_RENEWAL_MIN_SECONDS = 15
+
+
 @contextmanager
 def _lease_heartbeat(renew, lease_seconds):
     stop = threading.Event()
     def heartbeat():
-        while not stop.wait(max(15, lease_seconds // 3)):
+        while not stop.wait(max(_LEASE_RENEWAL_MIN_SECONDS, lease_seconds // 3)):
             try:
                 renew()
             except Exception:
@@ -3781,7 +3528,7 @@ def _lease_heartbeat(renew, lease_seconds):
 
 
 def _process_visibility_probe_batch(
-    supabase_client,
+    db,
     *,
     worker_id: str,
     platform: Optional[str] = None,
@@ -3789,19 +3536,15 @@ def _process_visibility_probe_batch(
     lease_seconds: int = 300,
     max_attempts: int = 3,
 ) -> Dict[str, Any]:
-    """Claim, execute, and complete one batch of visibility probes.
-
-    This is called by a disabled-by-default internal route so future worker
-    scheduling can reuse the same queue and settlement boundary.
-    """
+    """Claim, execute, and complete one batch of visibility probes."""
 
     worker_id = f"{worker_id}:{uuid4()}"
-    recovery = supabase_client.rpc("expire_exhausted_visibility_probes", {
+    recovery = db.rpc("expire_exhausted_visibility_probes", {
         "p_limit": limit, "p_max_attempts": max_attempts, "p_platform": platform,
     }).execute()
     recovered_runs = (recovery.data or {}).get("terminal_run_ids") or []
     probes = _claim_visibility_probes(
-        supabase_client,
+        db,
         worker_id=worker_id,
         platform=platform,
         limit=limit,
@@ -3820,13 +3563,13 @@ def _process_visibility_probe_batch(
     lease_renew_interval = max(30, lease_seconds // 2)
     last_lease_renew = datetime.now(timezone.utc)
     with _lease_heartbeat(lambda: _extend_visibility_probe_leases(
-        supabase_client, claimed_probe_ids, worker_id=worker_id, lease_seconds=lease_seconds,
+        db, claimed_probe_ids, worker_id=worker_id, lease_seconds=lease_seconds,
     ), lease_seconds):
         for probe in probes:
             now_ts = datetime.now(timezone.utc)
             if (now_ts - last_lease_renew).total_seconds() >= lease_renew_interval:
                 _extend_visibility_probe_leases(
-                    supabase_client,
+                    db,
                     claimed_probe_ids,
                     worker_id=worker_id,
                     lease_seconds=lease_seconds,
@@ -3841,7 +3584,7 @@ def _process_visibility_probe_batch(
                     execution,
                 )
                 completion = _complete_visibility_probe(
-                    supabase_client,
+                    db,
                     execution,
                     worker_id=worker_id,
                     settled_credits=settled_credits,
@@ -3860,7 +3603,7 @@ def _process_visibility_probe_batch(
     refreshed_run_ids: List[Any] = []
     for run_id in sorted(run_id for run_id in terminal_run_ids if run_id):
         try:
-            _build_and_store_visibility_ca_result(supabase_client, str(run_id))
+            _build_and_store_visibility_ca_result(db, str(run_id))
             refreshed_run_ids.append(run_id)
         except Exception:
             compatibility_errors += 1
@@ -3916,7 +3659,7 @@ def _visibility_action_decision_payload(
 
 
 def _insert_visibility_action_decision(
-    supabase_client,
+    db,
     actor: ActionActor,
     decision: ActionDecision,
     requested_work: Dict[str, Any],
@@ -3931,7 +3674,7 @@ def _insert_visibility_action_decision(
         idempotency_key,
     )
     try:
-        supabase_client.table("action_decisions").insert(payload).execute()
+        db.table("action_decisions").insert(payload).execute()
     except Exception as exc:
         logger.exception("Failed to persist visibility action decision: %s", exc)
         raise HTTPException(
@@ -3942,7 +3685,7 @@ def _insert_visibility_action_decision(
 
 
 def _find_existing_visibility_run(
-    supabase_client,
+    db,
     *,
     user_id: str,
     source: str,
@@ -3952,7 +3695,7 @@ def _find_existing_visibility_run(
         return None
     try:
         resp = (
-            supabase_client.table("visibility_runs")
+            db.table("visibility_runs")
             .select(
                 "id,action_decision_id,status,estimated_credits,"
                 "reserved_credits,requested_probe_count,queued_probe_count,"
@@ -3978,12 +3721,13 @@ def _find_existing_visibility_run(
 
 def _existing_visibility_response(row: Dict[str, Any]) -> VisibilityRunCreateResponse:
     metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-    skipped_probe_count = int(row.get("cancelled_probe_count") or metadata.get("skipped_probe_count") or 0)
+    # Not cancelled_probe_count: it also counts probes that somebody cancelled later.
+    skipped_probe_count = int(metadata.get("skipped_probe_count") or 0)
     return VisibilityRunCreateResponse(
         action_decision_id=str(row.get("action_decision_id") or ""),
         run_id=str(row.get("id")),
         status=str(row.get("status") or "queued"),
-        estimated_credits=str(row.get("estimated_credits") or "0.00"),
+        estimated_credits=_visibility_credit_text(row.get("estimated_credits")),
         reserved_credits=_visibility_credit_text(row.get("reserved_credits")),
         probe_count=int(row.get("requested_probe_count") or 0),
         queued_probe_count=int(row.get("queued_probe_count") or 0),
@@ -4057,6 +3801,9 @@ def _visibility_run_status_response(
         for probe in sorted((probes or []), key=_visibility_result_sort_key)
     ]
     ca_result = run.get("compatibility_ca_result") if include_results else None
+    if results and (results_offset or results_limit is not None):
+        # A finished run stores its result in one piece. A page is built from the rows.
+        ca_result = None
     if include_results and not isinstance(ca_result, dict):
         merged_results = _merge_visibility_result_probe_metadata(
             probes or [],
@@ -4163,8 +3910,31 @@ def _visibility_run_list_item(row: Dict[str, Any]) -> VisibilityRunListItem:
     )
 
 
+def _list_cursor(db, table: str, user_id: str, starting_after: str) -> str:
+    """When the entry the caller saw last was created. The next page starts before it."""
+
+    rows: List[Dict[str, Any]] = []
+    try:
+        run_id = str(UUID(starting_after))
+    except ValueError:
+        run_id = None
+    if run_id:
+        rows = _as_rows(
+            db.table(table).select("id,created_at").eq("user_id", user_id).eq("id", run_id).limit(1).execute().data
+        )
+    if not rows:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "invalid_cursor",
+                "message": "starting_after does not match an entry of this list",
+            },
+        )
+    return str(rows[0]["created_at"])
+
+
 def _list_visibility_runs_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     status: Optional[str] = None,
@@ -4175,26 +3945,9 @@ def _list_visibility_runs_for_user(
     cursor_created_at: Optional[str] = None
     try:
         if starting_after:
-            cursor_resp = (
-                supabase_client.table("visibility_runs")
-                .select("id,created_at")
-                .eq("user_id", user_id)
-                .eq("id", starting_after)
-                .single()
-                .execute()
-            )
-            cursor_row = cursor_resp.data if isinstance(cursor_resp.data, dict) else None
-            cursor_created_at = str(cursor_row.get("created_at") or "") if cursor_row else ""
-            if not cursor_created_at:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": "invalid_cursor",
-                        "message": "starting_after does not match a visible run",
-                    },
-                )
+            cursor_created_at = _list_cursor(db, "visibility_runs", user_id, starting_after)
         query = (
-            supabase_client.table("visibility_runs")
+            db.table("visibility_runs")
             .select(
                 "id,status,source,created_at,started_at,completed_at,url,"
                 "target_entity,language,country,requested_probe_count,"
@@ -4230,7 +3983,7 @@ def _list_visibility_runs_for_user(
 
 
 def _get_visibility_run_status_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     run_id: str,
@@ -4241,7 +3994,7 @@ def _get_visibility_run_status_for_user(
 ) -> VisibilityRunStatusResponse:
     try:
         run_resp = (
-            supabase_client.table("visibility_runs")
+            db.table("visibility_runs")
             .select("*")
             .eq("id", run_id)
             .eq("user_id", user_id)
@@ -4265,7 +4018,7 @@ def _get_visibility_run_status_for_user(
     should_fetch_probes = include_probes or include_results
     if should_fetch_probes:
         probes_resp = (
-            supabase_client.table("visibility_probes")
+            db.table("visibility_probes")
             .select("*")
             .eq("run_id", run_id)
             .eq("user_id", user_id)
@@ -4274,7 +4027,7 @@ def _get_visibility_run_status_for_user(
         probes = _as_rows(probes_resp.data)
     if include_results:
         results_resp = (
-            supabase_client.table("visibility_probe_results")
+            db.table("visibility_probe_results")
             .select("*")
             .eq("run_id", run_id)
             .eq("user_id", user_id)
@@ -4292,7 +4045,7 @@ def _get_visibility_run_status_for_user(
 
 
 def _insert_visibility_run_and_probes(
-    supabase_client,
+    db,
     actor: ActionActor,
     run_request: VisibilityRunRequest,
     decision: ActionDecision,
@@ -4400,22 +4153,15 @@ def _insert_visibility_run_and_probes(
             "skipped_reason": "insufficient_credits" if skipped_probe_count else None,
         },
     }
-    try:
-        supabase_client.rpc(
-            "create_visibility_run_queue",
-            {
-                "p_action_decision": action_payload,
-                "p_visibility_run": run_payload,
-                "p_visibility_probes": probe_rows,
-                "p_usage_event": usage_payload,
-            },
-        ).execute()
-    except Exception as exc:
-        logger.exception("Failed to persist visibility run %s: %s", run_id, exc)
-        raise HTTPException(
-            status_code=503,
-            detail="Visibility run storage is unavailable",
-        ) from exc
+    db.rpc(
+        "create_visibility_run_queue",
+        {
+            "p_action_decision": action_payload,
+            "p_visibility_run": run_payload,
+            "p_visibility_probes": probe_rows,
+            "p_usage_event": usage_payload,
+        },
+    ).execute()
     return run_id
 
 
@@ -4446,7 +4192,7 @@ def _raise_visibility_decision_denied(
 
 
 def _create_visibility_run_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     body: VisibilityRunCreateRequest,
     request: Optional[Request] = None,
@@ -4457,15 +4203,15 @@ def _create_visibility_run_for_user(
     if not user_id:
         raise HTTPException(
             status_code=401,
-            detail="Supabase user authentication required",
+            detail="Authentication required",
         )
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+    _enforce_profile_not_suspended(db, user_id, request)
     try:
         normalized_url = _normalize_url(body.url)
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=user_id,
@@ -4479,7 +4225,7 @@ def _create_visibility_run_for_user(
 
     run_request = _visibility_run_request_from_body(body, normalized_url)
     existing = _find_existing_visibility_run(
-        supabase_client,
+        db,
         user_id=user_id,
         source=actor_source,
         idempotency_key=run_request.idempotency_key,
@@ -4491,7 +4237,7 @@ def _create_visibility_run_for_user(
         [*(body.platforms or ()), *(probe.platform for probe in (body.probes or ()))]
     )
 
-    actor_type = user_info.get("actor_type") or ("mcp_token" if actor_source == "mcp" else "dashboard_user")
+    actor_type = user_info.get("actor_type") or ("mcp_token" if actor_source == "mcp" else "api_key")
     actor_id = user_info.get("api_key_id") or user_info.get("mcp_token_id") or user_id
     actor = ActionActor(
         actor_type=actor_type,
@@ -4501,7 +4247,7 @@ def _create_visibility_run_for_user(
         source=actor_source,
     )
     try:
-        available_credits = _get_available_credit_units(supabase_client, user_id)
+        available_credits = _get_available_credit_units(db, user_id)
     except Exception as exc:
         logger.exception(
             "Failed to read visibility credits for user %s: %s",
@@ -4524,7 +4270,7 @@ def _create_visibility_run_for_user(
     requested_work = _visibility_requested_work_payload(run_request, probes)
     if not decision.allowed:
         action_decision_id = _insert_visibility_action_decision(
-            supabase_client,
+            db,
             actor,
             decision,
             requested_work,
@@ -4533,15 +4279,34 @@ def _create_visibility_run_for_user(
         _raise_visibility_decision_denied(decision, action_decision_id)
 
     action_decision_id = str(uuid4())
-    run_id = _insert_visibility_run_and_probes(
-        supabase_client,
-        actor,
-        run_request,
-        decision,
-        action_decision_id,
-        probes,
-        requested_work,
-    )
+    try:
+        run_id = _insert_visibility_run_and_probes(
+            db,
+            actor,
+            run_request,
+            decision,
+            action_decision_id,
+            probes,
+            requested_work,
+        )
+    except Exception as exc:
+        if _run_already_stored(exc):
+            existing = _find_existing_visibility_run(
+                db, user_id=user_id, source=actor_source, idempotency_key=run_request.idempotency_key
+            )
+            if existing:
+                return _existing_visibility_response(existing)
+        if _found_too_few_credits(exc):
+            denied = replace(decision, allowed=False, reason="insufficient_credits")
+            _raise_visibility_decision_denied(
+                denied,
+                _insert_visibility_action_decision(db, actor, denied, requested_work, run_request.idempotency_key),
+            )
+        logger.exception("Failed to store a visibility run: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Visibility run storage is unavailable",
+        ) from exc
     return VisibilityRunCreateResponse(
         action_decision_id=action_decision_id,
         run_id=run_id,
@@ -4573,9 +4338,9 @@ def create_visibility_run(
         request,
         required_scopes=(API_VISIBILITY_RUNS_CREATE_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _create_visibility_run_for_user(
-        supabase_client,
+        db,
         user_info,
         body,
         request,
@@ -4587,7 +4352,7 @@ def create_visibility_run(
 def list_visibility_models(request: Request) -> VisibilityModelCatalogResponse:
     """List selectable AI models per platform for visibility runs.
 
-    Clients (dashboard wizard, CLI, MCP) render pickers from this instead of
+    Clients (CLI, MCP, your own code) offer choices from this instead of
     hardcoding model ids. Entries with default=true are what runs use when no
     override is given. Only platforms with a configured provider API key are
     listed.
@@ -4604,20 +4369,20 @@ def list_visibility_models(request: Request) -> VisibilityModelCatalogResponse:
 @app.get("/v1/visibility/runs", response_model=VisibilityRunListResponse)
 def list_visibility_runs(
     request: Request,
-    status: Optional[str] = None,
+    status: RunStatusFilter = None,
     limit: int = 20,
     starting_after: Optional[str] = None,
 ) -> VisibilityRunListResponse:
-    """List governed AI Visibility runs for the authenticated user."""
+    """List the AI Visibility runs of the account, newest first."""
 
     _require_visibility_action_endpoints_enabled()
     user_info = _require_public_api_auth(
         request,
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _list_visibility_runs_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         status=status,
         limit=limit,
@@ -4634,7 +4399,7 @@ def get_visibility_run_status(
     results_offset: int = 0,
     results_limit: Optional[int] = None,
 ) -> VisibilityRunStatusResponse:
-    """Read a governed AI Visibility run status and optional compact results.
+    """Read the status of an AI Visibility run and, if you ask for them, its results.
 
     results_offset/results_limit page ca_result.results for large runs;
     summary and totals always describe the full run, and results_total /
@@ -4647,9 +4412,9 @@ def get_visibility_run_status(
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
     run_id = _require_uuid(run_id, not_found="Visibility run not found")
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _get_visibility_run_status_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         run_id=run_id,
         include_probes=include_probes,
@@ -4662,12 +4427,12 @@ def get_visibility_run_status(
 
 
 def _cancel_visibility_run_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     run_id: str,
 ) -> VisibilityRunCancelResponse:
-    """Cancel a governed AI Visibility run's queued remainder for its owner.
+    """Cancel the part of an AI Visibility run that is still queued, for its owner.
 
     Delegates to the cancel_visibility_run DB RPC: queued probes (plus running
     probes whose worker lease has expired) flip to cancelled in one
@@ -4685,7 +4450,7 @@ def _cancel_visibility_run_for_user(
         # instead of letting the uuid cast surface as a storage 503.
         raise HTTPException(status_code=404, detail="Visibility run not found")
     try:
-        resp = supabase_client.rpc(
+        resp = db.rpc(
             "cancel_visibility_run",
             {"p_run_id": run_id, "p_user_id": user_id},
         ).execute()
@@ -4716,7 +4481,7 @@ def _cancel_visibility_run_for_user(
 
 @app.post("/v1/visibility/runs/{run_id}/cancel", response_model=VisibilityRunCancelResponse)
 def cancel_visibility_run(run_id: str, request: Request) -> VisibilityRunCancelResponse:
-    """Cancel the queued remainder of a governed AI Visibility run.
+    """Cancel the part of an AI Visibility run that is still queued.
 
     Probes no worker has claimed never run and their reserved credits are
     released; claimed probes finish and settle normally (when any are in
@@ -4733,11 +4498,11 @@ def cancel_visibility_run(run_id: str, request: Request) -> VisibilityRunCancelR
         required_scopes=(API_VISIBILITY_RUNS_CREATE_SCOPE,),
     )
     run_id = _require_uuid(run_id, not_found="Visibility run not found")
-    supabase_client = _get_supabase_client()
+    db = get_database()
     user_id = str(user_info.get("user_id"))
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+    _enforce_profile_not_suspended(db, user_id, request)
     return _cancel_visibility_run_for_user(
-        supabase_client,
+        db,
         user_id=user_id,
         run_id=run_id,
     )
@@ -4748,16 +4513,16 @@ def create_content_intelligence_run(
     body: ContentRunCreateRequest,
     request: Request,
 ) -> ContentRunCreateResponse:
-    """Create a queued direct-URL Content Intelligence infrastructure run."""
+    """Create a queued Content Intelligence run for a page address."""
 
     _require_toolbox_action_endpoints_enabled()
     user_info = _require_public_api_auth(
         request,
         required_scopes=(API_CONTENT_RUNS_CREATE_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _create_standalone_content_run_for_user(
-        supabase_client,
+        db,
         user_info,
         body,
         request,
@@ -4768,20 +4533,20 @@ def create_content_intelligence_run(
 @app.get("/v1/content-intelligence/runs", response_model=ContentRunListResponse)
 def list_content_intelligence_runs(
     request: Request,
-    status: Optional[str] = None,
+    status: RunStatusFilter = None,
     limit: int = 20,
     starting_after: Optional[str] = None,
 ) -> ContentRunListResponse:
-    """List direct-URL Content Intelligence infrastructure runs for the user."""
+    """List the user's Content Intelligence runs that were started for a page address."""
 
     _require_toolbox_action_endpoints_enabled()
     user_info = _require_public_api_auth(
         request,
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _list_content_runs_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         status=status,
         limit=limit,
@@ -4795,7 +4560,7 @@ def get_content_intelligence_run_status(
     request: Request,
     include_result: bool = False,
 ) -> ContentRunStatusResponse:
-    """Read a direct-URL Content Intelligence run status and optional result."""
+    """Read the status of a Content Intelligence run of a page address and, if you ask for it, its result."""
 
     _require_toolbox_action_endpoints_enabled()
     user_info = _require_public_api_auth(
@@ -4803,9 +4568,9 @@ def get_content_intelligence_run_status(
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
     run_id = _require_uuid(run_id, not_found="Content run not found")
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _get_content_run_status_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         run_id=run_id,
         include_result=include_result,
@@ -4813,77 +4578,241 @@ def get_content_intelligence_run_status(
 
 
 def _list_saved_tests_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     request: Request,
     limit: int = 50,
     test_type: Optional[str] = None,
     brand_name: Optional[str] = None,
+    starting_after: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """List launch-surface saved tests for one user."""
+    """List the saved tests of one account, newest first."""
 
-    safe_limit = max(1, min(int(limit or 50), 50))
+    safe_limit = max(1, min(int(limit or 50), 100))
     safe_test_type = _mcp_text(test_type).strip() or None
     if safe_test_type and safe_test_type not in HOSTED_MCP_TEST_TYPES:
         raise HTTPException(status_code=400, detail="test_type must be content_intelligence or ai_citations")
     safe_brand_name = _mcp_text(brand_name).strip().lower() or None
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    query = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,status,last_run,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
-        .eq("user_id", user_id)
-        .in_("test_type", list(HOSTED_MCP_TEST_TYPES))
-        .order("created_at", desc=True)
-        .limit(1000 if safe_brand_name else safe_limit)
-    )
+    _enforce_profile_not_suspended(db, user_id, request)
+    query = db.table("tests").select(SAVED_TEST_COLUMNS).eq("user_id", user_id)
     if safe_test_type:
         query = query.eq("test_type", safe_test_type)
-    resp = query.execute()
-    rows = resp.data or []
-    if isinstance(rows, dict):
-        rows = [rows]
+    if starting_after:
+        query = query.lt("created_at", _list_cursor(db, "tests", user_id, starting_after))
+    rows = _as_rows(
+        query.order("created_at", desc=True).limit(1000 if safe_brand_name else safe_limit + 1).execute().data
+    )
     if safe_brand_name:
         rows = [
             row for row in rows
             if _mcp_text(row.get("brand_name")).strip().lower() == safe_brand_name
         ]
-    return {"tests": rows[:safe_limit], "excluded_test_types": ["technical_monitoring"]}
+    has_more = len(rows) > safe_limit
+    rows = rows[:safe_limit]
+    return {
+        "tests": [public_test(row, include_prompts=False) for row in rows],
+        "has_more": has_more,
+        "next_starting_after": rows[-1]["id"] if has_more else None,
+    }
 
 
 def _get_saved_test_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     test_id: str,
     request: Request,
 ) -> Dict[str, Any]:
-    """Return one owned launch-surface saved test."""
+    """Return one saved test of the account, with its prompts."""
 
-    safe_test_id = _mcp_text(test_id).strip()
-    if not safe_test_id:
-        raise HTTPException(status_code=400, detail="test_id is required")
+    _enforce_profile_not_suspended(db, user_id, request)
+    return {"test": public_test(_load_saved_test(db, user_id, test_id, SAVED_TEST_COLUMNS))}
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    resp = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,status,last_run,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
-        .eq("id", safe_test_id)
+
+SAVED_RUN_COLUMNS = "id,test_id,status,explanation,url,ca_result,overall_score,overall_band,created_at"
+
+
+def _list_saved_test_runs_for_user(
+    db,
+    *,
+    user_id: str,
+    test_id: str,
+    request: Request,
+    limit: int = 10,
+    starting_after: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List the runs of a saved test, newest first, each compared with the run before it."""
+
+    safe_limit = max(1, min(int(limit or 10), 20))
+    _enforce_profile_not_suspended(db, user_id, request)
+    test = _load_saved_test(db, user_id, test_id, SAVED_TEST_COLUMNS)
+    query = db.table("runs").select(SAVED_RUN_COLUMNS).eq("user_id", user_id).eq("test_id", test_id)
+    if starting_after:
+        query = query.lt("created_at", _list_cursor(db, "runs", user_id, starting_after))
+    # One run more than asked for: it tells whether there is a next page, and the
+    # last run on this page is compared with it.
+    rows = _as_rows(query.order("created_at", desc=True).limit(safe_limit + 1).execute().data)
+    has_more = len(rows) > safe_limit
+    runs = [
+        _build_mcp_run_summary(run, test, rows[index + 1] if index + 1 < len(rows) else None)
+        for index, run in enumerate(rows[:safe_limit])
+    ]
+    return {
+        "test": public_test(test, include_prompts=False),
+        "runs": runs,
+        "has_more": has_more,
+        "next_starting_after": runs[-1]["run_id"] if has_more else None,
+    }
+
+
+def _get_saved_test_run_for_user(
+    db,
+    *,
+    user_id: str,
+    test_id: str,
+    run_id: str,
+    request: Request,
+) -> Dict[str, Any]:
+    """Return one run of a saved test with its complete result."""
+
+    _enforce_profile_not_suspended(db, user_id, request)
+    test = _load_saved_test(db, user_id, test_id, SAVED_TEST_COLUMNS)
+    rows = _as_rows(
+        db.table("runs")
+        .select(SAVED_RUN_COLUMNS)
         .eq("user_id", user_id)
-        .single()
+        .eq("test_id", test_id)
+        .eq("id", run_id)
+        .limit(1)
         .execute()
+        .data
     )
-    test = resp.data if isinstance(resp.data, dict) else None
-    if not test:
+    if not rows:
+        raise HTTPException(status_code=404, detail="Run not found")
+    run = rows[0]
+    fields = ("test_id", "status", "created_at", "url", "explanation", "overall_score", "overall_band", "ca_result")
+    return {
+        "test": public_test(test, include_prompts=False),
+        "run": {
+            "run_id": run.get("id"),
+            **{name: run.get(name) for name in fields},
+            "ca_result": _sanitize_mcp_ca_result(run.get("ca_result")),
+        },
+    }
+
+
+def _invalid_saved_test(exc: InvalidSavedTest) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={"message": exc.message, "reason": "invalid_saved_test", "field": exc.field},
+    )
+
+
+def _create_saved_test_for_user(
+    db,
+    user_info: Dict[str, Any],
+    fields: Dict[str, Any],
+    request: Request,
+) -> Dict[str, Any]:
+    """Store a new saved test. The scheduler picks it up when it has a schedule."""
+
+    user_id = str(user_info["user_id"])
+    _enforce_profile_not_suspended(db, user_id, request)
+    try:
+        row = new_saved_test_row(fields, available_platforms=_configured_visibility_platforms())
+    except InvalidSavedTest as exc:
+        raise _invalid_saved_test(exc) from exc
+    if row["test_type"] == "ai_citations":
+        _require_configured_visibility_platforms(_parse_platforms(row["ai_platforms"]))
+    row["url"] = _checked_test_url(db, user_info, row["url"], request, endpoint="saved_test_create")
+    try:
+        stored = _as_rows(db.table("tests").insert({"user_id": user_id, **row}).execute().data)
+    except DatabaseError as exc:
+        # enforce_saved_test_limit() in the database raises this one.
+        if exc.sqlstate != "P0001":
+            raise
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": f"{exc.diag.message_detail} Delete a saved test before adding another one.",
+                "reason": "saved_test_limit",
+            },
+        ) from exc
+    return {"test": public_test(stored[0])}
+
+
+def _update_saved_test_for_user(
+    db,
+    user_info: Dict[str, Any],
+    test_id: str,
+    fields: Dict[str, Any],
+    request: Request,
+) -> Dict[str, Any]:
+    """Change the given fields of a saved test."""
+
+    user_id = str(user_info["user_id"])
+    _enforce_profile_not_suspended(db, user_id, request)
+    current = _load_saved_test(db, user_id, test_id, SAVED_TEST_COLUMNS)
+    try:
+        columns = changed_saved_test_columns(current, fields)
+    except InvalidSavedTest as exc:
+        raise _invalid_saved_test(exc) from exc
+    if not columns:
+        raise HTTPException(
+            status_code=400,
+            detail={"message": "Name at least one field to change", "reason": "nothing_to_change"},
+        )
+    if "ai_platforms" in columns:
+        _require_configured_visibility_platforms(_parse_platforms(columns["ai_platforms"]))
+    if "url" in columns:
+        columns["url"] = _checked_test_url(
+            db, user_info, columns["url"], request, endpoint="saved_test_update", test_id=test_id
+        )
+    columns["updated_at"] = datetime.now(timezone.utc).isoformat()
+    stored = _as_rows(
+        db.table("tests").update(columns).eq("id", test_id).eq("user_id", user_id).execute().data
+    )
+    if not stored:
         raise HTTPException(status_code=404, detail="Test not found")
-    if test.get("test_type") not in HOSTED_MCP_TEST_TYPES:
-        raise HTTPException(status_code=403, detail="This test type is not available over the public API")
-    return {"test": test, "excluded_test_types": ["technical_monitoring"]}
+    return {"test": public_test(stored[0])}
+
+
+def _delete_saved_test_for_user(
+    db,
+    user_info: Dict[str, Any],
+    test_id: str,
+    request: Request,
+) -> Dict[str, Any]:
+    """Delete a saved test together with its runs."""
+
+    user_id = str(user_info["user_id"])
+    _enforce_profile_not_suspended(db, user_id, request)
+    test_running = HTTPException(
+        status_code=409,
+        detail={
+            "message": "This test is running. Wait until the run has finished, then delete it.",
+            "reason": "test_running",
+        },
+    )
+    try:
+        with _running_managed_tests_lock:
+            if (user_id, test_id) in _running_managed_tests:
+                raise test_running
+            deleted = db.table("tests").delete().eq("id", test_id).eq("user_id", user_id).execute().data
+    except DatabaseError as exc:
+        # guard_running_test_delete() in the database raises this one for scheduled runs.
+        if exc.sqlstate != "55000":
+            raise
+        raise test_running from exc
+    if not _as_rows(deleted):
+        raise HTTPException(status_code=404, detail="Test not found")
+    return {"deleted": True, "test_id": test_id}
 
 
 def _get_reports_by_url_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     url: str,
@@ -4892,7 +4821,7 @@ def _get_reports_by_url_for_user(
     days: int = 90,
     limit: int = 5,
 ) -> Dict[str, Any]:
-    """Find owned CI/AC tests by URL and return their latest UI-visible runs."""
+    """Find the saved tests of an account by URL and return their latest runs."""
 
     lookup_url = _mcp_text(url).strip()
     if not lookup_url:
@@ -4906,12 +4835,11 @@ def _get_reports_by_url_for_user(
     if safe_test_type and safe_test_type not in HOSTED_MCP_TEST_TYPES:
         raise HTTPException(status_code=400, detail="test_type must be content_intelligence or ai_citations")
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+    _enforce_profile_not_suspended(db, user_id, request)
     tests_query = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,status,last_run,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
+        db.table("tests")
+        .select(SAVED_TEST_COLUMNS)
         .eq("user_id", user_id)
-        .in_("test_type", list(HOSTED_MCP_TEST_TYPES))
         .order("created_at", desc=True)
         .limit(1000)
     )
@@ -4924,11 +4852,8 @@ def _get_reports_by_url_for_user(
 
     matches = []
     for test in tests:
-        stored_keys = _mcp_url_lookup_keys(test.get("url"))
-        if lookup_keys & stored_keys:
-            copied = dict(test)
-            copied["match_type"] = "normalized_url"
-            matches.append(copied)
+        if lookup_keys & _mcp_url_lookup_keys(test.get("url")):
+            matches.append(test)
 
     if not matches:
         return {
@@ -4938,15 +4863,14 @@ def _get_reports_by_url_for_user(
             "limit": safe_limit,
             "match_count": 0,
             "matches": [],
-            "excluded_test_types": ["technical_monitoring"],
         }
 
     since = datetime.now(timezone.utc) - timedelta(days=safe_days)
     test_by_id = {test.get("id"): test for test in matches if test.get("id")}
     run_limit = min(max(len(test_by_id) * safe_limit, safe_limit), 200)
     runs_resp = (
-        supabase_client.table("runs")
-        .select("id,test_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
+        db.table("runs")
+        .select(SAVED_RUN_COLUMNS)
         .eq("user_id", user_id)
         .in_("test_id", list(test_by_id.keys()))
         .gte("created_at", since.isoformat())
@@ -4974,8 +4898,13 @@ def _get_reports_by_url_for_user(
         "days": safe_days,
         "limit": safe_limit,
         "match_count": len(matches),
-        "matches": [{"test": test, "runs": runs_by_test.get(test.get("id"), [])} for test in matches],
-        "excluded_test_types": ["technical_monitoring"],
+        "matches": [
+            {
+                "test": {**public_test(test, include_prompts=False), "match_type": "normalized_url"},
+                "runs": runs_by_test.get(test.get("id"), []),
+            }
+            for test in matches
+        ],
     }
 
 
@@ -5008,8 +4937,9 @@ def _activity_summary_for_saved_run(summary: Dict[str, Any]) -> Dict[str, Any]:
 def _activity_saved_run_item(run: Dict[str, Any], test: Dict[str, Any]) -> Dict[str, Any]:
     summary = _build_mcp_run_summary(run, test, None)
     test_id = _mcp_text(run.get("test_id") or test.get("id"))
+    run_id = _mcp_text(run.get("id"))
     return {
-        "activity_id": f"saved_test_run:{_mcp_text(run.get('id'))}",
+        "activity_id": f"saved_test_run:{run_id}",
         "kind": "saved_test_run",
         "run_id": run.get("id"),
         "status": run.get("status"),
@@ -5025,7 +4955,7 @@ def _activity_saved_run_item(run: Dict[str, Any], test: Dict[str, Any]) -> Dict[
         "brand_name": summary.get("brand_name"),
         "summary": _activity_summary_for_saved_run(summary),
         "detail_endpoint": f"/v1/tests/{test_id}" if test_id else None,
-        "result_endpoint": None,
+        "result_endpoint": f"/v1/tests/{test_id}/runs/{run_id}" if test_id and run_id else None,
     }
 
 
@@ -5096,28 +5026,28 @@ def _activity_content_run_item(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _list_activity_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     request: Request,
     limit: int = 20,
     kind: str = "all",
 ) -> Dict[str, Any]:
-    """Return a unified compact activity feed across saved and infrastructure runs."""
+    """Return one compact activity feed of saved-test runs and direct runs."""
 
     safe_limit = max(1, min(int(limit or 20), 100))
     safe_kind = _mcp_text(kind or "all").strip() or "all"
     if safe_kind not in ACTIVITY_KINDS:
         raise HTTPException(status_code=400, detail="kind must be all, saved_test_run, visibility_run, or content_run")
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+    _enforce_profile_not_suspended(db, user_id, request)
     items: List[Dict[str, Any]] = []
     query_limit = min(max(safe_limit * 2, safe_limit), 200)
 
     try:
         if safe_kind in {"all", "saved_test_run"}:
             tests_resp = (
-                supabase_client.table("tests")
+                db.table("tests")
                 .select("id,name,url,test_type,status,last_run,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
                 .eq("user_id", user_id)
                 .in_("test_type", list(HOSTED_MCP_TEST_TYPES))
@@ -5129,7 +5059,7 @@ def _list_activity_for_user(
             test_by_id = {test.get("id"): test for test in tests if test.get("id")}
             if test_by_id:
                 runs_resp = (
-                    supabase_client.table("runs")
+                    db.table("runs")
                     .select("id,test_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
                     .eq("user_id", user_id)
                     .in_("test_id", list(test_by_id.keys()))
@@ -5144,7 +5074,7 @@ def _list_activity_for_user(
 
         if safe_kind in {"all", "visibility_run"}:
             visibility_resp = (
-                supabase_client.table("visibility_runs")
+                db.table("visibility_runs")
                 .select(
                     "id,test_id,status,source,created_at,started_at,completed_at,url,"
                     "target_entity,requested_probe_count,queued_probe_count,"
@@ -5160,7 +5090,7 @@ def _list_activity_for_user(
 
         if safe_kind in {"all", "content_run"}:
             content_resp = (
-                supabase_client.table("content_runs")
+                db.table("content_runs")
                 .select(
                     "id,test_id,status,source,created_at,started_at,completed_at,url,"
                     "analysis_depth,overall_score,overall_band,estimated_credits,settled_credits"
@@ -5192,39 +5122,103 @@ def list_saved_tests(
     limit: int = 50,
     test_type: Optional[str] = None,
     brand_name: Optional[str] = None,
+    starting_after: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """List launch-surface saved CI/AI Visibility tests for the user."""
+    """List saved tests, newest first. Prompts are left out; read one test to see them."""
 
-    user_info = _require_public_api_auth(
-        request,
-        required_scopes=(API_TESTS_READ_SCOPE,),
-    )
-    supabase_client = _get_supabase_client()
+    user_info = _require_public_api_auth(request, required_scopes=(API_TESTS_READ_SCOPE,))
     return _list_saved_tests_for_user(
-        supabase_client,
+        get_database(),
         user_id=str(user_info.get("user_id")),
         request=request,
         limit=limit,
         test_type=test_type,
         brand_name=brand_name,
+        starting_after=starting_after,
+    )
+
+
+@app.post("/v1/tests", status_code=201)
+def create_saved_test(payload: SavedTestCreateRequest, request: Request) -> Dict[str, Any]:
+    """Save a test. With a schedule it runs by itself, daily or weekly."""
+
+    user_info = _require_public_api_auth(request, required_scopes=(API_TESTS_WRITE_SCOPE,))
+    return _create_saved_test_for_user(
+        get_database(), user_info, payload.model_dump(exclude_unset=True), request
     )
 
 
 @app.get("/v1/tests/{test_id}")
 def get_saved_test(test_id: str, request: Request) -> Dict[str, Any]:
-    """Read one launch-surface saved CI/AI Visibility test."""
+    """Read one saved test."""
 
-    user_info = _require_public_api_auth(
-        request,
-        required_scopes=(API_TESTS_READ_SCOPE,),
-    )
+    user_info = _require_public_api_auth(request, required_scopes=(API_TESTS_READ_SCOPE,))
     test_id = _require_uuid(test_id, not_found="Test not found")
-    supabase_client = _get_supabase_client()
     return _get_saved_test_for_user(
-        supabase_client,
+        get_database(), user_id=str(user_info.get("user_id")), test_id=test_id, request=request
+    )
+
+
+@app.patch("/v1/tests/{test_id}")
+def update_saved_test(test_id: str, payload: SavedTestUpdateRequest, request: Request) -> Dict[str, Any]:
+    """Change a saved test. Fields that are left out stay as they are."""
+
+    user_info = _require_public_api_auth(request, required_scopes=(API_TESTS_WRITE_SCOPE,))
+    test_id = _require_uuid(test_id, not_found="Test not found")
+    return _update_saved_test_for_user(
+        get_database(), user_info, test_id, payload.model_dump(exclude_unset=True), request
+    )
+
+
+@app.delete("/v1/tests/{test_id}")
+def delete_saved_test(test_id: str, request: Request) -> Dict[str, Any]:
+    """Delete a saved test and its runs. Refused while a run is in progress."""
+
+    user_info = _require_public_api_auth(request, required_scopes=(API_TESTS_WRITE_SCOPE,))
+    test_id = _require_uuid(test_id, not_found="Test not found")
+    return _delete_saved_test_for_user(get_database(), user_info, test_id, request)
+
+
+@app.post("/v1/tests/{test_id}/run", response_model=ManagedTestRunResponse)
+def run_managed_test(test_id: str, request: Request) -> ManagedTestRunResponse:
+    """Run a saved test now and wait for the result. This can take several minutes."""
+
+    user_info = _require_public_api_auth(request, required_scopes=(API_TESTS_RUN_SCOPE,))
+    test_id = _require_uuid(test_id, not_found="Test not found")
+    with _running_managed_test(str(user_info["user_id"]), test_id):
+        return _run_managed_test_for_user(test_id, user_info, request)
+
+
+@app.get("/v1/tests/{test_id}/runs")
+def list_saved_test_runs(
+    test_id: str,
+    request: Request,
+    limit: int = 10,
+    starting_after: Optional[str] = None,
+) -> Dict[str, Any]:
+    """List the runs of a saved test, newest first, with the change since the run before."""
+
+    user_info = _require_public_api_auth(request, required_scopes=(API_RUNS_READ_SCOPE,))
+    test_id = _require_uuid(test_id, not_found="Test not found")
+    return _list_saved_test_runs_for_user(
+        get_database(),
         user_id=str(user_info.get("user_id")),
         test_id=test_id,
         request=request,
+        limit=limit,
+        starting_after=starting_after,
+    )
+
+
+@app.get("/v1/tests/{test_id}/runs/{run_id}")
+def get_saved_test_run(test_id: str, run_id: str, request: Request) -> Dict[str, Any]:
+    """Read one run of a saved test with its complete result, answers included."""
+
+    user_info = _require_public_api_auth(request, required_scopes=(API_RUNS_READ_SCOPE,))
+    test_id = _require_uuid(test_id, not_found="Test not found")
+    run_id = _require_uuid(run_id, not_found="Run not found")
+    return _get_saved_test_run_for_user(
+        get_database(), user_id=str(user_info.get("user_id")), test_id=test_id, run_id=run_id, request=request
     )
 
 
@@ -5236,15 +5230,15 @@ def get_reports_by_url(
     days: int = 90,
     limit: int = 5,
 ) -> Dict[str, Any]:
-    """Find owned saved tests by URL and return compact recent run summaries."""
+    """Find saved tests by the address of their page and return short summaries of recent runs."""
 
     user_info = _require_public_api_auth(
         request,
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _get_reports_by_url_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         url=url,
         request=request,
@@ -5259,15 +5253,15 @@ def get_public_usage(
     request: Request,
     recent_limit: int = 20,
 ) -> Dict[str, Any]:
-    """Read legacy usage, credit balance, and recent usage telemetry."""
+    """Read the credit balance and the recent use of credits."""
 
     user_info = _require_public_api_auth(
         request,
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _get_usage_summary_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         request=request,
         recent_limit=recent_limit,
@@ -5280,15 +5274,15 @@ def list_public_activity(
     limit: int = 20,
     kind: str = "all",
 ) -> Dict[str, Any]:
-    """List recent compact activity across saved and infrastructure runs."""
+    """List recent runs of saved tests and direct runs in one compact feed."""
 
     user_info = _require_public_api_auth(
         request,
         required_scopes=(API_RUNS_READ_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _list_activity_for_user(
-        supabase_client,
+        db,
         user_id=str(user_info.get("user_id")),
         request=request,
         limit=limit,
@@ -5306,9 +5300,9 @@ def process_visibility_probe_batch(
     _require_visibility_probe_worker_enabled()
     _require_visibility_worker_auth(request)
     platform = _mcp_text(body.platform).strip() or None
-    supabase_client = _get_supabase_client()
+    db = get_database()
     summary = _process_visibility_probe_batch(
-        supabase_client,
+        db,
         worker_id=body.worker_id,
         platform=platform,
         limit=body.limit,
@@ -5327,9 +5321,9 @@ def process_content_run_worker_batch(
 
     _require_content_run_worker_enabled()
     _require_visibility_worker_auth(request)
-    supabase_client = _get_supabase_client()
+    db = get_database()
     summary = _process_content_run_batch(
-        supabase_client,
+        db,
         worker_id=body.worker_id,
         limit=body.limit,
         lease_seconds=body.lease_seconds,
@@ -5428,8 +5422,7 @@ def _one_off_action_actor(
         "cli": "cli_key",
         "mcp": "mcp_token",
         "scheduler": "scheduler",
-        "dashboard": "dashboard_user",
-    }.get(actor_source, "dashboard_user")
+    }.get(actor_source, "api_key")
     actor_type = user_info.get("actor_type") or default_actor_type
     actor_id = (
         user_info.get("api_key_id")
@@ -5446,6 +5439,29 @@ def _one_off_action_actor(
     )
 
 
+def _insufficient_credits_error(required: Decimal, available: Decimal) -> HTTPException:
+    return HTTPException(
+        status_code=402,
+        detail={
+            "error": "insufficient_credits",
+            "required_credits": _credit_number(required),
+            "available_credits": _credit_number(available),
+        },
+    )
+
+
+def _found_too_few_credits(exc: Exception) -> bool:
+    """The balance was enough when it was read, but a parallel request used it first."""
+
+    return "insufficient credits to reserve" in str(exc)
+
+
+def _run_already_stored(exc: Exception) -> bool:
+    """A parallel request with the same idempotency key was faster."""
+
+    return getattr(exc, "sqlstate", None) == "23505"
+
+
 def _one_off_credit_text(value: Any) -> str:
     try:
         return str(Decimal(str(value or "0")).quantize(Decimal("0.01")))
@@ -5454,7 +5470,7 @@ def _one_off_credit_text(value: Any) -> str:
 
 
 def _reserve_one_off_action_credits(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     *,
     action_name: str,
@@ -5470,23 +5486,16 @@ def _reserve_one_off_action_credits(
 
     user_id = str(user_info.get("user_id") or "")
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
+        raise HTTPException(status_code=401, detail="Authentication required")
 
     try:
-        available_credits = _get_available_credit_units(supabase_client, user_id)
+        available_credits = _get_available_credit_units(db, user_id)
     except Exception as exc:
         logger.exception("Failed to read available credits for one-off action: %s", exc)
         raise HTTPException(status_code=503, detail="Credit storage is unavailable") from exc
 
     if available_credits < estimated_credits:
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "error": "insufficient_credits",
-                "required_credits": _credit_number(estimated_credits),
-                "available_credits": _credit_number(available_credits),
-            },
-        )
+        raise _insufficient_credits_error(estimated_credits, available_credits)
 
     actor = _one_off_action_actor(
         user_info,
@@ -5546,21 +5555,13 @@ def _reserve_one_off_action_credits(
             rpc_name = "start_scheduled_test_claim"
             rpc_args.update({"p_test_id": requested_work.get("test_id"),
                              "p_claim_token": user_info.get("schedule_claim")})
-        resp = supabase_client.rpc(rpc_name, rpc_args).execute()
+        resp = db.rpc(rpc_name, rpc_args).execute()
         if actor_source == "scheduler" and (resp.data or {}).get("started") is not True:
             raise ValueError("Scheduled reservation did not confirm claim ownership")
     except Exception as exc:
-        message = str(exc)
+        if _found_too_few_credits(exc):
+            raise _insufficient_credits_error(estimated_credits, _get_available_credit_units(db, user_id)) from exc
         logger.exception("Failed to reserve one-off action credits: %s", exc)
-        if "insufficient credit" in message.lower():
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "error": "insufficient_credits",
-                    "required_credits": _credit_number(estimated_credits),
-                    "available_credits": _credit_number(available_credits),
-                },
-            ) from exc
         raise HTTPException(status_code=503, detail="Credit storage is unavailable") from exc
 
     rpc_payload = resp.data if isinstance(resp.data, dict) else {}
@@ -5575,7 +5576,7 @@ def _reserve_one_off_action_credits(
 
 
 def _settle_one_off_action_credits(
-    supabase_client,
+    db,
     billing_context: Optional[Dict[str, Any]],
     *,
     terminal_status: str,
@@ -5588,7 +5589,7 @@ def _settle_one_off_action_credits(
     action_decision_id = billing_context.get("action_decision_id")
     try:
         return _record_and_apply_credit_settlement(
-            supabase_client, resource_type="one_off_action", resource_id=action_decision_id,
+            db, resource_type="one_off_action", resource_id=action_decision_id,
             terminal_status=terminal_status, settled_credits=settled_credits, metadata=metadata,
         )
     except Exception as exc:
@@ -5597,18 +5598,18 @@ def _settle_one_off_action_credits(
 
 
 def _record_and_apply_credit_settlement(
-    supabase_client, *, resource_type: str, resource_id: str,
+    db, *, resource_type: str, resource_id: str,
     terminal_status: str, settled_credits: Decimal,
     metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    supabase_client.rpc("record_credit_settlement", {
+    db.rpc("record_credit_settlement", {
         "p_resource_type": resource_type, "p_resource_id": resource_id,
         "p_terminal_status": "completed" if settled_credits > 0 else "released",
         "p_settled_credits": _credit_number(settled_credits),
         "p_metadata": metadata or {},
     }).execute()
     try:
-        response = supabase_client.rpc("apply_credit_settlement", {
+        response = db.rpc("apply_credit_settlement", {
             "p_resource_type": resource_type, "p_resource_id": resource_id,
         }).execute()
         result = response.data if isinstance(response.data, dict) else {}
@@ -5620,9 +5621,9 @@ def _record_and_apply_credit_settlement(
         return {"status": "pending", "settled_credits": 0, "released_credits": 0}
 
 
-def _reconcile_credit_settlements(supabase_client) -> None:
+def _reconcile_credit_settlements(db) -> None:
     try:
-        response = supabase_client.rpc("reconcile_credit_settlements", {"p_limit": 20}).execute()
+        response = db.rpc("reconcile_credit_settlements", {"p_limit": 20}).execute()
         if (response.data or {}).get("pending_count"):
             logger.warning("Credit settlements still pending: %s", response.data)
     except Exception:
@@ -5630,7 +5631,7 @@ def _reconcile_credit_settlements(supabase_client) -> None:
 
 
 def _release_one_off_action_credits(
-    supabase_client,
+    db,
     billing_context: Optional[Dict[str, Any]],
     *,
     reason: str,
@@ -5640,9 +5641,9 @@ def _release_one_off_action_credits(
         return {}
     metadata = {"release_reason": reason}
     if error:
-        metadata["error"] = error[:500]
+        metadata["error"] = _safe_error_text(error)[:500]
     return _settle_one_off_action_credits(
-        supabase_client,
+        db,
         billing_context,
         terminal_status="released",
         settled_credits=Decimal("0.00"),
@@ -5651,7 +5652,7 @@ def _release_one_off_action_credits(
 
 
 def _release_one_off_action_credits_safely(
-    supabase_client,
+    db,
     billing_context: Optional[Dict[str, Any]],
     *,
     reason: str,
@@ -5659,7 +5660,7 @@ def _release_one_off_action_credits_safely(
 ) -> None:
     try:
         _release_one_off_action_credits(
-            supabase_client,
+            db,
             billing_context,
             reason=reason,
             error=error,
@@ -5712,7 +5713,7 @@ def _one_off_billing_metadata_from_context(
 
 
 def _finalize_one_off_action_billing(
-    supabase_client,
+    db,
     response: Dict[str, Any],
     billing_context: Optional[Dict[str, Any]],
     *,
@@ -5725,7 +5726,7 @@ def _finalize_one_off_action_billing(
     estimated_credits = billing_context["estimated_credits"]
     if billable:
         result = _settle_one_off_action_credits(
-            supabase_client,
+            db,
             billing_context,
             terminal_status="completed",
             settled_credits=estimated_credits,
@@ -5733,7 +5734,7 @@ def _finalize_one_off_action_billing(
         )
     else:
         result = _release_one_off_action_credits(
-            supabase_client,
+            db,
             billing_context,
             reason=reason,
         )
@@ -5754,8 +5755,8 @@ def _finalize_one_off_action_billing(
 class _OneOffBillingGuard:
     """Release a one-off credit reservation if the synchronous action raises."""
 
-    def __init__(self, supabase_client, billing_context: Optional[Dict[str, Any]]):
-        self.supabase_client = supabase_client
+    def __init__(self, db, billing_context: Optional[Dict[str, Any]]):
+        self.db = db
         self.billing_context = billing_context
         self.finalized = False
 
@@ -5765,7 +5766,7 @@ class _OneOffBillingGuard:
     def __exit__(self, exc_type, exc, _traceback) -> bool:
         if exc_type is not None and self.billing_context and not self.finalized:
             _release_one_off_action_credits_safely(
-                self.supabase_client,
+                self.db,
                 self.billing_context,
                 reason="action_failed",
                 error=str(exc),
@@ -5782,7 +5783,7 @@ class _OneOffBillingGuard:
         # Analysis has an outcome. A storage failure must not turn it into a refund.
         self.finalized = True
         response = _finalize_one_off_action_billing(
-            self.supabase_client,
+            self.db,
             response,
             self.billing_context,
             billable=billable,
@@ -5872,7 +5873,7 @@ def _slice_content_view(content_view: str, *, offset: int, max_chars: int) -> Di
 
 @_limit_active_page_actions
 def _serialize_page_content_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     *,
     url: str,
@@ -5887,14 +5888,14 @@ def _serialize_page_content_for_user(
 
     user_id = user_info.get("user_id")
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    _enforce_profile_not_suspended(supabase_client, str(user_id), request)
+        raise HTTPException(status_code=401, detail="Authentication required")
+    _enforce_profile_not_suspended(db, str(user_id), request)
 
     try:
         normalized_url = _normalize_url(url)
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=str(user_id),
@@ -5917,7 +5918,7 @@ def _serialize_page_content_for_user(
     safe_offset = max(0, int(offset or 0))
 
     billing_context = _reserve_one_off_action_credits(
-        supabase_client,
+        db,
         user_info,
         action_name="pages.content.serialize",
         required_scope=API_PAGES_CONTENT_SERIALIZE_SCOPE,
@@ -5930,7 +5931,7 @@ def _serialize_page_content_for_user(
         },
         actor_source=actor_source,
     )
-    billing_guard = _OneOffBillingGuard(supabase_client, billing_context)
+    billing_guard = _OneOffBillingGuard(db, billing_context)
 
     try:
         envelope = process_url(
@@ -5950,14 +5951,14 @@ def _serialize_page_content_for_user(
         )
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="page_extraction_failed",
             error=str(exc),
         )
         billing_guard.finalized = True
         logger.exception("MCP content serialization extraction failed for %s: %s", normalized_url, exc)
-        raise HTTPException(status_code=500, detail=f"Page extraction failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"Page extraction failed: {_safe_error_text(exc)}")
 
     extraction = envelope.get("ssr") or envelope.get("csr")
     extraction = extraction or {}
@@ -6017,7 +6018,7 @@ def _serialize_page_content_for_user(
         content_view = serialize_for_content_analysis(extraction, url=normalized_url)
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="content_serialization_error",
             error=str(exc),
@@ -6062,9 +6063,9 @@ def _serialize_page_content_for_user(
 
 @_limit_active_page_actions
 def _suggest_visibility_prompts_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
-    body: ACGeneratePromptsRequest,
+    body: VisibilityPromptSuggestRequest,
     request: Request,
     *,
     audit_endpoint: str,
@@ -6079,15 +6080,15 @@ def _suggest_visibility_prompts_for_user(
 
     user_id = user_info.get("user_id")
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    _enforce_profile_not_suspended(supabase_client, str(user_id), request)
+        raise HTTPException(status_code=401, detail="Authentication required")
+    _enforce_profile_not_suspended(db, str(user_id), request)
     logger.info("AI Visibility prompt suggestion requested by user %s", user_id)
 
     try:
         url = _normalize_url(body.url)
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=str(user_id),
@@ -6104,7 +6105,7 @@ def _suggest_visibility_prompts_for_user(
         raise HTTPException(status_code=400, detail="brand_name is required")
 
     billing_context = _reserve_one_off_action_credits(
-        supabase_client,
+        db,
         user_info,
         action_name="visibility.prompts.suggest",
         required_scope=API_VISIBILITY_PROMPTS_SUGGEST_SCOPE,
@@ -6117,20 +6118,20 @@ def _suggest_visibility_prompts_for_user(
         },
         actor_source=actor_source,
     )
-    billing_guard = _OneOffBillingGuard(supabase_client, billing_context)
+    billing_guard = _OneOffBillingGuard(db, billing_context)
 
     try:
         envelope = process_url(url, rules={}, extraction_mode="ssr_only", allow_browser=False)
     except Exception as e:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="page_extraction_failed",
             error=str(e),
         )
         billing_guard.finalized = True
         logger.exception("AI Visibility prompt suggestion extraction failed for %s: %s", url, e)
-        raise HTTPException(status_code=500, detail=f"Page extraction failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Page extraction failed: {_safe_error_text(e)}")
 
     extraction = envelope.get("ssr") or envelope.get("csr") or {}
     http_status = extraction.get("http_status")
@@ -6143,10 +6144,10 @@ def _suggest_visibility_prompts_for_user(
             blocked_message = (
                 "The page served a bot challenge"
                 + (f" ({vendor})" if vendor else "")
-                + " instead of content. AI crawlers see the same wall. You can add prompts manually, or whitelist our crawler."
+                + " instead of content. AI crawlers see the same wall. You can write prompts yourself."
             )
         else:
-            blocked_message = f"The page returned HTTP {http_status}. Your website may be blocking Sleepwalker. You can add prompts manually, or whitelist our crawler."
+            blocked_message = f"The page returned HTTP {http_status}. The website may be blocking Sleepwalker. You can write prompts yourself."
         logger.warning(
             "AI Visibility prompt suggestion blocked for %s (status=%s, challenge=%s)",
             url,
@@ -6173,12 +6174,30 @@ def _suggest_visibility_prompts_for_user(
                 "max_prompt_count": 5,
             },
         }, billable=False, reason="blocked_before_prompt_generation")
+    if http_status and http_status >= 500:
+        return billing_guard.finalize({
+            "url": url,
+            "brand_name": brand_name,
+            "prompts": [],
+            "prompt_count": 0,
+            "site_error": True,
+            "site_error_message": f"The page returned HTTP {http_status}. Try again later, or write prompts yourself.",
+            "billing": _visibility_prompt_suggestion_billing_metadata(
+                billable=False,
+                reason="site_error_before_prompt_generation",
+            ),
+            "payload_limits": {
+                "content_view_returned": False,
+                "raw_llm_response_returned": False,
+                "max_prompt_count": 5,
+            },
+        }, billable=False, reason="site_error_before_prompt_generation")
 
     try:
         content_view = serialize_for_content_analysis(extraction, url=url)
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="content_serialization_error",
             error=str(exc),
@@ -6195,7 +6214,7 @@ def _suggest_visibility_prompts_for_user(
             "prompt_generation_issue": True,
             "issue_kind": "insufficient_content",
             "issue_title": "Prompts couldn’t be generated automatically",
-            "issue_message": "Sleepwalker couldn’t extract enough content to generate prompts automatically. You can still add your own prompts below and continue.",
+            "issue_message": "Sleepwalker couldn’t extract enough content to generate prompts automatically. You can write prompts yourself.",
             "billing": _visibility_prompt_suggestion_billing_metadata(
                 billable=False,
                 reason="insufficient_content_before_prompt_generation",
@@ -6216,7 +6235,7 @@ def _suggest_visibility_prompts_for_user(
         )
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="prompt_generation_error",
             error=str(exc),
@@ -6225,7 +6244,7 @@ def _suggest_visibility_prompts_for_user(
         raise
     if result.get("error"):
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="prompt_generation_error",
             error=str(result["error"]),
@@ -6301,14 +6320,16 @@ def _normalize_supplied_ci_trends(trends: Any) -> List[Dict[str, Any]]:
     for trend in trends[:5]:
         if not isinstance(trend, dict):
             continue
-        topic = _mcp_text(trend.get("topic")).strip()
+        topic = _mcp_text(trend.get("topic")).strip()[:MAX_NAME_CHARS]
         if not topic:
             continue
+        # The text goes into a paid prompt, so its length is capped.
         normalized.append({
             "topic": topic,
-            "description": _mcp_text(trend.get("description")).strip(),
-            "relevance": _mcp_text(trend.get("relevance")).strip(),
-            "opportunity": _mcp_text(trend.get("opportunity")).strip(),
+            **{
+                field: _mcp_text(trend.get(field)).strip()[:MAX_PROMPT_CHARS]
+                for field in ("description", "relevance", "opportunity")
+            },
         })
     return normalized
 
@@ -6353,7 +6374,7 @@ def _compact_content_score_payload(scores_result: Dict[str, Any]) -> Dict[str, A
 
 @_limit_active_page_actions
 def _discover_content_trends_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     *,
     url: str,
@@ -6368,14 +6389,14 @@ def _discover_content_trends_for_user(
 
     user_id = user_info.get("user_id")
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    _enforce_profile_not_suspended(supabase_client, str(user_id), request)
+        raise HTTPException(status_code=401, detail="Authentication required")
+    _enforce_profile_not_suspended(db, str(user_id), request)
 
     try:
         normalized_url = _normalize_url(url)
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=str(user_id),
@@ -6396,7 +6417,7 @@ def _discover_content_trends_for_user(
     engine_mode = "ssr_only"
 
     billing_context = _reserve_one_off_action_credits(
-        supabase_client,
+        db,
         user_info,
         action_name="content_intelligence.trends.discover",
         required_scope=API_CONTENT_TRENDS_DISCOVER_SCOPE,
@@ -6409,7 +6430,7 @@ def _discover_content_trends_for_user(
         },
         actor_source=actor_source,
     )
-    billing_guard = _OneOffBillingGuard(supabase_client, billing_context)
+    billing_guard = _OneOffBillingGuard(db, billing_context)
 
     try:
         envelope = process_url(
@@ -6429,14 +6450,14 @@ def _discover_content_trends_for_user(
         )
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="page_extraction_failed",
             error=str(exc),
         )
         billing_guard.finalized = True
         logger.exception("MCP trend discovery extraction failed for %s: %s", normalized_url, exc)
-        raise HTTPException(status_code=500, detail=f"Page extraction failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"Page extraction failed: {_safe_error_text(exc)}")
 
     extraction = envelope.get("ssr") or envelope.get("csr")
     extraction = extraction or {}
@@ -6513,7 +6534,7 @@ def _discover_content_trends_for_user(
         content_view = serialize_for_content_analysis(extraction, url=normalized_url)
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="content_serialization_error",
             error=str(exc),
@@ -6545,7 +6566,7 @@ def _discover_content_trends_for_user(
         )
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="trend_discovery_error",
             error=str(exc),
@@ -6590,7 +6611,7 @@ def _discover_content_trends_for_user(
 
 @_limit_active_page_actions
 def _score_content_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     *,
     url: str,
@@ -6607,14 +6628,14 @@ def _score_content_for_user(
 
     user_id = user_info.get("user_id")
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    _enforce_profile_not_suspended(supabase_client, str(user_id), request)
+        raise HTTPException(status_code=401, detail="Authentication required")
+    _enforce_profile_not_suspended(db, str(user_id), request)
 
     try:
         normalized_url = _normalize_url(url)
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=str(user_id),
@@ -6642,7 +6663,7 @@ def _score_content_for_user(
     )
 
     billing_context = _reserve_one_off_action_credits(
-        supabase_client,
+        db,
         user_info,
         action_name="content_intelligence.content.score",
         required_scope=API_CONTENT_SCORE_SCOPE,
@@ -6658,7 +6679,7 @@ def _score_content_for_user(
         },
         actor_source=actor_source,
     )
-    billing_guard = _OneOffBillingGuard(supabase_client, billing_context)
+    billing_guard = _OneOffBillingGuard(db, billing_context)
 
     try:
         envelope = process_url(
@@ -6678,14 +6699,14 @@ def _score_content_for_user(
         )
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="page_extraction_failed",
             error=str(exc),
         )
         billing_guard.finalized = True
         logger.exception("MCP content scoring extraction failed for %s: %s", normalized_url, exc)
-        raise HTTPException(status_code=500, detail=f"Page extraction failed: {exc}")
+        raise HTTPException(status_code=500, detail=f"Page extraction failed: {_safe_error_text(exc)}")
 
     extraction = envelope.get("ssr") or envelope.get("csr")
     extraction = extraction or {}
@@ -6769,7 +6790,7 @@ def _score_content_for_user(
         content_view = serialize_for_content_analysis(extraction, url=normalized_url)
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="content_serialization_error",
             error=str(exc),
@@ -6812,7 +6833,7 @@ def _score_content_for_user(
             )
         except Exception as exc:
             _release_one_off_action_credits_safely(
-                supabase_client,
+                db,
                 billing_context,
                 reason="trend_discovery_error",
                 error=str(exc),
@@ -6854,7 +6875,7 @@ def _score_content_for_user(
         )
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="content_scoring_error",
             error=str(exc),
@@ -6917,9 +6938,9 @@ def serialize_page_content(body: PageContentSerializeRequest, request: Request) 
         request,
         required_scopes=(API_PAGES_CONTENT_SERIALIZE_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _serialize_page_content_for_user(
-        supabase_client,
+        db,
         user_info,
         url=body.url,
         extraction_mode=body.extraction_mode,
@@ -6932,7 +6953,7 @@ def serialize_page_content(body: PageContentSerializeRequest, request: Request) 
 
 
 @app.post("/v1/visibility/prompts/suggest")
-def suggest_visibility_prompts(body: ACGeneratePromptsRequest, request: Request) -> Dict[str, Any]:
+def suggest_visibility_prompts(body: VisibilityPromptSuggestRequest, request: Request) -> Dict[str, Any]:
     """Suggest compact AI Visibility prompts for one URL."""
 
     _require_toolbox_action_endpoints_enabled()
@@ -6940,9 +6961,9 @@ def suggest_visibility_prompts(body: ACGeneratePromptsRequest, request: Request)
         request,
         required_scopes=(API_VISIBILITY_PROMPTS_SUGGEST_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _suggest_visibility_prompts_for_user(
-        supabase_client,
+        db,
         user_info,
         body,
         request,
@@ -6960,9 +6981,9 @@ def discover_content_trends(body: ContentTrendDiscoveryRequest, request: Request
         request,
         required_scopes=(API_CONTENT_TRENDS_DISCOVER_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _discover_content_trends_for_user(
-        supabase_client,
+        db,
         user_info,
         url=body.url,
         extraction_mode=body.extraction_mode,
@@ -6983,9 +7004,9 @@ def score_content_endpoint(body: ContentScoreRequest, request: Request) -> Dict[
         request,
         required_scopes=(API_CONTENT_SCORE_SCOPE,),
     )
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _score_content_for_user(
-        supabase_client,
+        db,
         user_info,
         url=body.url,
         extraction_mode=body.extraction_mode,
@@ -7070,7 +7091,7 @@ def _content_run_action_decision_payload(
 
 
 def _find_existing_standalone_content_run(
-    supabase_client,
+    db,
     *,
     user_id: str,
     source: str,
@@ -7080,7 +7101,7 @@ def _find_existing_standalone_content_run(
         return None
     try:
         resp = (
-            supabase_client.table("content_runs")
+            db.table("content_runs")
             .select("*")
             .eq("user_id", user_id)
             .eq("source", source)
@@ -7143,7 +7164,7 @@ def _content_run_status_response(
 
 
 def _create_standalone_content_run_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     body: ContentRunCreateRequest,
     request: Optional[Request] = None,
@@ -7152,14 +7173,14 @@ def _create_standalone_content_run_for_user(
 ) -> ContentRunCreateResponse:
     user_id = user_info.get("user_id") if user_info else None
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
+        raise HTTPException(status_code=401, detail="Authentication required")
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+    _enforce_profile_not_suspended(db, user_id, request)
     try:
         normalized_url = _normalize_url(body.url)
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=user_id,
@@ -7174,7 +7195,7 @@ def _create_standalone_content_run_for_user(
     depth = _normalize_ci_analysis_depth(body.analysis_depth)
     safe_idempotency_key = _mcp_text(body.idempotency_key).strip() or None
     existing = _find_existing_standalone_content_run(
-        supabase_client,
+        db,
         user_id=user_id,
         source=actor_source,
         idempotency_key=safe_idempotency_key,
@@ -7182,7 +7203,7 @@ def _create_standalone_content_run_for_user(
     if existing:
         return _content_run_create_response(existing)
 
-    actor_type = user_info.get("actor_type") or ("mcp_token" if actor_source == "mcp" else "dashboard_user")
+    actor_type = user_info.get("actor_type") or ("mcp_token" if actor_source == "mcp" else "api_key")
     actor_id = user_info.get("api_key_id") or user_info.get("mcp_token_id") or user_id
     actor = ActionActor(
         actor_type=actor_type,
@@ -7194,19 +7215,12 @@ def _create_standalone_content_run_for_user(
     estimated_credits = _content_run_estimated_credits(depth)
     if ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT:
         try:
-            available_credits = _get_available_credit_units(supabase_client, user_id)
+            available_credits = _get_available_credit_units(db, user_id)
         except Exception as exc:
             logger.exception("Failed to read available credits for content run: %s", exc)
             raise HTTPException(status_code=503, detail="Credit storage is unavailable") from exc
         if available_credits < estimated_credits:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "error": "insufficient_credits",
-                    "required_credits": _credit_number(estimated_credits),
-                    "available_credits": _credit_number(available_credits),
-                },
-            )
+            raise _insufficient_credits_error(estimated_credits, available_credits)
     action_decision_id = str(uuid4())
     run_id = str(uuid4())
     language = _mcp_text(body.language or "en").strip() or "en"
@@ -7269,7 +7283,7 @@ def _create_standalone_content_run_for_user(
         },
     }
     try:
-        supabase_client.rpc(
+        db.rpc(
             "create_content_run_queue",
             {
                 "p_action_decision": action_payload,
@@ -7278,6 +7292,14 @@ def _create_standalone_content_run_for_user(
             },
         ).execute()
     except Exception as exc:
+        if _run_already_stored(exc):
+            existing = _find_existing_standalone_content_run(
+                db, user_id=user_id, source=actor_source, idempotency_key=safe_idempotency_key
+            )
+            if existing:
+                return _content_run_create_response(existing)
+        if _found_too_few_credits(exc):
+            raise _insufficient_credits_error(estimated_credits, _get_available_credit_units(db, user_id)) from exc
         logger.exception("Failed to persist content run %s: %s", run_id, exc)
         raise HTTPException(status_code=503, detail="Content run storage is unavailable") from exc
 
@@ -7285,7 +7307,7 @@ def _create_standalone_content_run_for_user(
 
 
 def _list_content_runs_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     status: Optional[str] = None,
@@ -7296,26 +7318,9 @@ def _list_content_runs_for_user(
     cursor_created_at: Optional[str] = None
     try:
         if starting_after:
-            cursor_resp = (
-                supabase_client.table("content_runs")
-                .select("id,created_at")
-                .eq("user_id", user_id)
-                .eq("id", starting_after)
-                .single()
-                .execute()
-            )
-            cursor_row = cursor_resp.data if isinstance(cursor_resp.data, dict) else None
-            cursor_created_at = str(cursor_row.get("created_at") or "") if cursor_row else ""
-            if not cursor_created_at:
-                raise HTTPException(
-                    status_code=400,
-                    detail={
-                        "error": "invalid_cursor",
-                        "message": "starting_after does not match a visible run",
-                    },
-                )
+            cursor_created_at = _list_cursor(db, "content_runs", user_id, starting_after)
         query = (
-            supabase_client.table("content_runs")
+            db.table("content_runs")
             .select(
                 "id,status,source,created_at,started_at,completed_at,url,"
                 "language,country,analysis_depth,overall_score,overall_band,"
@@ -7346,7 +7351,7 @@ def _list_content_runs_for_user(
 
 
 def _get_content_run_status_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     run_id: str,
@@ -7354,7 +7359,7 @@ def _get_content_run_status_for_user(
 ) -> Dict[str, Any]:
     try:
         resp = (
-            supabase_client.table("content_runs")
+            db.table("content_runs")
             .select("*")
             .eq("id", run_id)
             .eq("user_id", user_id)
@@ -7364,7 +7369,7 @@ def _get_content_run_status_for_user(
     except Exception as exc:
         if _mcp_is_not_found_error(exc):
             return _get_saved_content_run_status_for_user(
-                supabase_client,
+                db,
                 user_id=user_id,
                 run_id=run_id,
                 include_result=include_result,
@@ -7374,7 +7379,7 @@ def _get_content_run_status_for_user(
     row = resp.data if isinstance(resp.data, dict) else None
     if not row:
         return _get_saved_content_run_status_for_user(
-            supabase_client,
+            db,
             user_id=user_id,
             run_id=run_id,
             include_result=include_result,
@@ -7383,7 +7388,7 @@ def _get_content_run_status_for_user(
 
 
 def _get_saved_content_run_status_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     run_id: str,
@@ -7391,7 +7396,7 @@ def _get_saved_content_run_status_for_user(
 ) -> Dict[str, Any]:
     try:
         run_resp = (
-            supabase_client.table("runs")
+            db.table("runs")
             .select("id,test_id,user_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
             .eq("id", run_id)
             .eq("user_id", user_id)
@@ -7410,38 +7415,15 @@ def _get_saved_content_run_status_for_user(
     if not isinstance(run, dict):
         raise HTTPException(status_code=404, detail="Content run not found")
 
-    test_id = _mcp_text(run.get("test_id")).strip()
-    if not test_id:
-        raise HTTPException(status_code=404, detail="Content run not found")
-    try:
-        test_resp = (
-            supabase_client.table("tests")
-            .select("id,name,url,test_type,status,last_run,language,country,created_at,updated_at")
-            .eq("id", test_id)
-            .eq("user_id", user_id)
-            .single()
-            .execute()
-        )
-    except Exception as exc:
-        if _mcp_is_not_found_error(exc):
-            raise HTTPException(status_code=404, detail="Content test not found") from exc
-        logger.exception("Failed to read saved content test %s: %s", test_id, exc)
-        raise HTTPException(status_code=503, detail="Content run storage is unavailable") from exc
-
-    test = test_resp.data or None
-    if isinstance(test, list):
-        test = test[0] if test else None
-    if not isinstance(test, dict):
-        raise HTTPException(status_code=404, detail="Content test not found")
+    test = _load_saved_test(db, user_id, run.get("test_id"), SAVED_TEST_COLUMNS)
     if test.get("test_type") != "content_intelligence":
         raise HTTPException(status_code=404, detail="Content run not found")
 
     metadata = _content_run_mcp_metadata(run)
-    analysis_depth = (
-        _mcp_text(metadata.get("analysis_depth") or CI_ANALYSIS_DEPTH_FULL).strip()
-        or CI_ANALYSIS_DEPTH_FULL
-    )
     source = _mcp_text(metadata.get("source") or "mcp").strip() or "mcp"
+    # A scheduled run only scores the page, and its row does not say so.
+    default_depth = CI_ANALYSIS_DEPTH_SCORE if source == "scheduler" else CI_ANALYSIS_DEPTH_FULL
+    analysis_depth = _mcp_text(metadata.get("analysis_depth")).strip() or default_depth
     response = _compact_content_run_response(
         run_row=run,
         test=test,
@@ -7522,7 +7504,7 @@ def _compact_content_run_response(
 
 
 def _find_existing_content_run_by_idempotency(
-    supabase_client,
+    db,
     *,
     user_id: str,
     test_id: str,
@@ -7532,33 +7514,23 @@ def _find_existing_content_run_by_idempotency(
         return None
     try:
         resp = (
-            supabase_client.table("runs")
+            db.table("runs")
             .select("id,test_id,user_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
             .eq("test_id", test_id)
             .eq("user_id", user_id)
-            .order("created_at", desc=True)
-            .limit(20)
+            .eq("idempotency_key", idempotency_key)
+            .limit(1)
             .execute()
         )
     except Exception as exc:
-        logger.warning("Content run idempotency lookup failed for test %s: %s", test_id, exc)
-        return None
-
-    rows = resp.data or []
-    if isinstance(rows, dict):
-        rows = [rows]
-    for row in rows:
-        ca_result = row.get("ca_result") or {}
-        if not isinstance(ca_result, dict):
-            continue
-        metadata = ca_result.get("mcp") or ca_result.get("action_metadata") or {}
-        if isinstance(metadata, dict) and metadata.get("idempotency_key") == idempotency_key:
-            return dict(row)
-    return None
+        logger.exception("Failed to check the idempotency key of a saved content run: %s", exc)
+        raise HTTPException(status_code=503, detail="Content run storage is unavailable") from exc
+    rows = _as_rows(resp.data)
+    return rows[0] if rows else None
 
 
 def _create_content_run_for_user(
-    supabase_client,
+    db,
     user_info: Dict[str, Any],
     *,
     test_id: str,
@@ -7571,28 +7543,13 @@ def _create_content_run_for_user(
 
     user_id = user_info.get("user_id") if user_info else None
     if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+        raise HTTPException(status_code=401, detail="Authentication required")
+    _enforce_profile_not_suspended(db, user_id, request)
 
     depth = _normalize_ci_analysis_depth(analysis_depth)
     safe_idempotency_key = _mcp_text(idempotency_key).strip() or None
 
-    try:
-        test_resp = (
-            supabase_client.table("tests")
-            .select("*")
-            .eq("id", test_id)
-            .eq("user_id", user_id)
-            .single()
-            .execute()
-        )
-    except Exception as exc:
-        logger.exception("Failed to load CI test %s for user %s: %s", test_id, user_id, exc)
-        raise HTTPException(status_code=500, detail="Failed to load test")
-
-    test = test_resp.data or None
-    if not test:
-        raise HTTPException(status_code=404, detail="Test not found")
+    test = _load_saved_test(db, user_id, _require_uuid(test_id, not_found="Test not found"))
     if test.get("test_type") != "content_intelligence":
         raise HTTPException(status_code=400, detail="test_id must belong to a Content Intelligence test")
 
@@ -7600,7 +7557,7 @@ def _create_content_run_for_user(
         test["url"] = _normalize_url(test.get("url") or "")
     except HTTPException as exc:
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_url_rejected",
             severity="critical",
             user_id=user_id,
@@ -7613,14 +7570,14 @@ def _create_content_run_for_user(
         )
         raise
 
-    existing_run = _find_existing_content_run_by_idempotency(
-        supabase_client,
-        user_id=user_id,
-        test_id=test_id,
-        idempotency_key=safe_idempotency_key,
-    )
-    if existing_run:
-        return _compact_content_run_response(
+    def existing_run_response() -> Optional[Dict[str, Any]]:
+        existing_run = _find_existing_content_run_by_idempotency(
+            db,
+            user_id=user_id,
+            test_id=test_id,
+            idempotency_key=safe_idempotency_key,
+        )
+        return existing_run and _compact_content_run_response(
             run_row=existing_run,
             test=test,
             analysis_depth=depth,
@@ -7631,11 +7588,15 @@ def _create_content_run_for_user(
             idempotent_replay=True,
         )
 
+    replay = existing_run_response()
+    if replay:
+        return replay
+
     now_iso = datetime.now(timezone.utc).isoformat()
     run_id = str(uuid4())
     estimated_credits = _content_run_estimated_credits(depth)
     billing_context = _reserve_one_off_action_credits(
-        supabase_client,
+        db,
         user_info,
         action_name=CONTENT_INTELLIGENCE_RUNS_CREATE,
         required_scope=CONTENT_INTELLIGENCE_RUNS_CREATE_SCOPE,
@@ -7674,16 +7635,20 @@ def _create_content_run_for_user(
         "overall_score": None,
         "overall_band": None,
         "created_at": now_iso,
+        "idempotency_key": safe_idempotency_key,
     }
     try:
-        insert_resp = supabase_client.table("runs").insert(run_row).execute()
+        insert_resp = db.table("runs").insert(run_row).execute()
     except Exception as exc:
         _release_one_off_action_credits_safely(
-            supabase_client,
+            db,
             billing_context,
             reason="content_run_queue_failed",
             error=str(exc),
         )
+        replay = existing_run_response() if _run_already_stored(exc) else None
+        if replay:
+            return replay
         logger.exception("Failed to queue saved CI run %s: %s", run_id, exc)
         raise HTTPException(status_code=503, detail="Content run storage is unavailable") from exc
     inserted = insert_resp.data or run_row
@@ -7692,7 +7657,7 @@ def _create_content_run_for_user(
     if not isinstance(inserted, dict):
         inserted = run_row
 
-    supabase_client.rpc("refresh_saved_test_summary", {"p_test_id": test_id}).execute()
+    db.rpc("refresh_saved_test_summary", {"p_test_id": test_id}).execute()
 
     return _compact_content_run_response(
         run_row=inserted,
@@ -7705,18 +7670,6 @@ def _create_content_run_for_user(
     )
 
 
-def _parse_iso_datetime(value: Any) -> Optional[datetime]:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
 def _content_run_mcp_metadata(run_row: Dict[str, Any]) -> Dict[str, Any]:
     ca_result = run_row.get("ca_result") or {}
     if not isinstance(ca_result, dict):
@@ -7725,7 +7678,7 @@ def _content_run_mcp_metadata(run_row: Dict[str, Any]) -> Dict[str, Any]:
     return metadata if isinstance(metadata, dict) else {}
 
 
-def _normalize_supabase_rows(data: Any) -> List[Dict[str, Any]]:
+def _normalize_rows(data: Any) -> List[Dict[str, Any]]:
     if isinstance(data, list):
         return [dict(row) for row in data if isinstance(row, dict)]
     if isinstance(data, dict):
@@ -7737,15 +7690,15 @@ class _LostContentClaim(RuntimeError):
     pass
 
 
-def _update_owned_content_run(supabase_client, table, run_row, worker_id, payload):
+def _update_owned_content_run(db, table, run_row, worker_id, payload):
     if payload.get("status") not in {None, "running"}:
-        result = supabase_client.rpc("complete_owned_content_run", {
+        result = db.rpc("complete_owned_content_run", {
             "p_table": table, "p_run_id": run_row["id"], "p_worker_id": worker_id, "p_payload": payload,
         }).execute()
         if result.data is not True:
             raise _LostContentClaim("Content run is no longer owned by this worker")
         return
-    query = supabase_client.table(table).update(payload).eq("id", run_row["id"]).eq("status", "running")
+    query = db.table(table).update(payload).eq("id", run_row["id"]).eq("status", "running")
     if table == "content_runs":
         query = query.eq("worker_id", worker_id)
     else:
@@ -7755,14 +7708,14 @@ def _update_owned_content_run(supabase_client, table, run_row, worker_id, payloa
 
 
 class _ContentRunLease:
-    def __init__(self, supabase_client, table, run_row, worker_id, lease_seconds):
-        self.client, self.table, self.row = supabase_client, table, run_row
+    def __init__(self, db, table, run_row, worker_id, lease_seconds):
+        self.client, self.table, self.row = db, table, run_row
         self.worker_id, self.seconds = worker_id, lease_seconds
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._renew, daemon=True)
 
     def _renew(self):
-        while not self.stop.wait(max(15, self.seconds // 3)):
+        while not self.stop.wait(max(_LEASE_RENEWAL_MIN_SECONDS, self.seconds // 3)):
             now = datetime.now(timezone.utc)
             if self.table == "content_runs":
                 payload = {"lease_expires_at": (now + timedelta(seconds=self.seconds)).isoformat()}
@@ -7787,12 +7740,13 @@ class _ContentRunLease:
 
 
 def _fail_content_run(
-    supabase_client,
+    db,
     run_row: Dict[str, Any],
     *,
     worker_id: str,
     message: str,
 ) -> None:
+    message = _safe_error_text(message)
     now_iso = datetime.now(timezone.utc).isoformat()
     ca_result = run_row.get("ca_result") if isinstance(run_row.get("ca_result"), dict) else {}
     ca_result = dict(ca_result or {})
@@ -7812,7 +7766,7 @@ def _fail_content_run(
         "error": message[:500],
     })
     ca_result["mcp"] = metadata
-    _update_owned_content_run(supabase_client, "runs", run_row, worker_id, {
+    _update_owned_content_run(db, "runs", run_row, worker_id, {
         "status": "fail",
         "explanation": message,
         "ca_result": ca_result,
@@ -7821,12 +7775,12 @@ def _fail_content_run(
     })
     if billing_context:
         _release_one_off_action_credits_safely(
-            supabase_client, billing_context, reason="content_run_worker_failed", error=message,
+            db, billing_context, reason="content_run_worker_failed", error=message,
         )
 
 
 def _process_claimed_content_run(
-    supabase_client,
+    db,
     run_row: Dict[str, Any],
     *,
     worker_id: str,
@@ -7842,7 +7796,7 @@ def _process_claimed_content_run(
         raise ValueError("queued CI run is missing id, test_id, or user_id")
 
     test_resp = (
-        supabase_client.table("tests")
+        db.table("tests")
         .select("*")
         .eq("id", test_id)
         .eq("user_id", user_id)
@@ -7858,22 +7812,18 @@ def _process_claimed_content_run(
     language = test.get("language") or "en"
     country = test.get("country") or "US"
     normalized_url = _normalize_url(test.get("url") or run_row.get("url") or "")
-    prev_ca_result = _fetch_previous_ca_result(supabase_client, test_id)
+    prev_ca_result = _fetch_previous_ca_result(db, test_id)
     prev_scores = (prev_ca_result or {}).get("scores") if prev_ca_result else None
 
-    _acquire_managed_run_slot(user_id)
-    try:
-        result = _execute_ci_run(
-            url=normalized_url,
-            test_id=test_id,
-            prev_scores=prev_scores,
-            language=language,
-            country=country,
-            analysis_depth=analysis_depth,
-            prev_ca_result=prev_ca_result,
-        )
-    finally:
-        _release_managed_run_slot(user_id)
+    result = _execute_ci_run(
+        url=normalized_url,
+        test_id=test_id,
+        prev_scores=prev_scores,
+        language=language,
+        country=country,
+        analysis_depth=analysis_depth,
+        prev_ca_result=prev_ca_result,
+    )
 
     ca_result = result.get("ca_result") if isinstance(result.get("ca_result"), dict) else {}
     ca_result = dict(ca_result or {})
@@ -7902,7 +7852,7 @@ def _process_claimed_content_run(
         "overall_score": result.get("overall_score"),
         "overall_band": result.get("overall_band"),
     }
-    _update_owned_content_run(supabase_client, "runs", run_row, worker_id, update_payload)
+    _update_owned_content_run(db, "runs", run_row, worker_id, update_payload)
 
     billing_context = _one_off_billing_context_from_metadata(metadata)
     if billing_context:
@@ -7911,7 +7861,7 @@ def _process_claimed_content_run(
             estimated_credits = billing_context["estimated_credits"]
             if billable:
                 _settle_one_off_action_credits(
-                    supabase_client,
+                    db,
                     billing_context,
                     terminal_status="completed",
                     settled_credits=estimated_credits,
@@ -7919,7 +7869,7 @@ def _process_claimed_content_run(
                 )
             else:
                 _release_one_off_action_credits(
-                    supabase_client,
+                    db,
                     billing_context,
                     reason="content_run_not_billable",
                     error=_mcp_text(result.get("explanation")),
@@ -7931,13 +7881,13 @@ def _process_claimed_content_run(
 
 
 def _claim_standalone_content_runs(
-    supabase_client,
+    db,
     *,
     worker_id: str,
     limit: int,
     lease_seconds: int,
 ) -> List[Dict[str, Any]]:
-    resp = supabase_client.rpc(
+    resp = db.rpc(
         "claim_content_runs",
         {
             "p_limit": limit,
@@ -7946,11 +7896,11 @@ def _claim_standalone_content_runs(
         },
     ).execute()
     data = resp.data if isinstance(resp.data, dict) else {}
-    return _normalize_supabase_rows(data.get("runs"))
+    return _normalize_rows(data.get("runs"))
 
 
 def _fail_standalone_content_run(
-    supabase_client,
+    db,
     run_row: Dict[str, Any],
     *,
     worker_id: str,
@@ -7960,6 +7910,7 @@ def _fail_standalone_content_run(
     if not run_id:
         return
 
+    message = _safe_error_text(message)
     now_iso = datetime.now(timezone.utc).isoformat()
     metadata = run_row.get("metadata") if isinstance(run_row.get("metadata"), dict) else {}
     metadata = dict(metadata or {})
@@ -7971,7 +7922,7 @@ def _fail_standalone_content_run(
     credits_enforced = bool(metadata.get("credits_enforced"))
     if credits_enforced:
         metadata.update({"billing_status": "pending", "settlement_target_credits": 0})
-    _update_owned_content_run(supabase_client, "content_runs", run_row, worker_id, {
+    _update_owned_content_run(db, "content_runs", run_row, worker_id, {
         "status": "failed",
         "completed_at": now_iso,
         "lease_expires_at": None,
@@ -7985,7 +7936,7 @@ def _fail_standalone_content_run(
 
     if credits_enforced:
         _settle_standalone_content_run_credits(
-            supabase_client,
+            db,
             run_id=run_id,
             terminal_status="failed",
             settled_credits=Decimal("0.00"),
@@ -7993,7 +7944,7 @@ def _fail_standalone_content_run(
         )
     else:
         try:
-            supabase_client.table("usage_events").update({
+            db.table("usage_events").update({
                 "status": "failed",
                 "metadata": {"credits_enforced": False, "error": message[:500]},
             }).eq("resource_type", "content_run").eq("resource_id", run_id).execute()
@@ -8002,7 +7953,7 @@ def _fail_standalone_content_run(
 
 
 def _settle_standalone_content_run_credits(
-    supabase_client,
+    db,
     *,
     run_id: str,
     terminal_status: str,
@@ -8011,7 +7962,7 @@ def _settle_standalone_content_run_credits(
 ) -> Dict[str, Any]:
     try:
         return _record_and_apply_credit_settlement(
-            supabase_client, resource_type="content_run", resource_id=run_id,
+            db, resource_type="content_run", resource_id=run_id,
             terminal_status=terminal_status, settled_credits=settled_credits, metadata=metadata,
         )
     except Exception as exc:
@@ -8020,12 +7971,12 @@ def _settle_standalone_content_run_credits(
 
 
 def _process_claimed_standalone_content_run(
-    supabase_client,
+    db,
     run_row: Dict[str, Any],
     *,
     worker_id: str,
 ) -> Dict[str, Any]:
-    """Execute one claimed direct-URL CI infrastructure run."""
+    """Execute one claimed Content Intelligence run of a page address."""
 
     run_id = _mcp_text(run_row.get("id")).strip()
     user_id = _mcp_text(run_row.get("user_id")).strip()
@@ -8038,22 +7989,18 @@ def _process_claimed_standalone_content_run(
     analysis_depth = _normalize_ci_analysis_depth(run_row.get("analysis_depth"))
     test_id = _mcp_text(run_row.get("test_id")).strip() or None
 
-    prev_ca_result = _fetch_previous_ca_result(supabase_client, test_id) if test_id else None
+    prev_ca_result = _fetch_previous_ca_result(db, test_id) if test_id else None
     prev_scores = (prev_ca_result or {}).get("scores") if prev_ca_result else None
 
-    _acquire_managed_run_slot(user_id)
-    try:
-        result = _execute_ci_run(
-            url=normalized_url,
-            test_id=test_id,
-            prev_scores=prev_scores,
-            language=language,
-            country=country,
-            analysis_depth=analysis_depth,
-            prev_ca_result=prev_ca_result,
-        )
-    finally:
-        _release_managed_run_slot(user_id)
+    result = _execute_ci_run(
+        url=normalized_url,
+        test_id=test_id,
+        prev_scores=prev_scores,
+        language=language,
+        country=country,
+        analysis_depth=analysis_depth,
+        prev_ca_result=prev_ca_result,
+    )
 
     ca_result = result.get("ca_result") if isinstance(result.get("ca_result"), dict) else {}
     ca_result = dict(ca_result or {})
@@ -8072,7 +8019,7 @@ def _process_claimed_standalone_content_run(
     if estimated_credits <= 0:
         try:
             stored_resp = (
-                supabase_client.table("content_runs")
+                db.table("content_runs")
                 .select("estimated_credits")
                 .eq("id", run_id)
                 .limit(1)
@@ -8118,11 +8065,11 @@ def _process_claimed_standalone_content_run(
         "error_code": "ci_pipeline_failed" if run_terminal_status == "failed" else None,
         "error_message": result.get("explanation") if run_terminal_status == "failed" else None,
     }
-    _update_owned_content_run(supabase_client, "content_runs", run_row, worker_id, update_payload)
+    _update_owned_content_run(db, "content_runs", run_row, worker_id, update_payload)
 
     if credits_enforced:
         _settle_standalone_content_run_credits(
-            supabase_client,
+            db,
             run_id=run_id,
             terminal_status=billing_terminal_status,
             settled_credits=settled_credits,
@@ -8134,7 +8081,7 @@ def _process_claimed_standalone_content_run(
         )
     else:
         try:
-            supabase_client.table("usage_events").update({
+            db.table("usage_events").update({
                 "status": "settled" if billable else "released",
                 "metadata": {
                     "credits_enforced": False,
@@ -8151,8 +8098,18 @@ def _process_claimed_standalone_content_run(
     return {"run_id": run_id, "status": run_terminal_status}
 
 
+# A run is claimed again when its worker disappears, for example because the page
+# used up the engine's memory. After this many tries it fails for good.
+MAX_CONTENT_RUN_ATTEMPTS = 3
+
+
+def _raise_after_too_many_attempts(attempts: Any) -> None:
+    if _visibility_int(attempts) > MAX_CONTENT_RUN_ATTEMPTS:
+        raise RuntimeError(f"the run stopped before it finished {MAX_CONTENT_RUN_ATTEMPTS} times")
+
+
 def _process_standalone_content_run_batch(
-    supabase_client,
+    db,
     *,
     worker_id: str,
     limit: int,
@@ -8172,7 +8129,7 @@ def _process_standalone_content_run_batch(
         claim_worker = f"{worker_id}:{uuid4()}"
         try:
             claimed_runs = _claim_standalone_content_runs(
-                supabase_client, worker_id=claim_worker, limit=1, lease_seconds=lease_seconds,
+                db, worker_id=claim_worker, limit=1, lease_seconds=lease_seconds,
             )
         except Exception as exc:
             logger.warning("Standalone CI run claiming is unavailable or failed: %s", exc)
@@ -8183,9 +8140,10 @@ def _process_standalone_content_run_batch(
         summary["claimed_count"] += 1
         run_id = claimed.get("id")
         try:
-            with _ContentRunLease(supabase_client, "content_runs", claimed, claim_worker, lease_seconds):
+            _raise_after_too_many_attempts(claimed.get("attempt_count"))
+            with _ContentRunLease(db, "content_runs", claimed, claim_worker, lease_seconds):
                 result = _process_claimed_standalone_content_run(
-                    supabase_client, claimed, worker_id=claim_worker,
+                    db, claimed, worker_id=claim_worker,
                 )
             summary["completed_count"] += 1
             summary["completed_run_ids"].append(result.get("run_id") or run_id)
@@ -8197,7 +8155,7 @@ def _process_standalone_content_run_batch(
             summary["errored_run_ids"].append(run_id)
             try:
                 _fail_standalone_content_run(
-                    supabase_client, claimed, worker_id=claim_worker,
+                    db, claimed, worker_id=claim_worker,
                     message=f"Content Intelligence worker failed: {exc}",
                 )
             except _LostContentClaim:
@@ -8206,7 +8164,7 @@ def _process_standalone_content_run_batch(
 
 
 def _process_saved_content_run_batch(
-    supabase_client,
+    db,
     *,
     worker_id: str,
     limit: int,
@@ -8226,7 +8184,7 @@ def _process_saved_content_run_batch(
     }
     for _ in range(safe_limit):
         claim_worker = f"{worker_id}:{uuid4()}"
-        response = supabase_client.rpc("claim_saved_content_run", {
+        response = db.rpc("claim_saved_content_run", {
             "p_worker_id": claim_worker, "p_lease_seconds": safe_lease_seconds,
         }).execute()
         claimed = response.data
@@ -8237,9 +8195,10 @@ def _process_saved_content_run_batch(
         summary["claimed_count"] += 1
         run_id = claimed.get("id")
         try:
-            with _ContentRunLease(supabase_client, "runs", claimed, claim_worker, safe_lease_seconds):
+            _raise_after_too_many_attempts(_content_run_mcp_metadata(claimed).get("attempt_count"))
+            with _ContentRunLease(db, "runs", claimed, claim_worker, safe_lease_seconds):
                 result = _process_claimed_content_run(
-                    supabase_client, claimed, worker_id=claim_worker,
+                    db, claimed, worker_id=claim_worker,
                 )
             summary["completed_count"] += 1
             summary["completed_run_ids"].append(result.get("run_id") or run_id)
@@ -8251,7 +8210,7 @@ def _process_saved_content_run_batch(
             summary["errored_run_ids"].append(run_id)
             try:
                 _fail_content_run(
-                    supabase_client, claimed, worker_id=claim_worker,
+                    db, claimed, worker_id=claim_worker,
                     message=f"Content Intelligence worker failed: {exc}",
                 )
             except _LostContentClaim:
@@ -8260,7 +8219,7 @@ def _process_saved_content_run_batch(
 
 
 def _process_content_run_batch(
-    supabase_client,
+    db,
     *,
     worker_id: str,
     limit: int,
@@ -8270,9 +8229,9 @@ def _process_content_run_batch(
 
     safe_limit = max(1, min(int(limit or 5), 20))
     safe_lease_seconds = max(60, min(int(lease_seconds or 900), 3600))
-    _reconcile_credit_settlements(supabase_client)
+    _reconcile_credit_settlements(db)
     standalone = _process_standalone_content_run_batch(
-        supabase_client,
+        db,
         worker_id=worker_id,
         limit=safe_limit,
         lease_seconds=safe_lease_seconds,
@@ -8288,7 +8247,7 @@ def _process_content_run_batch(
     }
     if remaining:
         saved = _process_saved_content_run_batch(
-            supabase_client,
+            db,
             worker_id=worker_id,
             limit=remaining,
             lease_seconds=safe_lease_seconds,
@@ -8321,7 +8280,7 @@ def internal_mcp_list_visibility_models(payload: InternalMCPRequest, request: Re
 
 @app.post("/v1/internal/mcp/visibility/runs")
 def internal_mcp_create_visibility_run(payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """Create a governed AI Visibility run for a validated MCP user."""
+    """Create an AI Visibility run for a validated MCP user."""
 
     _require_internal_mcp_auth(request)
     _require_visibility_action_endpoints_enabled()
@@ -8345,9 +8304,9 @@ def internal_mcp_create_visibility_run(payload: InternalMCPRequest, request: Req
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _create_visibility_run_for_user(
-        supabase_client,
+        db,
         _internal_mcp_user_info(payload),
         body,
         request,
@@ -8365,9 +8324,9 @@ def internal_mcp_serialize_page_content(payload: InternalMCPRequest, request: Re
     if not _mcp_text(payload.url).strip():
         raise HTTPException(status_code=400, detail="url is required")
 
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _serialize_page_content_for_user(
-        supabase_client,
+        db,
         _internal_mcp_user_info(payload),
         url=_mcp_text(payload.url).strip(),
         extraction_mode=payload.extraction_mode,
@@ -8391,15 +8350,15 @@ def internal_mcp_suggest_visibility_prompts(payload: InternalMCPRequest, request
     if not _mcp_text(payload.brand_name or payload.target_entity).strip():
         raise HTTPException(status_code=400, detail="brand_name is required")
 
-    supabase_client = _get_supabase_client()
-    body = ACGeneratePromptsRequest(
+    db = get_database()
+    body = VisibilityPromptSuggestRequest(
         url=_mcp_text(payload.url).strip(),
         brand_name=_mcp_text(payload.brand_name or payload.target_entity).strip(),
         language=payload.language,
         country=payload.country,
     )
     response = _suggest_visibility_prompts_for_user(
-        supabase_client,
+        db,
         _internal_mcp_user_info(payload),
         body,
         request,
@@ -8418,9 +8377,9 @@ def internal_mcp_discover_content_trends(payload: InternalMCPRequest, request: R
     if not _mcp_text(payload.url).strip():
         raise HTTPException(status_code=400, detail="url is required")
 
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _discover_content_trends_for_user(
-        supabase_client,
+        db,
         _internal_mcp_user_info(payload),
         url=_mcp_text(payload.url).strip(),
         extraction_mode=payload.extraction_mode,
@@ -8442,9 +8401,9 @@ def internal_mcp_score_content(payload: InternalMCPRequest, request: Request) ->
     if not _mcp_text(payload.url).strip():
         raise HTTPException(status_code=400, detail="url is required")
 
-    supabase_client = _get_supabase_client()
+    db = get_database()
     response = _score_content_for_user(
-        supabase_client,
+        db,
         _internal_mcp_user_info(payload),
         url=_mcp_text(payload.url).strip(),
         extraction_mode=payload.extraction_mode,
@@ -8470,7 +8429,7 @@ def internal_mcp_create_content_run(payload: InternalMCPRequest, request: Reques
     if bool(safe_url) == bool(safe_test_id):
         raise HTTPException(status_code=400, detail="Send exactly one of url or test_id")
 
-    supabase_client = _get_supabase_client()
+    db = get_database()
     if safe_url:
         try:
             body = ContentRunCreateRequest(
@@ -8483,7 +8442,7 @@ def internal_mcp_create_content_run(payload: InternalMCPRequest, request: Reques
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         response = _create_standalone_content_run_for_user(
-            supabase_client,
+            db,
             _internal_mcp_user_info(payload),
             body,
             request,
@@ -8492,7 +8451,7 @@ def internal_mcp_create_content_run(payload: InternalMCPRequest, request: Reques
         return {"content_run": _response_model_dict(response)}
 
     response = _create_content_run_for_user(
-        supabase_client,
+        db,
         _internal_mcp_user_info(payload),
         test_id=safe_test_id,
         analysis_depth=payload.analysis_depth,
@@ -8509,10 +8468,10 @@ def internal_mcp_list_content_runs(payload: InternalMCPRequest, request: Request
 
     _require_internal_mcp_auth(request)
     _require_toolbox_action_endpoints_enabled()
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
     response = _list_content_runs_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         status=_mcp_text(payload.status).strip() or None,
         limit=payload.limit or 20,
@@ -8528,10 +8487,10 @@ def internal_mcp_get_content_run_status(run_id: str, payload: InternalMCPRequest
     _require_internal_mcp_auth(request)
     _require_toolbox_action_endpoints_enabled()
     run_id = _require_uuid(run_id, not_found="Content run not found")
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
     response = _get_content_run_status_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         run_id=run_id,
         include_result=bool(payload.include_results),
@@ -8541,14 +8500,14 @@ def internal_mcp_get_content_run_status(run_id: str, payload: InternalMCPRequest
 
 @app.post("/v1/internal/mcp/visibility/runs/list")
 def internal_mcp_list_visibility_runs(payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """List governed AI Visibility runs for a validated MCP user."""
+    """List AI Visibility runs for a validated MCP user."""
 
     _require_internal_mcp_auth(request)
     _require_visibility_action_endpoints_enabled()
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
     response = _list_visibility_runs_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         status=_mcp_text(payload.status).strip() or None,
         limit=payload.limit or 20,
@@ -8559,15 +8518,15 @@ def internal_mcp_list_visibility_runs(payload: InternalMCPRequest, request: Requ
 
 @app.post("/v1/internal/mcp/visibility/runs/{run_id}/status")
 def internal_mcp_get_visibility_run_status(run_id: str, payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """Read one governed AI Visibility run status for a validated MCP user."""
+    """Read one AI Visibility run status for a validated MCP user."""
 
     _require_internal_mcp_auth(request)
     _require_visibility_action_endpoints_enabled()
     run_id = _require_uuid(run_id, not_found="Visibility run not found")
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
     response = _get_visibility_run_status_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         run_id=run_id,
         include_probes=bool(payload.include_probes),
@@ -8584,15 +8543,15 @@ def internal_mcp_get_visibility_run_status(run_id: str, payload: InternalMCPRequ
 
 @app.post("/v1/internal/mcp/visibility/runs/{run_id}/cancel")
 def internal_mcp_cancel_visibility_run(run_id: str, payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """Cancel one governed AI Visibility run's queued remainder for a validated MCP user."""
+    """Cancel the queued part of one AI Visibility run for a validated MCP user."""
 
     _require_internal_mcp_auth(request)
     _require_visibility_action_endpoints_enabled()
     run_id = _require_uuid(run_id, not_found="Visibility run not found")
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
     response = _cancel_visibility_run_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         run_id=run_id,
     )
@@ -8604,25 +8563,68 @@ def internal_mcp_list_tests(payload: InternalMCPRequest, request: Request) -> Di
     """List CI/AC tests for a validated MCP user. Internal MCP adapter only."""
 
     _require_internal_mcp_auth(request)
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _list_saved_tests_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         request=request,
         limit=payload.limit or 50,
         test_type=payload.test_type,
         brand_name=payload.brand_name,
+        starting_after=_mcp_text(payload.starting_after).strip() or None,
+    )
+
+
+@app.post("/v1/internal/mcp/tests/create")
+def internal_mcp_create_test(payload: InternalMCPSavedTestCreateRequest, request: Request) -> Dict[str, Any]:
+    """Save a test for a validated MCP user. Internal MCP adapter only."""
+
+    _require_internal_mcp_auth(request)
+    return _create_saved_test_for_user(
+        get_database(),
+        {"user_id": payload.user_id},
+        payload.test.model_dump(exclude_unset=True),
+        request,
+    )
+
+
+@app.post("/v1/internal/mcp/tests/{test_id}/update")
+def internal_mcp_update_test(
+    test_id: str, payload: InternalMCPSavedTestUpdateRequest, request: Request
+) -> Dict[str, Any]:
+    """Change a saved test of a validated MCP user. Internal MCP adapter only."""
+
+    _require_internal_mcp_auth(request)
+    return _update_saved_test_for_user(
+        get_database(),
+        {"user_id": payload.user_id},
+        _require_uuid(test_id, not_found="Test not found"),
+        payload.test.model_dump(exclude_unset=True),
+        request,
+    )
+
+
+@app.post("/v1/internal/mcp/tests/{test_id}/delete")
+def internal_mcp_delete_test(test_id: str, payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
+    """Delete a saved test of a validated MCP user. Internal MCP adapter only."""
+
+    _require_internal_mcp_auth(request)
+    return _delete_saved_test_for_user(
+        get_database(),
+        {"user_id": payload.user_id},
+        _require_uuid(test_id, not_found="Test not found"),
+        request,
     )
 
 
 @app.post("/v1/internal/mcp/reports/by-url")
 def internal_mcp_get_reports_by_url(payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """Find owned CI/AC tests by URL and return their latest UI-visible runs."""
+    """Find the saved tests of an account by URL and return their latest runs."""
 
     _require_internal_mcp_auth(request)
-    supabase_client = _get_supabase_client()
+    db = get_database()
     return _get_reports_by_url_for_user(
-        supabase_client,
+        db,
         user_id=payload.user_id,
         url=_mcp_text(payload.url).strip(),
         request=request,
@@ -8634,47 +8636,37 @@ def internal_mcp_get_reports_by_url(payload: InternalMCPRequest, request: Reques
 
 @app.post("/v1/internal/mcp/tests/{test_id}/results")
 def internal_mcp_get_test_results(test_id: str, payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """Return UI-visible recent CI/AC results for a validated MCP user."""
+    """Return the recent runs of a saved test for a validated MCP user."""
 
     _require_internal_mcp_auth(request)
     test_id = _require_uuid(test_id, not_found="Test not found")
     safe_limit = max(1, min(int(payload.limit or 5), 5))
     since = datetime.now(timezone.utc) - timedelta(days=30)
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
-    test_resp = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,status,last_run,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
-        .eq("id", test_id)
-        .eq("user_id", payload.user_id)
-        .single()
-        .execute()
-    )
-    test = test_resp.data or None
-    if not test:
-        raise HTTPException(status_code=404, detail="Test not found")
-    if test.get("test_type") not in HOSTED_MCP_TEST_TYPES:
-        raise HTTPException(status_code=403, detail="This test type is not available over MCP")
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
+    test = _load_saved_test(db, payload.user_id, test_id, SAVED_TEST_COLUMNS)
 
+    # One run more than asked for, however old: the last run shown is compared with it.
     run_resp = (
-        supabase_client.table("runs")
-        .select("id,test_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
+        db.table("runs")
+        .select(SAVED_RUN_COLUMNS)
         .eq("test_id", test_id)
         .eq("user_id", payload.user_id)
-        .gte("created_at", since.isoformat())
         .order("created_at", desc=True)
-        .limit(safe_limit)
+        .limit(safe_limit + 1)
         .execute()
     )
     runs = []
     raw_runs = [dict(run) for run in (run_resp.data or [])]
-    for idx, run in enumerate(raw_runs):
+    for idx, run in enumerate(raw_runs[:safe_limit]):
+        if _mcp_text(run.get("created_at")) < since.isoformat():
+            break
         previous = raw_runs[idx + 1] if idx + 1 < len(raw_runs) else None
         runs.append(_build_mcp_run_summary(run, test, previous))
-    return {"test": test, "runs": runs, "days": 30, "limit": safe_limit}
+    return {"test": public_test(test), "runs": runs, "days": 30, "limit": safe_limit}
 
 
-def _mcp_saved_run_not_found_detail(supabase_client, run_id: str, user_id: str) -> str:
+def _mcp_saved_run_not_found_detail(db, run_id: str, user_id: str) -> str:
     """Point the caller at the right status tool when the id is a direct-URL run."""
 
     probes = (
@@ -8684,7 +8676,7 @@ def _mcp_saved_run_not_found_detail(supabase_client, run_id: str, user_id: str) 
     for table, status_tool in probes:
         try:
             resp = (
-                supabase_client.table(table)
+                db.table(table)
                 .select("id")
                 .eq("id", run_id)
                 .eq("user_id", user_id)
@@ -8703,17 +8695,17 @@ def _mcp_saved_run_not_found_detail(supabase_client, run_id: str, user_id: str) 
 
 @app.post("/v1/internal/mcp/runs/by-id/{run_id}")
 def internal_mcp_get_run_result(run_id: str, payload: InternalMCPRequest, request: Request) -> Dict[str, Any]:
-    """Return one full UI-visible CI/AC run result for a validated MCP user."""
+    """Return one complete saved-test run for a validated MCP user."""
 
     _require_internal_mcp_auth(request)
     run_id = _require_uuid(run_id, not_found="Run not found")
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
 
     try:
         run_resp = (
-            supabase_client.table("runs")
-            .select("id,test_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
+            db.table("runs")
+            .select(SAVED_RUN_COLUMNS)
             .eq("id", run_id)
             .eq("user_id", payload.user_id)
             .single()
@@ -8723,7 +8715,7 @@ def internal_mcp_get_run_result(run_id: str, payload: InternalMCPRequest, reques
         if _mcp_is_not_found_error(exc):
             raise HTTPException(
                 status_code=404,
-                detail=_mcp_saved_run_not_found_detail(supabase_client, run_id, payload.user_id),
+                detail=_mcp_saved_run_not_found_detail(db, run_id, payload.user_id),
             ) from exc
         raise
     run = run_resp.data or None
@@ -8732,22 +8724,10 @@ def internal_mcp_get_run_result(run_id: str, payload: InternalMCPRequest, reques
     if not run:
         raise HTTPException(
             status_code=404,
-            detail=_mcp_saved_run_not_found_detail(supabase_client, run_id, payload.user_id),
+            detail=_mcp_saved_run_not_found_detail(db, run_id, payload.user_id),
         )
 
-    test_resp = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,status,last_run,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
-        .eq("id", run.get("test_id"))
-        .eq("user_id", payload.user_id)
-        .single()
-        .execute()
-    )
-    test = test_resp.data or None
-    if not test:
-        raise HTTPException(status_code=404, detail="Test not found")
-    if test.get("test_type") not in HOSTED_MCP_TEST_TYPES:
-        raise HTTPException(status_code=403, detail="This test type is not available over MCP")
+    test = _load_saved_test(db, payload.user_id, run.get("test_id"), SAVED_TEST_COLUMNS)
 
     copied = dict(run)
     copied["ca_result"] = _sanitize_mcp_ca_result(copied.get("ca_result"))
@@ -8763,7 +8743,7 @@ def internal_mcp_get_run_result(run_id: str, payload: InternalMCPRequest, reques
         "created_at": copied.get("created_at"),
         "mcp_view": mcp_view,
     }
-    return {"test": test, "run": public_run}
+    return {"test": public_test(test, include_prompts=False), "run": public_run}
 
 
 @app.post("/v1/internal/mcp/runs/{run_id}/prompt-response")
@@ -8777,11 +8757,11 @@ def internal_mcp_get_prompt_response(run_id: str, payload: InternalMCPRequest, r
 
     _require_internal_mcp_auth(request)
     run_id = _require_uuid(run_id, not_found="Run not found")
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
     try:
         run_resp = (
-            supabase_client.table("runs")
+            db.table("runs")
             .select("id,test_id,status,url,ca_result,created_at")
             .eq("id", run_id)
             .eq("user_id", payload.user_id)
@@ -8790,37 +8770,26 @@ def internal_mcp_get_prompt_response(run_id: str, payload: InternalMCPRequest, r
         )
     except Exception as exc:
         if _mcp_is_not_found_error(exc):
-            direct = _direct_visibility_prompt_response(supabase_client, run_id, payload)
+            direct = _direct_visibility_prompt_response(db, run_id, payload)
             if direct is not None:
                 return direct
             raise HTTPException(
                 status_code=404,
-                detail=_mcp_saved_run_not_found_detail(supabase_client, run_id, payload.user_id),
+                detail=_mcp_saved_run_not_found_detail(db, run_id, payload.user_id),
             ) from exc
         raise
     run = run_resp.data or None
     if isinstance(run, list):
         run = run[0] if run else None
     if not run:
-        direct = _direct_visibility_prompt_response(supabase_client, run_id, payload)
+        direct = _direct_visibility_prompt_response(db, run_id, payload)
         if direct is not None:
             return direct
         raise HTTPException(
             status_code=404,
-            detail=_mcp_saved_run_not_found_detail(supabase_client, run_id, payload.user_id),
+            detail=_mcp_saved_run_not_found_detail(db, run_id, payload.user_id),
         )
-    test_resp = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,brand_name,ai_platforms,competitors,language,country,created_at,updated_at")
-        .eq("id", run.get("test_id"))
-        .eq("user_id", payload.user_id)
-        .in_("test_type", list(HOSTED_MCP_TEST_TYPES))
-        .single()
-        .execute()
-    )
-    test = test_resp.data or None
-    if not test:
-        raise HTTPException(status_code=404, detail="Test not found")
+    test = _load_saved_test(db, payload.user_id, run.get("test_id"), SAVED_TEST_COLUMNS)
     if test.get("test_type") != "ai_citations":
         raise HTTPException(status_code=400, detail="Prompt response drill-down is currently available for ai_citations runs")
 
@@ -8833,7 +8802,9 @@ def internal_mcp_get_prompt_response(run_id: str, payload: InternalMCPRequest, r
         "url": run.get("url"),
         "created_at": run.get("created_at"),
     }
-    return _prompt_response_payload(results, payload, run=run_summary, test=test)
+    return _prompt_response_payload(
+        results, payload, run=run_summary, test=public_test(test, include_prompts=False)
+    )
 
 
 def _prompt_response_payload(
@@ -8904,7 +8875,7 @@ def _prompt_response_payload(
 
 
 def _direct_visibility_prompt_response(
-    supabase_client,
+    db,
     run_id: str,
     payload: InternalMCPRequest,
 ) -> Optional[Dict[str, Any]]:
@@ -8918,7 +8889,7 @@ def _direct_visibility_prompt_response(
 
     try:
         run_resp = (
-            supabase_client.table("visibility_runs")
+            db.table("visibility_runs")
             .select("*")
             .eq("id", run_id)
             .eq("user_id", payload.user_id)
@@ -8934,14 +8905,14 @@ def _direct_visibility_prompt_response(
         return None
 
     probes_resp = (
-        supabase_client.table("visibility_probes")
+        db.table("visibility_probes")
         .select("*")
         .eq("run_id", run_id)
         .eq("user_id", payload.user_id)
         .execute()
     )
     results_resp = (
-        supabase_client.table("visibility_probe_results")
+        db.table("visibility_probe_results")
         .select("*")
         .eq("run_id", run_id)
         .eq("user_id", payload.user_id)
@@ -8968,29 +8939,19 @@ def internal_mcp_get_consistent_recommendations(payload: InternalMCPRequest, req
     """Return recurring CI recommendations/gaps across recent runs for content planning."""
 
     _require_internal_mcp_auth(request)
-    test_id = str(payload.test_id or "").strip()
-    if not test_id:
+    if not _mcp_text(payload.test_id).strip():
         raise HTTPException(status_code=400, detail="test_id is required")
+    test_id = _require_uuid(payload.test_id, not_found="Test not found")
     safe_runs = max(1, min(int(payload.limit or 5), 10))
     min_frequency = max(1, min(int(payload.min_frequency or 2), safe_runs))
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
-    test_resp = (
-        supabase_client.table("tests")
-        .select("id,name,url,test_type,status,last_run,language,country,created_at,updated_at")
-        .eq("id", test_id)
-        .eq("user_id", payload.user_id)
-        .single()
-        .execute()
-    )
-    test = test_resp.data or None
-    if not test:
-        raise HTTPException(status_code=404, detail="Test not found")
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
+    test = _load_saved_test(db, payload.user_id, test_id, SAVED_TEST_COLUMNS)
     if test.get("test_type") != "content_intelligence":
         raise HTTPException(status_code=400, detail="Consistent recommendations are currently available for content_intelligence tests")
 
     run_resp = (
-        supabase_client.table("runs")
+        db.table("runs")
         .select("id,test_id,status,url,ca_result,overall_score,overall_band,created_at")
         .eq("test_id", test_id)
         .eq("user_id", payload.user_id)
@@ -9055,7 +9016,7 @@ def internal_mcp_get_consistent_recommendations(payload: InternalMCPRequest, req
     else:
         message = f"Found {len(repeated)} recurring recommendation{'s' if len(repeated) != 1 else ''} across {len(runs)} runs."
     return {
-        "test": test,
+        "test": public_test(test, include_prompts=False),
         "runs_analyzed": len(runs),
         "min_frequency": min_frequency,
         "enough_history": enough_history,
@@ -9072,16 +9033,16 @@ def internal_mcp_get_summaries(payload: InternalMCPRequest, request: Request) ->
     safe_days = max(1, min(int(payload.days or 30), 30))
     safe_limit = max(1, min(int(payload.limit or 50), 100))
     since = datetime.now(timezone.utc) - timedelta(days=safe_days)
-    test_id = str(payload.test_id or "").strip() or None
+    test_id = _require_uuid(payload.test_id, not_found="Test not found") if payload.test_id else None
     test_type = _mcp_text(payload.test_type).strip() or None
     if test_type and test_type not in HOSTED_MCP_TEST_TYPES:
         raise HTTPException(status_code=400, detail="test_type must be content_intelligence or ai_citations")
     brand_name = _mcp_text(payload.brand_name).strip().lower() or None
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, payload.user_id, request)
+    db = get_database()
+    _enforce_profile_not_suspended(db, payload.user_id, request)
 
     tests_query = (
-        supabase_client.table("tests")
+        db.table("tests")
         .select("id,name,url,test_type,brand_name,ai_platforms,competitors,language,country")
         .eq("user_id", payload.user_id)
         .in_("test_type", list(HOSTED_MCP_TEST_TYPES))
@@ -9100,12 +9061,12 @@ def internal_mcp_get_summaries(payload: InternalMCPRequest, request: Request) ->
     if not test_by_id:
         if test_id:
             raise HTTPException(status_code=404, detail="Test not found")
-        return {"days": safe_days, "limit": safe_limit, "test_id": test_id, "summaries": [], "excluded_test_types": ["technical_monitoring"]}
+        return {"days": safe_days, "limit": safe_limit, "test_id": test_id, "summaries": []}
 
     candidate_limit = max(safe_limit * 2, safe_limit + len(test_by_id))
     candidate_limit = min(max(candidate_limit, 25), 200)
     runs_resp = (
-        supabase_client.table("runs")
+        db.table("runs")
         .select("id,test_id,status,explanation,url,ca_result,overall_score,overall_band,created_at")
         .eq("user_id", payload.user_id)
         .in_("test_id", list(test_by_id.keys()))
@@ -9124,465 +9085,7 @@ def internal_mcp_get_summaries(payload: InternalMCPRequest, request: Request) ->
                 previous = candidate
                 break
         summaries.append(_build_mcp_run_summary(run, test, previous))
-    return {"days": safe_days, "limit": safe_limit, "test_id": test_id, "summaries": summaries, "excluded_test_types": ["technical_monitoring"]}
-
-
-def _public_mcp_token_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Return token metadata that is safe for logged-in users to see."""
-
-    return {
-        "id": row.get("id"),
-        "name": row.get("name"),
-        "token_prefix": row.get("token_prefix"),
-        "scopes": row.get("scopes") or [],
-        "status": row.get("status"),
-        "created_at": row.get("created_at"),
-        "last_used_at": row.get("last_used_at"),
-        "expires_at": row.get("expires_at"),
-        "revoked_at": row.get("revoked_at"),
-    }
-
-
-def _normalize_mcp_token_create_scopes(scopes: Optional[List[str]]) -> List[str]:
-    normalized = list(normalize_scopes(scopes or DEFAULT_MCP_SCOPES))
-    unsupported = [scope for scope in normalized if scope not in SUPPORTED_MCP_SCOPES]
-    if unsupported:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "reason": "unsupported_mcp_scope",
-                "unsupported_scopes": unsupported,
-                "supported_scopes": list(SUPPORTED_MCP_SCOPES),
-            },
-        )
-    write_scopes = [scope for scope in normalized if scope in MCP_WRITE_SCOPES]
-    if write_scopes and not ENABLE_MCP_WRITE_TOKEN_SCOPES:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "reason": "mcp_write_tokens_disabled",
-                "unsupported_scopes": write_scopes,
-                "supported_scopes": list(DEFAULT_MCP_SCOPES),
-            },
-        )
-    return normalized
-
-
-def _public_api_key_row(row: Dict[str, Any]) -> Dict[str, Any]:
-    """Return API key metadata safe for dashboard/API responses."""
-
-    return {
-        "id": row.get("id"),
-        "name": row.get("name"),
-        "key_prefix": row.get("key_prefix"),
-        "scopes": row.get("scopes") or [],
-        "status": row.get("status"),
-        "created_at": row.get("created_at"),
-        "last_used_at": row.get("last_used_at"),
-        "expires_at": row.get("expires_at"),
-        "revoked_at": row.get("revoked_at"),
-    }
-
-
-def _normalize_api_key_create_scopes(scopes: Optional[List[str]]) -> List[str]:
-    # No scopes, or an empty list, creates a read-only key. Action scopes are
-    # granted only when the caller names them.
-    normalized = list(normalize_api_scopes(scopes))
-    unsupported = [scope for scope in normalized if scope not in SUPPORTED_API_SCOPES]
-    if unsupported:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "reason": "unsupported_api_scope",
-                "unsupported_scopes": unsupported,
-                "supported_scopes": list(SUPPORTED_API_SCOPES),
-            },
-        )
-    write_scopes = [scope for scope in normalized if scope in API_WRITE_SCOPES]
-    if write_scopes and not ENABLE_API_KEY_WRITE_SCOPES:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "reason": "api_write_keys_disabled",
-                "unsupported_scopes": write_scopes,
-                "supported_scopes": list(API_READ_SCOPES),
-            },
-        )
-    return normalized
-
-
-@app.get("/v1/api/keys", response_model=APIKeyListResponse)
-def list_api_keys(request: Request) -> APIKeyListResponse:
-    """List public API key metadata for the authenticated user."""
-
-    user_info = _require_supabase_user_auth(request)
-    user_id = user_info.get("user_id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    resp = (
-        supabase_client.table("api_keys")
-        .select("id,name,key_prefix,scopes,status,created_at,last_used_at,expires_at,revoked_at")
-        .eq("user_id", user_id)
-        .eq("status", "active")
-        .order("created_at", desc=True)
-        .execute()
-    )
-    return APIKeyListResponse(keys=[_public_api_key_row(row) for row in (resp.data or [])])
-
-
-@app.post("/v1/api/keys", response_model=APIKeyCreateResponse)
-def create_api_key(payload: APIKeyCreateRequest, request: Request) -> APIKeyCreateResponse:
-    """Create a scoped public API key. The raw key is returned once and not stored."""
-
-    user_info = _require_supabase_user_auth(request)
-    user_id = user_info.get("user_id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="API key name is required")
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-
-    raw_key = generate_api_key()
-    row = {
-        "user_id": user_id,
-        "name": name,
-        "key_prefix": api_key_display_prefix(raw_key),
-        "key_hash": hash_api_key(raw_key),
-        "scopes": _normalize_api_key_create_scopes(payload.scopes),
-        "expires_at": payload.expires_at,
-    }
-    resp = supabase_client.table("api_keys").insert(row).execute()
-    inserted = resp.data[0] if isinstance(resp.data, list) and resp.data else (resp.data or row)
-    return APIKeyCreateResponse(key=raw_key, key_record=_public_api_key_row(inserted))
-
-
-@app.post("/v1/api/keys/{key_id}/revoke", response_model=APIKeyListResponse)
-def revoke_api_key(key_id: str, request: Request) -> APIKeyListResponse:
-    """Revoke one public API key owned by the authenticated user."""
-
-    user_info = _require_supabase_user_auth(request)
-    user_id = user_info.get("user_id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    key_id = _require_uuid(key_id, not_found="API key not found")
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    resp = (
-        supabase_client.table("api_keys")
-        .update({"status": "revoked", "revoked_at": now_iso})
-        .eq("id", key_id)
-        .eq("user_id", user_id)
-        .execute()
-    )
-    rows = resp.data or []
-    if isinstance(rows, list) and not rows:
-        raise HTTPException(status_code=404, detail="API key not found")
-    if isinstance(rows, dict) and not rows.get("id"):
-        raise HTTPException(status_code=404, detail="API key not found")
-    return APIKeyListResponse(keys=[_public_api_key_row(row) for row in (rows if isinstance(rows, list) else [rows])])
-
-
-@app.get("/v1/mcp/tokens", response_model=MCPTokenListResponse)
-def list_mcp_tokens(request: Request) -> MCPTokenListResponse:
-    """List MCP token metadata for the authenticated user."""
-
-    user_info = _require_supabase_user_auth(request)
-    user_id = user_info.get("user_id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    resp = (
-        supabase_client.table("mcp_tokens")
-        .select("id,name,token_prefix,scopes,status,created_at,last_used_at,expires_at,revoked_at")
-        .eq("user_id", user_id)
-        .eq("status", "active")
-        .order("created_at", desc=True)
-        .execute()
-    )
-    return MCPTokenListResponse(tokens=[_public_mcp_token_row(row) for row in (resp.data or [])])
-
-
-@app.post("/v1/mcp/tokens", response_model=MCPTokenCreateResponse)
-def create_mcp_token(payload: MCPTokenCreateRequest, request: Request) -> MCPTokenCreateResponse:
-    """Create a scoped MCP token. The raw token is returned once and not stored."""
-
-    user_info = _require_supabase_user_auth(request)
-    user_id = user_info.get("user_id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Token name is required")
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-
-    raw_token = generate_mcp_token()
-    row = {
-        "user_id": user_id,
-        "name": name,
-        "token_prefix": token_display_prefix(raw_token),
-        "token_hash": hash_mcp_token(raw_token),
-        "scopes": _normalize_mcp_token_create_scopes(payload.scopes),
-        "expires_at": payload.expires_at,
-    }
-    resp = supabase_client.table("mcp_tokens").insert(row).execute()
-    inserted = resp.data[0] if isinstance(resp.data, list) and resp.data else (resp.data or row)
-    return MCPTokenCreateResponse(token=raw_token, token_record=_public_mcp_token_row(inserted))
-
-
-@app.post("/v1/mcp/tokens/{token_id}/revoke", response_model=MCPTokenListResponse)
-def revoke_mcp_token(token_id: str, request: Request) -> MCPTokenListResponse:
-    """Revoke one MCP token owned by the authenticated user."""
-
-    user_info = _require_supabase_user_auth(request)
-    user_id = user_info.get("user_id")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Supabase user authentication required")
-    token_id = _require_uuid(token_id, not_found="MCP token not found")
-
-    supabase_client = _get_supabase_client()
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
-    now_iso = datetime.now(timezone.utc).isoformat()
-    resp = (
-        supabase_client.table("mcp_tokens")
-        .update({"status": "revoked", "revoked_at": now_iso})
-        .eq("id", token_id)
-        .eq("user_id", user_id)
-        .execute()
-    )
-    rows = resp.data or []
-    if isinstance(rows, list) and not rows:
-        raise HTTPException(status_code=404, detail="MCP token not found")
-    if isinstance(rows, dict) and not rows.get("id"):
-        raise HTTPException(status_code=404, detail="MCP token not found")
-    return MCPTokenListResponse(tokens=[_public_mcp_token_row(row) for row in (rows if isinstance(rows, list) else [rows])])
-
-
-@app.post("/v1/ac/generate-prompts")
-def ac_generate_prompts(body: ACGeneratePromptsRequest, request: Request):
-    """Generate suggested search prompts for an AI Citations test.
-
-    Extracts the page content, serializes it, then asks an LLM to produce
-    5 realistic user prompts that might surface the brand in AI answers.
-
-    Requires a real Supabase user JWT. This path performs page extraction and
-    LLM prompt generation, so it must not be public even if global engine auth
-    is accidentally disabled.
-    """
-
-    user_info = _require_supabase_user_auth(request)
-    supabase_client = _get_supabase_client()
-    result = _suggest_visibility_prompts_for_user(
-        supabase_client,
-        user_info,
-        body,
-        request,
-        audit_endpoint="ac_generate_prompts",
-        actor_source="dashboard",
-    )
-    # Keep the dashboard endpoint focused on the existing UX contract. The
-    # helper also returns billing/payload metadata for MCP/API consumers.
-    return {
-        "url": result.get("url"),
-        "brand_name": result.get("brand_name"),
-        "prompts": result.get("prompts", []),
-        "model": result.get("model"),
-        **{
-            key: value
-            for key, value in result.items()
-            if key
-            in {
-                "blocked",
-                "blocked_status",
-                "blocked_message",
-                "prompt_generation_issue",
-                "issue_kind",
-                "issue_title",
-                "issue_message",
-            }
-        },
-    }
-
-
-# --- Provider Health (account-wide AI provider status) ---
-# In-process cache shared across requests on the same worker. Polling clients
-# hit this endpoint every ~60s, so without a cache we'd issue a fresh Supabase
-# query per page-load per user. TTL matches the polling cadence.
-_PROVIDER_HEALTH_CACHE_TTL_SECONDS = 60
-_PROVIDER_HEALTH_PROBE_PAGE_SIZE = 1000
-_PROVIDER_HEALTH_PROBE_LIMIT_PER_PLATFORM = (
-    _PROVIDER_HEALTH_RUNS_PER_PLATFORM * DEFAULT_ACTION_LIMITS.max_probes
-)
-_provider_health_cache: Dict[str, Any] = {"computed_at": 0.0, "payload": None}
-_provider_health_cache_lock = threading.Lock()
-
-
-def _empty_provider_health_payload() -> Dict[str, Any]:
-    """Fallback payload when Supabase is unconfigured or query fails.
-
-    Returns 'unknown' for every platform so the UI degrades to no-signal
-    rather than raising a 500. Status endpoints should never break the app.
-    """
-    providers = {
-        p: {
-            "status": "unknown",
-            "error_rate": None,
-            "sample_size": 0,
-            "runs_considered": 0,
-            "last_seen_at": None,
-        }
-        for p in _PROVIDER_PLATFORMS
-    }
-    return {
-        "providers": providers,
-        "computed_at": datetime.now(timezone.utc).isoformat(),
-    }
-
-
-def _load_recent_provider_health_probes(
-    supabase_client,
-    *,
-    cutoff_iso: str,
-) -> List[Dict[str, Any]]:
-    """Load enough terminal probes to cover five maximum-size runs per platform."""
-
-    rows: List[Dict[str, Any]] = []
-    for platform in _PROVIDER_PLATFORMS:
-        for offset in range(
-            0,
-            _PROVIDER_HEALTH_PROBE_LIMIT_PER_PLATFORM,
-            _PROVIDER_HEALTH_PROBE_PAGE_SIZE,
-        ):
-            page_end = (
-                min(
-                    offset + _PROVIDER_HEALTH_PROBE_PAGE_SIZE,
-                    _PROVIDER_HEALTH_PROBE_LIMIT_PER_PLATFORM,
-                )
-                - 1
-            )
-            resp = (
-                supabase_client.table("visibility_probes")
-                .select("run_id,completed_at,user_id,platform,status")
-                .eq("platform", platform)
-                .in_("status", list(_PROVIDER_HEALTH_TERMINAL_PROBE_STATUSES))
-                .gte("completed_at", cutoff_iso)
-                .order("completed_at", desc=True)
-                .range(offset, page_end)
-                .execute()
-            )
-            page = [row for row in (resp.data or []) if isinstance(row, dict)]
-            rows.extend(page)
-            if len(page) < (page_end - offset + 1):
-                break
-    return rows
-
-
-@app.get("/api/provider_health")
-def provider_health() -> Dict[str, Any]:
-    """Return account-wide AI provider status derived from recent runs.
-
-    Public endpoint (no auth): provider uptime is not personal data and
-    the response is shared across every user. 60s in-process cache.
-
-    See sleepwalker.provider_health for the threshold logic.
-    """
-    import time
-
-    now_monotonic = time.monotonic()
-    with _provider_health_cache_lock:
-        cached_at = _provider_health_cache.get("computed_at", 0.0)
-        cached_payload = _provider_health_cache.get("payload")
-        if cached_payload is not None and (now_monotonic - cached_at) < _PROVIDER_HEALTH_CACHE_TTL_SECONDS:
-            return cached_payload
-
-    # Cache miss: recompute. If Supabase isn't configured (e.g. local dev
-    # without service-role key) return the empty payload so the frontend
-    # still gets a well-shaped response.
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        payload = _empty_provider_health_payload()
-        with _provider_health_cache_lock:
-            _provider_health_cache["computed_at"] = now_monotonic
-            _provider_health_cache["payload"] = payload
-        return payload
-
-    try:
-        client = _get_supabase_client()
-        # Fetch runs with ca_result from the last 24h. We over-fetch slightly
-        # (200 rows) and let compute_provider_health pick the per-platform
-        # last-5. Account-wide, 24h is rarely more than this on any plan.
-        cutoff_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-        resp = (
-            client.table("runs")
-            .select("created_at, ca_result, user_id")
-            .gte("created_at", cutoff_iso)
-            .not_.is_("ca_result", "null")
-            .order("created_at", desc=True)
-            .limit(200)
-            .execute()
-        )
-        rows = resp.data or []
-        visibility_probes: List[Dict[str, Any]] = []
-        try:
-            visibility_probes = _load_recent_provider_health_probes(
-                client,
-                cutoff_iso=cutoff_iso,
-            )
-        except Exception as probe_exc:
-            # Keep legacy health available if the infrastructure source has a
-            # transient read failure. The public endpoint must remain advisory.
-            logger.warning(
-                "provider_health: could not load visibility probes: %s",
-                probe_exc,
-            )
-        excluded_user_ids: set[str] = set()
-        try:
-            suspended_resp = (
-                client.table("profiles")
-                .select("id")
-                .not_.is_("suspended_at", "null")
-                .execute()
-            )
-            excluded_user_ids.update(
-                str(row.get("id")).lower() for row in _as_rows(suspended_resp.data) if row.get("id")
-            )
-        except Exception as profile_exc:
-            logger.warning("provider_health: could not load suspended users: %s", profile_exc)
-        rows = [row for row in rows if str(row.get("user_id") or "").lower() not in excluded_user_ids]
-        visibility_probes = [
-            row
-            for row in visibility_probes
-            if str(row.get("user_id") or "").lower() not in excluded_user_ids
-        ]
-        providers = compute_provider_health(
-            rows,
-            visibility_probes=visibility_probes,
-        )
-        payload = {
-            "providers": providers,
-            "computed_at": datetime.now(timezone.utc).isoformat(),
-        }
-    except Exception as e:
-        # Never let a status endpoint 500: log and serve an empty payload.
-        logger.warning("provider_health: query failed, serving empty payload: %s", e)
-        payload = _empty_provider_health_payload()
-
-    with _provider_health_cache_lock:
-        _provider_health_cache["computed_at"] = now_monotonic
-        _provider_health_cache["payload"] = payload
-    return payload
+    return {"days": safe_days, "limit": safe_limit, "test_id": test_id, "summaries": summaries}
 
 
 class SchedulerTickResponse(BaseModel):
@@ -9590,80 +9093,6 @@ class SchedulerTickResponse(BaseModel):
     tests_checked: int
     tests_run: int
     results: List[Dict[str, Any]]
-
-
-def _storable_arguments(args: tuple, kwargs: Dict[str, Any], name: str) -> tuple:
-    """Make the payload argument storable, whether it is passed by position or by name."""
-
-    if args:
-        return (storable_json(args[0]),) + tuple(args[1:]), kwargs
-    if name in kwargs:
-        return args, {**kwargs, name: storable_json(kwargs[name])}
-    return args, kwargs
-
-
-class _StorableTable:
-    """Query builder whose insert, update and upsert payloads are made storable."""
-
-    def __init__(self, builder: Any) -> None:
-        self._builder = builder
-
-    def insert(self, *args: Any, **kwargs: Any) -> Any:
-        args, kwargs = _storable_arguments(args, kwargs, "json")
-        return self._builder.insert(*args, **kwargs)
-
-    def update(self, *args: Any, **kwargs: Any) -> Any:
-        args, kwargs = _storable_arguments(args, kwargs, "json")
-        return self._builder.update(*args, **kwargs)
-
-    def upsert(self, *args: Any, **kwargs: Any) -> Any:
-        args, kwargs = _storable_arguments(args, kwargs, "json")
-        return self._builder.upsert(*args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._builder, name)
-
-
-class _StorableSupabaseClient:
-    """Supabase client that makes every value it writes storable.
-
-    AI answers, citations and error messages come from outside. A NUL or a
-    lone surrogate in them makes Postgres or the request encoding fail, which
-    used to re-run a paid probe or lose a saved-test run (see
-    sleepwalker/storable.py). Reads and every other attribute pass through.
-    """
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-
-    def table(self, *args: Any, **kwargs: Any) -> _StorableTable:
-        return _StorableTable(self._client.table(*args, **kwargs))
-
-    def from_(self, *args: Any, **kwargs: Any) -> _StorableTable:
-        return _StorableTable(self._client.from_(*args, **kwargs))
-
-    def rpc(self, fn: str, *args: Any, **kwargs: Any) -> Any:
-        args, kwargs = _storable_arguments(args, kwargs, "params")
-        return self._client.rpc(fn, *args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
-
-
-def _get_supabase_client():
-    """Get Supabase client with service role key (bypasses RLS)."""
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        raise HTTPException(
-            status_code=500,
-            detail="Supabase is not configured: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY required"
-        )
-
-    try:
-        from supabase import create_client
-        return _StorableSupabaseClient(create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY))
-    except Exception as e:
-        logger.exception("Failed to create Supabase client: %s", e)
-        raise HTTPException(status_code=500, detail="Failed to connect to database")
 
 
 def _usage_credit_text(value: Any) -> str:
@@ -9706,7 +9135,7 @@ def _active_credit_grant_rows(rows: List[Dict[str, Any]], now_dt: datetime) -> L
 
 
 def _get_usage_summary_for_user(
-    supabase_client,
+    db,
     *,
     user_id: str,
     request: Optional[Request] = None,
@@ -9714,13 +9143,13 @@ def _get_usage_summary_for_user(
 ) -> Dict[str, Any]:
     """Return a compact read-only view of credit balance and usage telemetry."""
 
-    _enforce_profile_not_suspended(supabase_client, user_id, request)
+    _enforce_profile_not_suspended(db, user_id, request)
     safe_limit = max(1, min(int(recent_limit or 20), 100))
     now_dt = datetime.now(timezone.utc)
 
     try:
         credit_grants_resp = (
-            supabase_client.table("credit_grants")
+            db.table("credit_grants")
             .select(
                 "id,source,credit_units,remaining_credit_units,expires_at,created_at"
             )
@@ -9730,7 +9159,7 @@ def _get_usage_summary_for_user(
             .execute()
         )
         credit_ledger_resp = (
-            supabase_client.table("credit_ledger")
+            db.table("credit_ledger")
             .select(
                 "id,created_at,action_name,entry_type,credit_units,status,run_id,reservation_id"
             )
@@ -9740,7 +9169,7 @@ def _get_usage_summary_for_user(
             .execute()
         )
         usage_events_resp = (
-            supabase_client.table("usage_events")
+            db.table("usage_events")
             .select(
                 "id,created_at,source,actor_type,action_name,resource_type,resource_id,"
                 "event_type,raw_units,credit_units,provider,platform,model,"
@@ -9752,7 +9181,7 @@ def _get_usage_summary_for_user(
             .execute()
         )
         since = (now_dt - timedelta(days=29)).replace(hour=0, minute=0, second=0, microsecond=0)
-        aggregate_resp = supabase_client.rpc("get_usage_credit_summary", {
+        aggregate_resp = db.rpc("get_usage_credit_summary", {
             "p_user_id": user_id, "p_since": since.isoformat(),
         }).execute()
         aggregates = aggregate_resp.data
@@ -9766,7 +9195,7 @@ def _get_usage_summary_for_user(
 
     grant_rows = _as_rows(credit_grants_resp.data)
     active_grants = _active_credit_grant_rows(grant_rows, now_dt)
-    available_credits = _get_available_credit_units(supabase_client, user_id, now=now_dt)
+    available_credits = _get_available_credit_units(db, user_id, now=now_dt)
     used_credits = Decimal(str(aggregates["used_credit_units"]))
 
     return {
@@ -9866,7 +9295,7 @@ def _usage_month(now: Optional[datetime] = None) -> str:
     return f"{current.year}-{current.month:02d}"
 
 
-def _persist_scheduled_run(supabase_client, test, run_record):
+def _persist_scheduled_run(db, test, run_record):
     claim = test.get("_schedule_claim")
     if not claim:
         raise RuntimeError("Scheduled work requires a database claim")
@@ -9881,7 +9310,7 @@ def _persist_scheduled_run(supabase_client, test, run_record):
             billing_context, estimated_credits=billing_context["estimated_credits"] if billing_context else Decimal("0"),
             status="pending"),
     }
-    response = supabase_client.rpc("complete_scheduled_test_claim", {
+    response = db.rpc("complete_scheduled_test_claim", {
         "p_test_id": test["id"], "p_claim_token": claim,
         "p_run": {**run_record, "ca_result": ca_result},
         "p_usage_month": _usage_month(), "p_settled_credits": _credit_number(target),
@@ -9893,7 +9322,7 @@ def _persist_scheduled_run(supabase_client, test, run_record):
 
 
 def _run_scheduled_ci_test(
-    supabase_client,
+    db,
     test: Dict[str, Any],
     test_id: str,
     user_id: str,
@@ -9914,7 +9343,7 @@ def _run_scheduled_ci_test(
     i18n_country = test.get("country") or "US"
 
     # Fetch previous run for sequential comparison
-    prev_ca_result = _fetch_previous_ca_result(supabase_client, test_id)
+    prev_ca_result = _fetch_previous_ca_result(db, test_id)
     prev_scores = (prev_ca_result or {}).get("scores") if prev_ca_result else None
 
     # Content Intelligence extracts statically (no browser), so there is no
@@ -9937,7 +9366,7 @@ def _run_scheduled_ci_test(
         )
     except Exception as e:
         logger.exception("Scheduled CI extraction %s failed: %s", test_id, e)
-        explanation = f"CI pipeline failed: {e}"
+        explanation = f"CI pipeline failed: {_safe_error_text(e)}"
         result = None
 
     # Post-extraction processing (no browser needed)
@@ -9959,7 +9388,7 @@ def _run_scheduled_ci_test(
         status = analysis.get("status") or status
         explanation = analysis.get("explanation") or explanation
 
-    committed = _persist_scheduled_run(supabase_client, test, {
+    committed = _persist_scheduled_run(db, test, {
         "status": status, "explanation": explanation, "url": url,
         "ca_result": ca_result, "overall_score": overall_score, "overall_band": overall_band,
     })
@@ -9978,7 +9407,7 @@ def _run_scheduled_ci_test(
 
     if should_notify:
         try:
-            profile_resp = supabase_client.table("profiles").select(
+            profile_resp = db.table("profiles").select(
                 "email, notify_email"
             ).eq("id", user_id).single().execute()
             user_profile = profile_resp.data or {}
@@ -9987,7 +9416,9 @@ def _run_scheduled_ci_test(
                 user_profile=user_profile,
                 test=test,
                 status=status,
-                explanation=explanation,
+                explanation=_ci_alert_text(
+                    overall_score, overall_band, alert_threshold, (prev_scores or {}).get("overall_score")
+                ),
             )
             if notif_result.get("email_sent"):
                 logger.info(
@@ -10005,7 +9436,7 @@ def _run_scheduled_ci_test(
 
 
 def _run_scheduled_ac_test(
-    supabase_client, test: Dict[str, Any],
+    db, test: Dict[str, Any],
     test_id: str, user_id: str, url: str,
     now_iso: str,
 ) -> Dict[str, Any]:
@@ -10025,7 +9456,7 @@ def _run_scheduled_ac_test(
         return {"test_id": test_id, "status": "skipped", "reason": "missing_prompts_or_brand"}
 
     # Fetch previous mention rate BEFORE running (for alert comparison)
-    previous_rate = _fetch_previous_ac_mention_rate(supabase_client, test_id)
+    previous_rate = _fetch_previous_ac_mention_rate(db, test_id)
 
     result = _execute_ac_run(
         url=url, brand_name=brand_name, prompts=prompts, test_id=test_id,
@@ -10061,7 +9492,7 @@ def _run_scheduled_ac_test(
         "overall_score": overall_score,
         "overall_band": overall_band,
     }
-    committed = _persist_scheduled_run(supabase_client, test, run_record)
+    committed = _persist_scheduled_run(db, test, run_record)
 
     logger.info("Scheduled AC test %s completed: status=%s rate=%s prev_rate=%s",
                 test_id, status, current_rate, previous_rate)
@@ -10080,7 +9511,7 @@ def _run_scheduled_ac_test(
         # Use current rate as the status label (e.g., "40%")
         current_rate_label = f"{current_rate:.0f}%"
         try:
-            profile_resp = supabase_client.table("profiles").select(
+            profile_resp = db.table("profiles").select(
                 "email, notify_email"
             ).eq("id", user_id).single().execute()
             user_profile = profile_resp.data or {}
@@ -10102,7 +9533,7 @@ def _run_scheduled_ac_test(
 
 
 def _record_scheduled_limit_failure(
-    supabase_client,
+    db,
     test: Dict[str, Any],
     url: str,
     problem: Dict[str, Any],
@@ -10119,13 +9550,13 @@ def _record_scheduled_limit_failure(
         "Scheduled test %s for user %s is over the action limits: %s",
         test_id, test.get("user_id"), ", ".join(problem.get("errors") or []),
     )
-    started = supabase_client.rpc("start_scheduled_test_claim", {
+    started = db.rpc("start_scheduled_test_claim", {
         "p_test_id": test_id, "p_claim_token": test.get("_schedule_claim"),
     }).execute().data
     if not isinstance(started, dict) or started.get("started") is not True:
         raise RuntimeError("Scheduled claim did not start")
     test["_schedule_billing"] = None
-    _persist_scheduled_run(supabase_client, test, {
+    _persist_scheduled_run(db, test, {
         "status": "fail",
         "explanation": problem["message"],
         "url": url,
@@ -10141,7 +9572,7 @@ def _record_scheduled_limit_failure(
     }
 
 
-def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]:
+def _run_scheduled_test(db, test: Dict[str, Any]) -> Dict[str, Any]:
     """Run a single scheduled test and update the database."""
     test_id = test["id"]
     user_id = test["user_id"]
@@ -10158,13 +9589,13 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
     now_iso = datetime.now(timezone.utc).isoformat()
 
     try:
-        _enforce_profile_not_suspended(supabase_client, user_id)
+        _enforce_profile_not_suspended(db, user_id)
     except HTTPException as exc:
         if exc.status_code != 403:
             return {"test_id": test_id, "status": "skipped", "reason": "account_status_unavailable"}
         logger.warning("Skipping scheduled test %s for suspended user %s", test_id, user_id)
         try:
-            supabase_client.table("tests").update({
+            db.table("tests").update({
                 "schedule": None,
                 "status": "denied",
                 "updated_at": now_iso,
@@ -10179,7 +9610,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
     except HTTPException as exc:
         logger.warning("Skipping scheduled test %s with unsafe URL: %s", test_id, url)
         _audit_security_event(
-            supabase_client,
+            db,
             "unsafe_scheduled_url_disabled",
             severity="critical",
             user_id=user_id,
@@ -10189,7 +9620,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
             metadata={"test_type": test_type},
         )
         try:
-            supabase_client.table("tests").update({
+            db.table("tests").update({
                 "schedule": None,
                 "status": "denied",
                 "updated_at": now_iso,
@@ -10202,7 +9633,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
     # user sees a failed run that says why, and the next occurrence checks again.
     limit_problem = _saved_test_limit_problem(test)
     if limit_problem:
-        return _record_scheduled_limit_failure(supabase_client, test, url, limit_problem)
+        return _record_scheduled_limit_failure(db, test, url, limit_problem)
 
     billing_context: Optional[Dict[str, Any]] = None
     if test_type in {"content_intelligence", "ai_citations"}:
@@ -10214,7 +9645,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
         }
         try:
             if not ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT:
-                available_credits = _get_available_credit_units(supabase_client, user_id)
+                available_credits = _get_available_credit_units(db, user_id)
                 if available_credits <= 0:
                     logger.info("Scheduled test %s skipped because user %s has no credits", test_id, user_id)
                     return {
@@ -10225,7 +9656,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
                     }
 
             billing_context = _reserve_managed_run_credits(
-                supabase_client,
+                db,
                 scheduler_user_info,
                 test=test,
                 test_type=test_type,
@@ -10266,7 +9697,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
             }
 
     if not billing_context:
-        started = supabase_client.rpc("start_scheduled_test_claim", {
+        started = db.rpc("start_scheduled_test_claim", {
             "p_test_id": test_id, "p_claim_token": test.get("_schedule_claim"),
         }).execute().data
         if not isinstance(started, dict) or started.get("started") is not True:
@@ -10278,17 +9709,17 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
     # --- Content Intelligence branch ---
     if test_type == "content_intelligence":
         result = _run_scheduled_ci_test(
-            supabase_client, test, test_id, user_id, url,
+            db, test, test_id, user_id, url,
             referer_hdr, now_iso,
         )
 
     # --- AI Citations branch ---
     if test_type == "ai_citations":
         result = _run_scheduled_ac_test(
-            supabase_client, test, test_id, user_id, url, now_iso,
+            db, test, test_id, user_id, url, now_iso,
         )
     return _finalize_one_off_action_billing(
-        supabase_client, result, billing_context,
+        db, result, billing_context,
         billable=_scheduled_run_result_is_billable(result.get("status")),
         reason="scheduled_run_completed",
     )
@@ -10297,7 +9728,7 @@ def _run_scheduled_test(supabase_client, test: Dict[str, Any]) -> Dict[str, Any]
 
 
 # Current CI extraction still creates temporary run artifacts.
-_RUN_DIR_RETENTION_DAYS = int(os.environ.get("RUN_DIR_RETENTION_DAYS", "7"))
+_RUN_DIR_RETENTION_DAYS = _env_int("RUN_DIR_RETENTION_DAYS", 7)
 
 
 def _cleanup_old_run_dirs() -> None:
@@ -10307,7 +9738,6 @@ def _cleanup_old_run_dirs() -> None:
     _RUN_DIR_RETENTION_DAYS are deleted to prevent unbounded disk growth.
     """
     import shutil
-    from pathlib import Path
 
     base_path = Path(_run_output_base())
     if not base_path.exists():
@@ -10377,14 +9807,24 @@ def _scheduler_tick_locked() -> SchedulerTickResponse:
     """Body of scheduler_tick; runs while holding _scheduler_tick_lock."""
     logger.info("Scheduler tick started")
 
-    supabase_client = _get_supabase_client()
+    db = get_database()
 
-    _reconcile_credit_settlements(supabase_client)
+    for function, message in (
+        ("close_interrupted_scheduled_tests", "Closed %s scheduled runs that never finished"),
+        ("release_interrupted_actions", "Released the credits of %s actions that never finished"),
+    ):
+        try:
+            count = db.rpc(function, {}).execute().data
+            if count:
+                logger.warning(message, count)
+        except DatabaseError as exc:
+            logger.warning("%s failed: %s", function, exc)
+    _reconcile_credit_settlements(db)
     results = []
     # Claim just before execution so queued work does not age inside a serial batch.
     for _ in range(SCHEDULER_BATCH_SIZE):
         try:
-            test = supabase_client.rpc("claim_due_scheduled_test", {}).execute().data
+            test = db.rpc("claim_due_scheduled_test", {}).execute().data
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Schedule claim storage is unavailable") from exc
         if test is None:
@@ -10392,7 +9832,7 @@ def _scheduler_tick_locked() -> SchedulerTickResponse:
         if not isinstance(test, dict) or not test.get("_schedule_claim"):
             raise HTTPException(status_code=503, detail="Schedule claim was not confirmed")
         try:
-            result = _run_scheduled_test(supabase_client, test)
+            result = _run_scheduled_test(db, test)
         except Exception as e:
             logger.exception("Failed to run scheduled test %s: %s", test.get("id"), e)
             result = {
@@ -10401,7 +9841,7 @@ def _scheduler_tick_locked() -> SchedulerTickResponse:
             }
         results.append(result)
         try:
-            supabase_client.rpc("finish_scheduled_test_claim", {
+            db.rpc("finish_scheduled_test_claim", {
                 "p_test_id": test["id"], "p_claim_token": test["_schedule_claim"],
                 "p_reason": result.get("reason") or result.get("status"),
             }).execute()
@@ -10415,11 +9855,11 @@ def _scheduler_tick_locked() -> SchedulerTickResponse:
     except Exception as e:
         logger.warning("Disk cleanup failed (non-fatal): %s", e)
 
-    _maybe_prune_audit_events(supabase_client)
+    _maybe_prune_audit_events(db)
 
     return SchedulerTickResponse(
         tests_checked=len(results),
-        tests_run=len(results),
+        tests_run=sum(result.get("status") != "skipped" for result in results),
         results=results
     )
 
@@ -10430,8 +9870,8 @@ _audit_prune_lock = threading.Lock()
 _AUDIT_PRUNE_INTERVAL_SECONDS = 24 * 60 * 60
 
 
-def _maybe_prune_audit_events(supabase_client) -> None:
-    """Delete API and MCP audit rows past AUDIT_RETENTION_DAYS, at most once a day.
+def _maybe_prune_audit_events(db) -> None:
+    """Delete log rows past AUDIT_RETENTION_DAYS, at most once a day.
 
     Best effort: a failure is logged and the next attempt waits for the next
     day, so a broken prune never blocks or slows scheduled work.
@@ -10449,14 +9889,16 @@ def _maybe_prune_audit_events(supabase_client) -> None:
             return
         _last_audit_prune_at = now
     try:
-        response = supabase_client.rpc(
+        response = db.rpc(
             "prune_audit_events",
             {"p_keep_days": AUDIT_RETENTION_DAYS},
         ).execute()
-        logger.info(
-            "Audit pruning removed %s rows older than %d days",
-            response.data,
-            AUDIT_RETENTION_DAYS,
-        )
+        logger.info("Audit pruning removed %s rows", response.data)
     except Exception as exc:
         logger.warning("Audit pruning failed (non-fatal): %s", exc)
+
+
+# The worker and the MCP server call these. The API description is for API users.
+for _route in app.routes:
+    if "/internal/" in getattr(_route, "path", ""):
+        _route.include_in_schema = False

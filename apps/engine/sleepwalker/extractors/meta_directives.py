@@ -1,10 +1,7 @@
-from typing import Any, Dict, Optional
+from typing import Any, Collection, Dict, Optional
 
-try:
-    from bs4 import BeautifulSoup  # type: ignore
-except Exception:  # pragma: no cover
-    BeautifulSoup = None  # type: ignore
-
+from .limits import MAX_META_ENTRIES, MAX_META_NAME_CHARS, MAX_META_VALUE_CHARS, clip
+from .page_index import PageIndex
 
 # Core http-equiv directives (always present in output, null if not found)
 _CORE_HTTP_EQUIV_KEYS = {
@@ -30,18 +27,24 @@ _CORE_NAME_KEYS = {
 }
 
 
-def _get_soup(html: Optional[str]):
-    if not html or not isinstance(html, str) or not html.strip():
-        return None
-    if BeautifulSoup is None:
-        return None
-    try:
-        return BeautifulSoup(html, "lxml")
-    except Exception:
-        return None
+def _keep_directive(
+    directives: Dict[str, Optional[str]],
+    core_keys: Collection[str],
+    name: str,
+    content: str,
+) -> None:
+    """Store one directive. The last core value wins, otherwise the first one."""
+    key = name.strip().lower()[:MAX_META_NAME_CHARS]
+    value = clip(content.strip(), MAX_META_VALUE_CHARS)
+    if not value:
+        return
+    if key in core_keys:
+        directives[key] = value
+    elif key not in directives and len(directives) < MAX_META_ENTRIES:
+        directives[key] = value
 
 
-def extract_meta_directives(html: Optional[str]) -> Dict[str, Any]:
+def extract_meta_directives(page: PageIndex) -> Dict[str, Any]:
     """
     Consolidated meta directives extraction with core fields + fallback.
 
@@ -54,41 +57,20 @@ def extract_meta_directives(html: Optional[str]) -> Dict[str, Any]:
         "http_equiv": {core_fields + any_other_http_equiv_tags}
     }
     """
-    soup = _get_soup(html)
-
-    # Initialize core fields with null (always present)
     name_directives: Dict[str, Optional[str]] = {k: None for k in _CORE_NAME_KEYS}
     http_equiv: Dict[str, Optional[str]] = {k: None for k in _CORE_HTTP_EQUIV_KEYS}
 
-    if not soup:
-        return {
-            "name_directives": name_directives,
-            "http_equiv": http_equiv,
-        }
-
-    for meta in soup.find_all("meta"):
-        try:
-            # http-equiv directives (core + fallback)
-            hev = meta.get("http-equiv") or meta.get("http_equiv")
-            if hev and meta.has_attr("content"):
-                k = str(hev).strip().lower()
-                v = str(meta.get("content") or "").strip()
-                if v and k not in http_equiv:  # First occurrence wins
-                    http_equiv[k] = v
-                elif v and k in _CORE_HTTP_EQUIV_KEYS:  # Update core field
-                    http_equiv[k] = v
-
-            # name directives (core + fallback)
-            nm = meta.get("name")
-            if nm and meta.has_attr("content"):
-                nk = str(nm).strip().lower()
-                v = str(meta.get("content") or "").strip()
-                if v and nk not in name_directives:  # First occurrence wins
-                    name_directives[nk] = v
-                elif v and nk in _CORE_NAME_KEYS:  # Update core field
-                    name_directives[nk] = v
-        except Exception:
+    for position in page.positions("meta"):
+        meta = page.tags[position]
+        content = meta.get("content")
+        if content is None:
             continue
+        equiv_name = meta.get("http-equiv") or meta.get("http_equiv")
+        if equiv_name:
+            _keep_directive(http_equiv, _CORE_HTTP_EQUIV_KEYS, equiv_name, content)
+        name = meta.get("name")
+        if name:
+            _keep_directive(name_directives, _CORE_NAME_KEYS, name, content)
 
     return {
         "name_directives": name_directives,

@@ -1,258 +1,279 @@
 ---
 title: Security
-description: Secrets, what to expose, HTTPS, sign-up and MCP OAuth for a self-hosted Sleepwalker instance.
+description: Secrets, what to expose, HTTPS, API keys, MCP tokens and MCP OAuth for a self-hosted Sleepwalker server.
 ---
 
-A Sleepwalker instance holds your AI provider keys and the Supabase service
-role key. Anyone who can use the instance can spend money on your provider
-accounts. This page lists what to protect and what to expose.
+A Sleepwalker server holds your AI provider keys and all your results. Anyone
+who can use it can spend money on your provider accounts. This page lists what
+to protect and what to expose.
+
+After the [quickstart](index.md#quickstart-with-docker-compose), only your own
+computer can reach the server: both ports listen on `127.0.0.1`, and the
+database has no open port. Read this page before you change that.
 
 ## Checklist
 
-- Keep every secret out of git, images, logs and the browser.
-- Give the Supabase service role key only to the engine and the MCP server.
-- Generate each shared secret with `openssl rand -hex 32`.
-- Serve the console, the engine API, the MCP server and Supabase over HTTPS on
-  any server that others can reach.
-- Keep the database, Supabase Studio, the mail catcher and the engine's
-  internal routes off the public internet.
-- On an instance that others can reach, turn off open sign-up, lower the
-  credit grant and leave credit enforcement on (the default).
-- Use the local Supabase stack only on your own computer, on a network you
-  trust. It uses published keys and passwords, and other machines on your
-  network may be able to reach it. See
-  [The local Supabase stack](#the-local-supabase-stack).
+- Keep every secret out of git, images, logs and chats.
+- When other machines need the server, put a reverse proxy with [HTTPS](#https)
+  in front of it. Do not open the ports.
+- Block the engine's internal routes at the proxy.
+- Give each program its own API key or MCP token, with no more access than it
+  needs.
+- Set a spending limit with each AI provider, and a [credit
+  balance](#spending-limits) that fits.
+- Only let people you trust use Docker or a shell on the server. They can read
+  every secret and run `manage.py`.
 
 ## Secrets
 
-| Secret | Who needs it | Notes |
+| Secret | Who needs it | What it is for |
 |---|---|---|
-| `SUPABASE_SERVICE_ROLE_KEY` | Engine, MCP server | Full database access. It bypasses row level security. |
-| `SUPABASE_JWT_SECRET` | Engine | Only for HS256 projects and the local stack. Anyone with it can mint tokens for any user. The local stack's default is published, and the engine logs a warning at startup when it uses it. |
-| `OPENAI_API_KEY`, `PERPLEXITY_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` | Engine | Billed by the providers. Set spending limits in each provider's dashboard. |
-| `VISIBILITY_WORKER_SECRET` | Engine, worker | Shared secret for the internal worker routes. |
-| `SCHEDULER_SECRET` | Engine, scheduler | Shared secret for `POST /v1/scheduler/tick`. |
-| `ENGINE_INTERNAL_MCP_SECRET` | Engine, MCP server | Shared secret for the MCP delegation routes. |
-| `MCP_OAUTH_CLIENT_SECRET` | MCP server, your MCP client | Only when you use MCP OAuth. |
-| `SMTP_PASSWORD` | Engine | Only when you send alert emails. |
+| `DATABASE_URL` | Engine, MCP server | Full access to Sleepwalker's data. |
+| `POSTGRES_PASSWORD` | The database in the stack | The same password as in `DATABASE_URL`. |
+| `OPENAI_API_KEY`, `PERPLEXITY_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` | Engine | The providers bill you for whatever these keys are used for. |
+| `ENGINE_INTERNAL_MCP_SECRET` | Engine, MCP server | Lets the MCP server act for every account. Treat it like the database password. |
+| `VISIBILITY_WORKER_SECRET` | Engine, worker | Lets the worker start queued work. |
+| `SCHEDULER_SECRET` | Engine, scheduler | Lets the scheduler start the saved tests that are due. |
+| `MCP_OAUTH_CLIENT_SECRET` | MCP server, your MCP client | Only with [MCP OAuth](#mcp-oauth). |
+| `SMTP_PASSWORD` | Engine | Only with [email alerts](configuration.md#email-alerts). |
 
-Rules:
+`deploy/compose/.env` holds all of them, or `apps/engine/.env` when you run
+Sleepwalker without Docker. Git ignores both files, and the setup steps make
+them readable for you only. Do not copy them into images, tickets or chats.
 
-- Shared secrets must be at least 32 characters, random and not a
-  placeholder. The engine, worker and MCP server refuse to start with a weak
-  value, so a typo or an example value fails loudly instead of running
-  unprotected.
-- Use a different value for each shared secret, and a different set for each
-  instance.
-- `deploy/compose/.env`, `apps/engine/.env` and `apps/console/.env.local` hold
-  secrets. Git ignores them. Do not copy them into images, tickets or chat.
-- Docker Compose gives each container only the secrets in the table above:
-  the worker, scheduler, MCP server and console get an explicit list of
-  variables from `deploy/compose/.env`, and the engine gets the file without
-  the MCP OAuth client secret.
-- Every `VITE_*` value ends up in the browser. Only the Supabase URL, the anon
-  key and public addresses belong there. Never put the service role key or a
-  provider key in a `VITE_*` variable.
-- If a secret leaks, replace it and restart the services that use it. For
-  Supabase keys, roll the keys in your project settings.
+Docker Compose hands each container only what it needs:
 
-### The service role key
+- The engine gets the whole file, except the MCP OAuth client secret.
+- The MCP server gets the database address, `ENGINE_INTERNAL_MCP_SECRET` and its
+  own settings. It never gets a provider key.
+- The worker and the scheduler each get the one secret they share with the
+  engine. They get no database address and no provider key.
 
-The service role key can read and change every row in the database, including
-other users' data, API key hashes and the credit ledger. Only server processes
-that you control may hold it: the engine and the MCP server. The console, the
-CLI, the examples and any browser code use the anon key or a user's own API
-key instead.
+The shared secrets must have at least 32 random characters, and each one needs a
+value of its own. The engine, the worker and the MCP server refuse to start with
+a weak one.
+
+### Replace a secret
+
+| What leaked | What to do |
+|---|---|
+| An API key or MCP token | Revoke it with `manage.py` and create a new one. See [Administration](administration.md#api-keys). |
+| A provider key | Create a new one with the provider, put it into the settings file and delete the old one at the provider. |
+| A shared secret or the OAuth client secret | Put a new value from `openssl rand -hex 32` into the settings file. |
+| The database password | Change it in the database first, then in the settings file. See [Database](database.md#the-server-in-the-stack). |
+
+Then run `docker compose -f deploy/compose/docker-compose.yml up -d --wait`,
+which restarts the services that use the changed setting.
 
 ## What to expose
 
 | Part | Who needs to reach it |
 |---|---|
-| Console | Browsers. It is a static site. |
-| Engine API | Browsers (the console calls it) and API clients such as the CLI. |
-| MCP server | MCP clients, only if you use MCP. |
-| Supabase API | Browsers, for sign-in. Use your project's HTTPS URL. |
-| Supabase database, Studio, mail catcher | Only you, from a private network. |
-| Worker, scheduler | Nobody. They make outbound calls only. |
+| MCP server, port 8002 | MCP clients on other machines. |
+| Engine, port 8000 | The CLI, scripts and other API clients on other machines. |
+| Database | Only the engine and the MCP server. |
+| Worker, scheduler | Nobody. They only call the engine. |
 
-The engine serves two kinds of internal routes on the same port as the public
-API:
+Expose only what you use. If only agents connect, the MCP server is enough.
+
+Leave the port lines in `docker-compose.yml` on `127.0.0.1`. A port opened to
+the network carries keys and tokens unencrypted, and on Linux, ports that Docker
+opens bypass `ufw` and similar firewalls.
+
+The engine serves its internal routes on the same port as the public API:
 
 - `/v1/internal/...` for the worker and the MCP server;
 - `/v1/scheduler/tick` for the scheduler.
 
-Shared secrets protect them. When your reverse proxy faces the internet, also
-block these paths there and let the worker, scheduler and MCP server reach the
-engine on the private network, for example as `http://engine:8000` inside
-Docker Compose.
-
-### The local Supabase stack
-
-The quickstart's local Supabase stack is for your own computer. Every local
-stack uses the same published credentials: the database password `postgres`,
-a fixed JWT secret with the anon and service role keys made from it, and a
-Studio without sign-in. The Supabase CLI 2.x publishes the stack's ports on
-every network interface of your computer: the API (54321), the database
-(54322), Studio (54323) and the mail catcher (54324 and 54325). Anyone on the
-same network can then read and change the whole database and sign in as any
-user.
-
-To check, run `docker ps` after `supabase start`. A port shown as
-`0.0.0.0:54322->5432/tcp` is reachable from your network; one shown as
-`127.0.0.1:54322->5432/tcp` only from your computer.
-
-To keep other machines out:
-
-- Use it only on a network you trust, and block incoming connections to ports
-  54320 to 54329 in your firewall. On Linux, Docker's published ports bypass
-  `ufw` and similar tools, so add the rule to Docker's `DOCKER-USER` chain.
-- Or start the stack on a Docker network that publishes ports on 127.0.0.1
-  only, as the Supabase CLI docs describe:
-
-  ```bash
-  docker network create -o 'com.docker.network.bridge.host_binding_ipv4=127.0.0.1' sleepwalker-local
-  supabase start --network-id sleepwalker-local
-  ```
-
-  On Linux, the Compose containers reach Supabase through the Docker bridge
-  address (`host.docker.internal`), which a port published on 127.0.0.1 does
-  not accept, so use the firewall rule there instead.
-
-For an instance that other machines reach, use
-[your own Supabase project](supabase.md#your-own-supabase-project) with its
-own keys instead of the local stack.
+The shared secrets protect them. Block them at the proxy as well. The services
+in the stack reach the engine directly.
 
 ## HTTPS
 
-On any server that others can reach, put a reverse proxy with TLS in front of
-the console, the engine API and the MCP server. Then update the addresses:
+Put a reverse proxy with TLS in front of the parts you expose. With
+[Caddy](https://caddyserver.com/docs/), which gets the certificates by itself,
+this is the whole configuration:
 
-| Setting | Example |
-|---|---|
-| `ENGINE_CORS_ORIGINS` | `https://sleepwalker.example.com` |
-| `PUBLIC_APP_URL` | `https://sleepwalker.example.com` |
-| `VITE_ENGINE_API_URL` | `https://api.sleepwalker.example.com` |
-| `VITE_SUPABASE_URL` | `https://<project-ref>.supabase.co` |
-| `VITE_MCP_SERVER_URL` | `https://mcp.sleepwalker.example.com/mcp` |
-| `MCP_PUBLIC_BASE_URL` | `https://mcp.sleepwalker.example.com` |
-| `MCP_ALLOWED_HOSTS` | `mcp.sleepwalker.example.com` |
-| `MCP_ALLOWED_ORIGINS` | `https://sleepwalker.example.com` |
+```text
+api.sleepwalker.example.com {
+	@internal path /v1/internal/* /v1/scheduler/*
+	respond @internal 404
+	reverse_proxy 127.0.0.1:8000
+}
 
-Also set your Supabase project's site URL and redirect URLs to the console's
-HTTPS address. See [Supabase](supabase.md#your-own-supabase-project).
+mcp.sleepwalker.example.com {
+	reverse_proxy 127.0.0.1:8002
+}
+```
 
-The [CLI](../cli/index.md) only accepts a plain `http://` API address for
-`localhost` and loopback addresses. Use `https://` for any remote engine.
+Another proxy has to do the same:
 
-## Accounts and sign-up
+- pass on the `Host` header, which the MCP server checks;
+- set `X-Forwarded-For` to the address of the client;
+- wait several minutes for an answer, because some requests return only when a
+  run is finished.
 
-Sign-up is open by default, and every new account gets the configured credit
-grant: 1,000,000 credits unless you change it. On an instance that strangers
-can reach, anyone could create an account and run checks on your provider
-keys until that grant runs out. Pick at least one:
+Then tell the MCP server its public address in `deploy/compose/.env`:
 
-- Turn off new sign-ups after you have created your accounts. Set
-  `enable_signup = false` in `supabase/config.toml` for the local stack, or
-  turn off sign-ups in your Supabase project's Auth settings.
-- Lower the grant. Credit enforcement is on by default, so the grant is all a
-  new account can spend. Leave `ENABLE_ONE_OFF_ACTION_CREDIT_ENFORCEMENT` and
-  `ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` on: with them off, an account can
-  run those actions without any balance. See [Credits](credits.md).
-- Keep the console and the engine on a private network or behind your own
-  sign-in proxy.
+```bash
+MCP_PUBLIC_BASE_URL=https://mcp.sleepwalker.example.com
+MCP_ALLOWED_HOSTS=mcp.sleepwalker.example.com
+FORWARDED_ALLOW_IPS=172.18.0.1
+```
 
-The MCP server's OAuth sign-in page offers sign-up only when
-`MCP_OAUTH_ALLOW_SIGNUP` is on, which it is not by default, so a public MCP
-server does not let strangers create accounts. Anyone who can reach Supabase
-Auth can still sign up while sign-ups are on there.
+`MCP_ALLOWED_HOSTS` names the addresses that the MCP server answers to. It
+replaces the default, so add `localhost:*` to it, after a comma, if clients on
+the server itself should keep working.
+
+`FORWARDED_ALLOW_IPS` is the address of the proxy as the MCP server sees it. The
+[limit on approval attempts](#mcp-oauth) then counts each client on its own. For
+a proxy on the same Linux machine, it is the gateway of the Docker network,
+which this command prints:
+
+```bash
+docker network inspect sleepwalker_default \
+  --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}'
+```
+
+Never set it to `*` when clients can reach the server without the proxy: they
+could then claim any address.
+
+Run `docker compose -f deploy/compose/docker-compose.yml up -d --wait` to apply
+the settings. MCP clients now connect to
+`https://mcp.sleepwalker.example.com/mcp`, and the [CLI](../cli/index.md) and
+API clients use `https://api.sleepwalker.example.com`. The CLI accepts a plain
+`http://` address only for your own computer.
+
+No web page can call the API from a browser unless you add its origin to
+`ENGINE_CORS_ORIGINS`. MCP clients, the CLI and scripts do not need that
+setting.
 
 ## API keys and MCP tokens
 
-- The console shows a new API key or MCP token once. The database only stores
-  a hash of it.
-- Keys and tokens belong to one user and only reach that user's data.
-- Turn off **Allow actions** for keys and tokens that only need to read
-  reports. Read-only keys cannot start runs or use credits. A key or token
-  with an empty scope list is read-only too.
-- Revoke unused or exposed keys on the **API** screen and tokens on the
-  **MCP** screen. Revocation applies to the next request.
-- Pass keys in the `Authorization` header, never in URLs.
+The API accepts API keys and the MCP server accepts MCP tokens. You create both
+with the [admin command](administration.md#api-keys). There are no user names or
+passwords.
 
-## Pages the engine fetches
+- A key or token is shown once. The database keeps only its hash and its first
+  characters.
+- It belongs to one account and reaches only the data of that account.
+- `--read-only` creates one that can read tests, runs and results but cannot
+  start or change anything. `--scopes` allows single actions, and
+  `--expires-days` sets an end date.
+- With `tests:write`, a program can put a test on a schedule. The test then uses
+  credits on every run, without anyone asking for it.
+- `keys list` and `tokens list` show when each one was last used. Revoke those
+  you no longer need. That works from the next request on.
+- Send a key or token in the `Authorization` header, never in a URL.
 
-Serialization, Content Intelligence and prompt suggestions fetch the URLs that
-users submit. The engine only fetches public addresses: it rejects
-`localhost`, private and link-local networks and cloud metadata addresses.
-Still, run the engine on a network where it cannot reach services you would
-not want a user to probe.
-
-A slow or hostile page cannot tie the engine up for long:
-
-- One time limit of 25 seconds covers the whole fetch: connecting, every
-  redirect, the headers and the body. A server that sends one byte at a time
-  is cut off when the time is up.
-- The engine reads at most 8 MiB from the network and decodes at most 24 MiB.
-- Only common web charsets are used to decode a page. Any other charset a
-  server names decodes as UTF-8.
-- Each account can have only a few page actions in progress at the same time
-  (`MAX_ACTIVE_PAGE_ACTIONS_PER_USER`, 3 by default), whether they come from
-  the console, an API key or MCP.
-
-## Privacy
-
-Two things to know when other people use your instance:
-
-- **Site icons.** The console shows site icons by loading them from Google's
-  favicon service, `https://www.google.com/s2/favicons`. The browser of each
-  console user sends Google the domains of your saved tests and the domains
-  that AI answers cite, which can include your competitors' sites. Each
-  request also carries the console's address as its referrer. The console has
-  no setting to turn this off.
-- **Sign-up form.** The console's sign-up form tells the user when an email
-  address already has an account. While sign-up is open to others, anyone can
-  use the form to check whether an address is registered. If that matters on
-  your instance, turn off sign-ups once your accounts exist. See
-  [Accounts and sign-up](#accounts-and-sign-up).
+Each API key can send a limited number of [requests per
+hour](../reference/limits.md#rate-limits), and each account can make a limited
+number of [MCP tool calls](../mcp/reference/limits.md#rate-limits).
 
 ## MCP OAuth
 
-MCP clients can connect in two ways:
+An MCP client can connect in two ways:
 
-| Method | Needs |
-|---|---|
-| Bearer token | An MCP token from the console. Works on `localhost` and anywhere else. |
-| OAuth | A public HTTPS address for the MCP server, plus the client's callback URL in `MCP_OAUTH_REDIRECT_URIS`. |
+| Method | Works with | Needs |
+|---|---|---|
+| Bearer token | Clients on your own computer, such as Claude Code, Claude Desktop and Cursor, and your own programs | An MCP token. |
+| OAuth | Hosted connectors, such as Claude on the web or ChatGPT | The MCP server on a public HTTPS address, and the client's callback URL in `MCP_OAUTH_REDIRECT_URIS`. |
 
-OAuth stays off until you set `MCP_OAUTH_REDIRECT_URIS`. Hosted MCP clients
-call your server from the internet and send the user back to a callback URL,
-so `http://localhost` does not work for them. To turn OAuth on:
+OAuth is off until you set `MCP_OAUTH_REDIRECT_URIS`. To turn it on:
 
-1. Serve the MCP server over HTTPS, for example at
-   `https://mcp.sleepwalker.example.com`.
-2. Set `MCP_PUBLIC_BASE_URL` to that address and add its host to
-   `MCP_ALLOWED_HOSTS`.
-3. Set `MCP_OAUTH_REDIRECT_URIS` to the callback URL your MCP client
-   documents. For example, Claude custom connectors use
-   `https://claude.ai/api/mcp/auth_callback`.
-4. Set `MCP_OAUTH_CLIENT_ID` and a random `MCP_OAUTH_CLIENT_SECRET`, and enter
-   both in the client.
-5. Restart the MCP server and connect the client to
-   `https://mcp.sleepwalker.example.com/mcp`.
+1. Serve the MCP server over [HTTPS](#https), with the settings from there.
+2. Add these settings to `deploy/compose/.env`. The callback URL is in the
+   documentation of your client. This one belongs to Claude's custom connectors.
+   Take the client secret from `openssl rand -hex 32`:
 
-Leave `MCP_OAUTH_ALLOW_PUBLIC_CLIENT`, `MCP_OAUTH_ALLOW_CIMD_CLIENTS`,
-`MCP_OAUTH_ALLOW_TOKEN_PASTE` and `MCP_OAUTH_ALLOW_SIGNUP` off unless a client
-you trust needs them. See [Configuration](configuration.md#mcp-oauth) for
-every OAuth setting.
+   ```bash
+   MCP_OAUTH_REDIRECT_URIS=https://claude.ai/api/mcp/auth_callback
+   MCP_OAUTH_CLIENT_DISPLAY_NAME=Claude
+   MCP_OAUTH_CLIENT_SECRET=
+   ```
 
-The sign-in page limits attempts per client address, and wrong passwords and
-email codes per account. The counts are kept in the memory of the MCP server
-process. They key on the address that connects to the MCP server, never on
-headers a client can set. Behind a reverse proxy, set uvicorn's
-`FORWARDED_ALLOW_IPS` to the proxy's address as the MCP server sees it, so the
-limits see each client's own address. Never set it to `*` when clients can
-reach the MCP server without going through the proxy.
+3. Apply them with
+   `docker compose -f deploy/compose/docker-compose.yml up -d --wait`.
+4. In the client, add a connector with the address
+   `https://mcp.sleepwalker.example.com/mcp`, the client ID `sleepwalker-local`
+   and the client secret.
+5. The client opens the approval page of your server. Check the name of the app
+   and what it asks for. Then paste one of your MCP tokens and select
+   **Authorize**.
+
+The token you paste shows that the server is yours. The app never sees it. It
+gets a token of its own:
+
+- It has the scopes that the app asked for and your token has too, never more.
+  To let an app only read, paste a read-only token.
+- It starts with `sw_mcp_live_app_` and works for 30 days, but never longer than
+  the token you paste. Then you approve the app again.
+  `MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS` sets another time.
+- It cannot approve other apps. The approval page accepts only tokens that you
+  made with `manage.py`.
+- To take access away from an app, revoke the app's token:
+  `manage.py tokens list` shows it with the name of the app, and
+  `manage.py tokens revoke <id>` ends it. Revoking the token you pasted ends
+  the access of every app it approved.
+
+The approval page allows 30 attempts per client address in 15 minutes. The
+counts are kept in the memory of the MCP server, so a restart clears them.
+
+While the database cannot be reached, the approval page stays open with a
+message, and the MCP server answers `503`. Tokens stay valid, so the client only
+has to try again.
+
+Leave `MCP_OAUTH_ALLOW_PUBLIC_CLIENT` and `MCP_OAUTH_ALLOW_CIMD_CLIENTS` off
+unless a client you trust needs them.
+[Configuration](configuration.md#mcp-oauth) lists every OAuth setting.
+
+## Spending limits
+
+Two limits protect you from a surprising bill:
+
+- **Credits.** Every action has a price in credits, and work that the balance of
+  an account cannot cover is refused before any provider is called. A new
+  account starts with 1,000,000 credits, which is practically no limit. Give a
+  smaller number to an account that other people or programs use, for example
+  `manage.py accounts create --credits 500`. Leave both credit [enforcement
+  settings](credits.md#enforcement) on.
+- **The provider's own limit.** Credits are not money, and they do not help when
+  a provider key leaks. Set a monthly limit in the billing settings of each
+  provider.
+
+## Pages the engine fetches
+
+Page serialization, Content Intelligence and prompt suggestions fetch the
+addresses that people and agents submit. The engine fetches only public
+addresses. It refuses `localhost`, private and link-local networks, cloud
+metadata addresses and addresses with a password in them, and checks again after
+every redirect. Still, do not run it in a network where it could reach something
+that nobody should probe.
+
+A slow or very large page cannot hold the engine up:
+
+- One fetch may take 25 seconds in total, with all redirects.
+- The engine reads at most 5 MiB of a page, also after unpacking it, and at most
+  100,000 tags. It analyzes that part and ignores the rest.
+- At most 60,000 characters of a page go to an AI provider in one call.
+- One account can have three page actions in progress at the same time.
+  `MAX_ACTIVE_PAGE_ACTIONS_PER_USER` changes that.
+
+Text from web pages and AI answers can contain instructions that are meant for
+an agent. Sleepwalker marks such text in its MCP answers as data, but the agent
+decides what it does with it. Keep the confirmation for tools that start work or
+change saved tests switched on in your MCP client.
+
+## Updates
+
+New versions bring security fixes for Sleepwalker, its libraries and the images
+in the stack. All of them are pinned, so they change only when you
+[update](index.md#stop-change-and-update). To hear about new versions, watch the
+releases of the [repository](https://github.com/followanton/sleepwalker). If you
+use a PostgreSQL server of your own, you or your provider update it.
 
 ## Report a vulnerability
 
-Please report security problems privately as described in the repository's
-[security policy](https://github.com/followanton/sleepwalker/blob/main/SECURITY.md).
+Please report security problems privately, as the repository's [security
+policy](https://github.com/followanton/sleepwalker/blob/main/SECURITY.md)
+describes.

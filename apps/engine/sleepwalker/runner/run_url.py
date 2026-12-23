@@ -11,7 +11,8 @@ from typing import Any, Dict, List
 from ..extractors.headers import extract_seo_headers
 from ..extractors.meta_utils import extract_standard_meta
 from ..extractors.normalize import _clean_robots_value, normalize_canonical
-from ..extractors.shared_parser import extract_all_with_shared_parser
+from ..extractors.page_index import parse_page
+from ..extractors.shared_parser import empty_page_data, extract_all_with_shared_parser
 from ..fetchers import detect_static_challenge, fetch_ssr_html
 from ..helpers import normalize_error_kind, save_debug_html
 from ..parsers import (
@@ -21,27 +22,6 @@ from ..parsers import (
 )
 from ..state_manager import state_manager
 from ..version import get_engine_version
-
-# Fallback shape when shared_parser fails. Must stay in sync with
-# extract_all_with_shared_parser's return shape.
-_EMPTY_SHARED_PARSER_RESULT: Dict[str, Any] = {
-    "open_graph": {},
-    "twitter_cards": {},
-    "structured_data": {
-        "json_ld": [],
-        "microdata": [],
-        "rdfa": [],
-        "microformats": [],
-        "open_graph": [],
-        "dublin_core": [],
-    },
-    "metacontent": {},
-    "meta_directives": {},
-    "links": {"a": [], "img": []},
-    "hreflang": {"links": [], "by_code": {}},
-    "scripts": {"head_scripts": [], "summary": {}},
-    "body_text": {"body_text": "", "word_count": 0},
-}
 
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 _MAX_REDIRECT_STEPS = 5
@@ -104,8 +84,12 @@ def run_url(
     if debug_html_flag and ssr_html and run_dir:
         save_debug_html(url, ssr_html, "ssr", base_dir=run_dir)
 
-    canon_html = extract_canonical(ssr_html) if do_extract else None
-    robots_html = extract_meta_robots(ssr_html) if do_extract else None
+    # One parse feeds all HTML extractors.
+    page = parse_page(ssr_html) if do_extract else None
+    soup = page.soup if page else None
+
+    canon_html = extract_canonical(ssr_html, soup) if do_extract else None
+    robots_html = extract_meta_robots(ssr_html, soup) if do_extract else None
     # Raw robots value, exactly as written in the HTML
     robots_html_raw = extract_meta_by_name(ssr_html, "robots") if do_extract else None
 
@@ -122,20 +106,20 @@ def run_url(
     meta_map: Dict[str, Any] = {}
     if do_extract:
         try:
-            meta_map.update(extract_standard_meta(ssr_html))
+            meta_map.update(extract_standard_meta(page))
         except Exception:
             pass
 
-    # One parse feeds all HTML extractors.
     shared_data: Dict[str, Any] = {}
     if do_extract:
         try:
-            shared_data = extract_all_with_shared_parser(ssr_html, base_url=url)
+            shared_data = extract_all_with_shared_parser(
+                ssr_html, base_url=url, page=page
+            )
         except Exception:
-            shared_data = _EMPTY_SHARED_PARSER_RESULT.copy()
+            shared_data = empty_page_data()
 
     og_map: Dict[str, Any] = shared_data.get("open_graph", {})
-    sd_map = shared_data.get("structured_data") if do_extract else None
 
     # Status and final URL from the fetch trace
     status = None
@@ -195,8 +179,6 @@ def run_url(
         )
     result["redirects"]["ssr"] = redirect_record
 
-    if sd_map is not None:
-        ssr["structured_data"] = sd_map
     ssr["open_graph"] = og_map
     if do_extract:
         ssr["twitter_cards"] = shared_data.get("twitter_cards", {})

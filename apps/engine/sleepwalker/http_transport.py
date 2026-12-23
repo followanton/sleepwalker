@@ -4,16 +4,17 @@ Validate DNS answers at connection time and connect to the numeric address.
 The standard HTTPS connection retains certificate checks and hostname/SNI.
 
 A fetch can also run under one absolute time limit (fetch_deadline). Every
-connection it opens, redirects included, then connects within the remaining
-time and registers its socket; when the time is up, a timer shuts the sockets
-down, which ends any read that is still waiting. Per-read socket timeouts
-alone cannot do this: a server that sends one byte just before each timeout
-keeps a read going for as long as it likes.
+connection it opens, redirects included, then looks up its host and connects
+within the remaining time and registers its socket; when the time is up, a
+timer shuts the sockets down, which ends any read that is still waiting.
+Per-read socket timeouts alone cannot do this: a server that sends one byte
+just before each timeout keeps a read going for as long as it likes.
 """
 
 import contextvars
 import http.client
 import ipaddress
+import math
 import socket
 import threading
 import time
@@ -21,6 +22,7 @@ from contextlib import contextmanager
 from typing import Iterator, List, Optional
 from urllib.request import HTTPHandler, HTTPSHandler, ProxyHandler, build_opener
 
+from .dns_lookup import lookups_end_by
 from .url_safety import UnsafeURL, _is_forbidden_ip, _resolve_host
 
 
@@ -101,7 +103,8 @@ def fetch_deadline(seconds: float) -> Iterator[FetchDeadline]:
     deadline = FetchDeadline(seconds)
     token = _active_deadline.set(deadline)
     try:
-        yield deadline
+        with lookups_end_by(deadline.deadline):
+            yield deadline
     finally:
         _active_deadline.reset(token)
         deadline.close()
@@ -109,7 +112,17 @@ def fetch_deadline(seconds: float) -> Iterator[FetchDeadline]:
 
 def _public_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
     host, port = address
-    addresses = _resolve_host(host, port)
+    effective_timeout = socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    fetch_limit = _active_deadline.get()
+    if fetch_limit is not None:
+        fetch_remaining = fetch_limit.remaining()
+        if fetch_remaining <= 0:
+            raise TimeoutError("Fetch time limit reached")
+        effective_timeout = fetch_remaining if effective_timeout is None else min(effective_timeout, fetch_remaining)
+    deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
+
+    with lookups_end_by(math.inf if deadline is None else deadline):
+        addresses = _resolve_host(host, port)
     # Reject mixed public/private answers too, before trying any connection.
     for value in addresses:
         try:
@@ -119,14 +132,6 @@ def _public_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_a
         if _is_forbidden_ip(value) or "%" in value:
             raise UnsafeURL("URL hostname resolves to a non-public address")
 
-    effective_timeout = socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
-    fetch_limit = _active_deadline.get()
-    if fetch_limit is not None:
-        fetch_remaining = fetch_limit.remaining()
-        if fetch_remaining <= 0:
-            raise TimeoutError("Fetch time limit reached")
-        effective_timeout = fetch_remaining if effective_timeout is None else min(effective_timeout, fetch_remaining)
-    deadline = None if effective_timeout is None else time.monotonic() + effective_timeout
     last_error = None
     for value in dict.fromkeys(addresses):
         ip = ipaddress.ip_address(value)

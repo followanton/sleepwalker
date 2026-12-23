@@ -53,10 +53,9 @@
 
   <!-- surface chips -->
   <g font-size="20" font-weight="600" text-anchor="middle">
-    <g><rect x="389" y="456" width="150" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="464" y="491" fill="#f5f3ef">Console</text></g>
-    <g><rect x="555" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="613" y="491" fill="#f5f3ef">API</text></g>
-    <g><rect x="687" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="745" y="491" fill="#f5f3ef">MCP</text></g>
-    <g><rect x="819" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="877" y="491" fill="#f5f3ef">CLI</text></g>
+    <g><rect x="450" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="508" y="491" fill="#f5f3ef">MCP</text></g>
+    <g><rect x="582" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="640" y="491" fill="#f5f3ef">API</text></g>
+    <g><rect x="714" y="456" width="116" height="54" rx="12" fill="#0c0c0c" stroke="#2a2a2a"/><text x="772" y="491" fill="#f5f3ef">CLI</text></g>
   </g>
 
   <!-- footer -->

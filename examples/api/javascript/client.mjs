@@ -22,6 +22,23 @@ export class SleepwalkerError extends Error {
   }
 }
 
+// Turn the body of a failed request into one line of text.
+function errorMessage(status, payload) {
+  const detail = payload?.detail ?? payload;
+  if (typeof detail === "string") return detail;
+  // 422: one entry per wrong field
+  if (Array.isArray(detail)) return detail.map((e) => `${e.loc.join(".")}: ${e.msg}`).join("; ");
+  return detail?.message || detail?.error || detail?.reason || `HTTP ${status}`;
+}
+
+function parseJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null; // not JSON, for example the error page of a proxy
+  }
+}
+
 export class SleepwalkerClient {
   constructor({
     apiKey = process.env.SLEEPWALKER_API_KEY,
@@ -45,12 +62,9 @@ export class SleepwalkerClient {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    const text = await res.text();
-    const payload = text ? JSON.parse(text) : null;
+    const payload = parseJson(await res.text());
     if (!res.ok) {
-      const detail = payload?.detail ?? payload;
-      const message = typeof detail === "string" ? detail : detail?.error || `HTTP ${res.status}`;
-      throw new SleepwalkerError(message, { status: res.status, payload });
+      throw new SleepwalkerError(errorMessage(res.status, payload), { status: res.status, payload });
     }
     return payload;
   }
@@ -67,6 +81,20 @@ export class SleepwalkerClient {
   }
   scoreContent(url, opts = {}) {
     return this.request("POST", "/v1/content-intelligence/content/score", { body: { url, ...opts } });
+  }
+
+  // Saved tests
+  async createTest(body) {
+    return (await this.request("POST", "/v1/tests", { body })).test;
+  }
+  async updateTest(testId, changes) {
+    return (await this.request("PATCH", `/v1/tests/${testId}`, { body: changes })).test;
+  }
+  runTest(testId) {
+    return this.request("POST", `/v1/tests/${testId}/run`);
+  }
+  async getTestRun(testId, runId) {
+    return (await this.request("GET", `/v1/tests/${testId}/runs/${runId}`)).run;
   }
 
   // Reads
@@ -87,7 +115,8 @@ export class SleepwalkerClient {
     }
   }
 
-  // Walk every page of a cursor-paginated list endpoint.
+  // Walk every page of a list: /v1/tests, /v1/tests/{test_id}/runs,
+  // /v1/visibility/runs and /v1/content-intelligence/runs.
   async *paginate(path, { query = {}, pageSize = 50 } = {}) {
     let after;
     for (;;) {

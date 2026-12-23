@@ -6,8 +6,8 @@ description: Read the credit balance, credit grants, daily usage and recent usag
 Returns the credit balance, active credit grants, daily usage and recent usage
 events of the authenticated account.
 
-Use it to show the balance and recent credit activity in your own dashboards.
-The CLI's `sleepwalker credits` and `sleepwalker usage` commands call it.
+Use it to show the balance and recent credit activity in your own reports. The
+CLI's `sleepwalker credits` and `sleepwalker usage` commands call it.
 
 ## Endpoint
 
@@ -73,7 +73,7 @@ console.log(data);
 ```json
 {
   "profile": {
-    "user_id": "44444444-..."
+    "user_id": "44444444-4444-4444-4444-444444444444"
   },
   "credits": {
     "available_credit_units": "999993.00",
@@ -82,23 +82,23 @@ console.log(data);
     "active_grants": [
       {
         "id": "5b1e2c3d-...",
-        "source": "signup",
+        "source": "admin",
         "credit_units": "1000000.00",
         "remaining_credit_units": "999993.00",
         "expires_at": null,
-        "created_at": "2026-11-17T09:00:00+00:00"
+        "created_at": "2026-12-21T09:00:00.214873+00:00"
       }
     ]
   },
   "usage_period": {
-    "since": "2026-10-19T00:00:00+00:00",
+    "since": "2026-11-22T00:00:00+00:00",
     "timezone": "UTC",
     "daily_usage": [
       {
-        "day": "2026-11-17",
+        "day": "2026-12-21",
         "source": "api",
         "action_count": 2,
-        "settled_credit_units": 7.00,
+        "settled_credit_units": 7.0,
         "pending_credit_units": 0
       }
     ]
@@ -106,7 +106,7 @@ console.log(data);
   "recent_credit_ledger": [
     {
       "id": "b6c7d8e9-...",
-      "created_at": "2026-11-17T10:40:00+00:00",
+      "created_at": "2026-12-21T12:39:55.310492+00:00",
       "action_name": "content_intelligence.runs.create",
       "entry_type": "reservation",
       "credit_units": "-3.00",
@@ -116,24 +116,24 @@ console.log(data);
     },
     {
       "id": "c4f1a2b3-...",
-      "created_at": "2026-11-17T10:30:00+00:00",
+      "created_at": "2026-12-21T12:30:00.204815+00:00",
       "action_name": "visibility.runs.create",
       "entry_type": "reservation",
       "credit_units": "-4.00",
       "status": "settled",
-      "run_id": "22222222-...",
+      "run_id": "22222222-2222-2222-2222-222222222222",
       "reservation_id": "d2e3f4a5-..."
-    },
+    }
   ],
   "recent_usage_events": [
     {
       "id": "f7a8b9c0-...",
-      "created_at": "2026-11-17T10:40:00+00:00",
+      "created_at": "2026-12-21T12:39:55.310492+00:00",
       "source": "api",
       "actor_type": "api_key",
       "action_name": "content_intelligence.runs.create",
       "resource_type": "content_run",
-      "resource_id": "33333333-...",
+      "resource_id": "33333333-3333-3333-3333-333333333333",
       "event_type": "reservation",
       "raw_units": 1,
       "credit_units": "3.00",
@@ -147,12 +147,12 @@ console.log(data);
     },
     {
       "id": "a1b2c3d4-...",
-      "created_at": "2026-11-17T10:30:00+00:00",
+      "created_at": "2026-12-21T12:30:00.204815+00:00",
       "source": "api",
       "actor_type": "api_key",
       "action_name": "visibility.runs.create",
       "resource_type": "visibility_run",
-      "resource_id": "22222222-...",
+      "resource_id": "22222222-2222-2222-2222-222222222222",
       "event_type": "reservation",
       "raw_units": 4,
       "credit_units": "4.00",
@@ -176,12 +176,12 @@ console.log(data);
 }
 ```
 
-In this example, an AI Visibility run with 4 probes settled 4 credits and a
-Content Intelligence run settled 3. On an instance that turned
-`ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT` off, the Content Intelligence run would
-show the event type and status `estimated` instead, and the balance would not
-change. The first note in `billing_state.notes` describes the instance's
-settings.
+In this example, an AI Visibility run with 4 probes used 4 credits and a
+Content Intelligence run used 3. On an engine with
+`ENABLE_CONTENT_RUN_CREDIT_ENFORCEMENT=false`, the Content Intelligence run
+would have the event type `estimated` instead, and the balance would not
+change. The first note in `billing_state.notes` describes the settings of your
+engine.
 
 ## Response sections
 
@@ -191,11 +191,11 @@ settings.
 | `credits` | Available credits, settled usage and the active credit grants. |
 | `usage_period` | Daily usage per source for the last 30 days, in UTC. |
 | `recent_credit_ledger` | Recent changes to the balance: grants, reservations and their settlement or release. |
-| `recent_usage_events` | Recent metering events from the console, API, MCP, CLI and scheduler, with their status. |
-| `billing_state` | How this instance meters credits. Read endpoints are never metered. |
+| `recent_usage_events` | Recent work with its status and `source`: `api` for API requests and the CLI, `mcp` for MCP clients and `scheduler` for scheduled tests. |
+| `billing_state` | How this engine meters credits. Read endpoints are never metered. |
 
-Grant sources include `signup` for the sign-up grant and `admin` for credits an
-administrator added with `public.grant_admin_credits`.
+The credits an account starts with and the credits added with
+`manage.py credits add` both have the source `admin`.
 
 ## Credit notes
 
@@ -206,7 +206,7 @@ administrator added with `public.grant_admin_credits`.
   `failed`.
 
 See [Credits](../../self-hosting/credits.md#credit-lifecycle) for the
-definitions and for how an administrator adds credits.
+definitions and for how to add credits.
 
 ## Errors
 

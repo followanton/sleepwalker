@@ -1,107 +1,128 @@
 ---
-title: Quickstart
-description: The shortest path from a running Sleepwalker instance to a first AI Visibility check, content score and API call.
+title: First steps
+description: From the output of the setup command to a first AI Visibility check with an MCP client, the CLI and the API.
 ---
 
-This page assumes your instance runs. If it does not yet, follow the
-[self-hosting quickstart](self-hosting/index.md) first. The examples use the
-default local addresses:
+This page starts where the
+[self-hosting quickstart](self-hosting/index.md) ends: the full app runs on your
+computer, and `manage.py setup` has created your account. For the MCP server
+alone, see [Local mode](mcp/local.md).
 
-| Part | Address |
-|---|---|
-| Console | `http://localhost:3000` |
-| Engine API | `http://localhost:8000` |
-| MCP server | `http://localhost:8002/mcp` |
+The setup command printed an MCP token and an API key:
 
-## 1. Sign in to the console
+```text
+Sleepwalker is set up. Copy these two now: they are not shown again.
 
-Open `http://localhost:3000` and sign in, or create an account. New accounts
-get the configured credit grant, 1,000,000 credits by default.
+  MCP token  sw_mcp_live_...
+  API key    sw_api_live_...
+```
 
-## 2. Run a first check in the console
+| | Use it for | Address |
+|---|---|---|
+| MCP token | AI clients such as Claude Code or Cursor | `http://localhost:8002/mcp` |
+| API key | The CLI, scripts and your own programs | `http://localhost:8000` |
 
-Use the quick runs at the top of the navigation:
+Keep both in a password manager. If you lose one, create another with the
+[admin command](self-hosting/administration.md).
 
-- **Track AI Visibility** sends a few prompts about a brand to the AI
-  platforms your instance has keys for.
-- **Analyze content** scores one page with Content Intelligence.
+The three ways below do the same check: they ask ChatGPT and Perplexity one
+question and look for a brand in the answers. Each check uses 2 credits. The
+brand is fictional, so put in your own.
 
-Open the result from **Console** when it completes. **Activity logs** shows
-what ran, where it came from and the credits it used.
+## Check a brand with an MCP client
 
-## 3. Create an API key
-
-Open **API**, enter a key name and select **Generate**. Copy the key right
-away: the console shows it once. Keep **Allow actions** on if the key should
-start runs.
+Connect Claude Code with the command that setup printed, with your token in it:
 
 ```bash
-export SLEEPWALKER_API_BASE_URL=http://localhost:8000
+claude mcp add --transport http sleepwalker http://localhost:8002/mcp \
+  --header "Authorization: Bearer sw_mcp_live_..."
+```
+
+[MCP setup](mcp/setup.md) shows how to connect other clients. Then start your
+client and ask:
+
+```text
+Use Sleepwalker to check whether ChatGPT and Perplexity mention Acme Outdoor (https://www.example.com) when asked for the best waterproof hiking jackets.
+```
+
+The agent starts the run, waits for it and tells you the result. The worker
+looks for new work every 30 seconds, so a short run takes about a minute.
+
+## Check it with the CLI
+
+The CLI needs Node.js 20 or newer. `login` asks for the API key and checks the
+connection:
+
+```bash
+npm install -g @sleepwalkerai/cli
+sleepwalker login
+```
+
+Start the check and wait for the answers:
+
+```bash
+sleepwalker visibility run https://www.example.com \
+  --brand "Acme Outdoor" \
+  --prompt "What are the best waterproof hiking jackets?" \
+  --platform openai,perplexity \
+  --watch
+```
+
+The output ends with the result of every answer:
+
+```text
+Mention rate  50% (1 of 2 answers)
+
+What are the best waterproof hiking jackets?
+  1  openai      gpt-6-luna  not mentioned            6 sources
+  2  perplexity  sonar       mentioned in the answer  9 sources, your site is one of them
+```
+
+Next, score a page. This uses 3 credits and prints a score with the most
+important recommendations:
+
+```bash
+sleepwalker ci score https://www.example.com
+```
+
+[CLI](cli/index.md) describes every command.
+
+## Check it with the API
+
+Every request carries the API key:
+
+```bash
 export SLEEPWALKER_API_KEY=sw_api_live_...   # the key you copied
-```
 
-## 4. Call the API
-
-Serialize a page:
-
-```bash
-curl -s "$SLEEPWALKER_API_BASE_URL/v1/pages/content/serialize" \
-  -H "Authorization: Bearer $SLEEPWALKER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"url": "https://www.example.com", "max_chars": 2000}'
-```
-
-Queue an AI Visibility run with one prompt on Perplexity:
-
-```bash
-curl -s "$SLEEPWALKER_API_BASE_URL/v1/visibility/runs" \
+curl -s http://localhost:8000/v1/visibility/runs \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "url": "https://www.example.com",
     "target_entity": "Acme Outdoor",
     "prompts": ["What are the best waterproof hiking jackets?"],
-    "platforms": ["perplexity"]
+    "platforms": ["openai", "perplexity"]
   }'
 ```
 
-The response contains a `run_id`. Poll it until `status` is terminal:
+The answer contains a `run_id`. Use it to read the run. Repeat the request until
+`status` is no longer `queued` or `running`:
 
 ```bash
-curl -s "$SLEEPWALKER_API_BASE_URL/v1/visibility/runs/<run_id>?include_results=true" \
+curl -s "http://localhost:8000/v1/visibility/runs/<run_id>?include_results=true" \
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
-The worker picks up queued probes within about 30 seconds. See the
-[API reference](api/index.md) for every endpoint.
+`summary.mention_rate` is the result in percent, and `ca_result.results` has the
+answers. The [API reference](api/index.md) describes every endpoint.
 
-## 5. Use the CLI
+## Go on from here
 
-The CLI reads the same two environment variables:
-
-```bash
-npx -y @sleepwalkerai/cli doctor
-npx -y @sleepwalkerai/cli ci score https://www.example.com
-```
-
-CLI 0.5.0 or newer talks to `http://localhost:8000` by default, so
-`SLEEPWALKER_API_BASE_URL` is only needed for an engine somewhere else. To
-keep such an address in the CLI's own config instead of the environment, run
-`sleepwalker config set api-base-url https://api.sleepwalker.example.com`
-after installing the CLI. The CLI accepts plain `http://` only for `localhost`
-and loopback addresses, so use `https://` for a remote engine. `doctor` checks
-the API address, the key and your credits. See [CLI](cli/index.md).
-
-## 6. Connect an MCP client
-
-If your instance runs the MCP server, create a bearer token on the **MCP**
-screen and connect your client to `http://localhost:8002/mcp` with the header
-`Authorization: Bearer <token>`. See [MCP setup](mcp/setup.md).
-
-## 7. Read results
-
-| Where | What you get |
+| Goal | Page |
 |---|---|
-| Console | Full reports, answers, citations, scores and recommendations. |
-| Activity logs | What ran, from which access path, with status and credits. |
-| API and MCP | Compact summaries first, full results on request. |
+| Repeat a check every day or week, with email alerts | [Saved tests](workflows/saved-tests.md) |
+| See what an agent can do with Sleepwalker | [Agent walkthrough](guides/agent-walkthrough.md) |
+| Limit how much Sleepwalker can spend | [Credits](self-hosting/credits.md) |
+| Give another person or program access | [Administration](self-hosting/administration.md) |
+| Open your instance to other machines | [Security](self-hosting/security.md) |
+| Fix a run that stays `queued` | [Troubleshooting](mcp/reference/troubleshooting.md#a-run-stays-queued) |

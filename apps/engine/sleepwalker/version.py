@@ -1,11 +1,6 @@
 """Version of the sleepwalker core library."""
 
-__version__ = "0.1.0"
-
-
-def get_version() -> str:
-    """Return the library version."""
-    return __version__
+__version__ = "0.2.0"
 
 
 def get_engine_version() -> str:

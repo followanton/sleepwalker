@@ -1,125 +1,640 @@
 {
-  "run_id": "vis_01jzexample8r7n9npm",
+  "run_id": "22222222-2222-2222-2222-222222222222",
+  "action_decision_id": "9c2d4e6f-0000-0000-0000-000000000000",
   "status": "completed",
-  "source": "cli",
-  "url": "https://docs.npmjs.com/",
-  "target_entity": "npm",
-  "created_at": "2026-06-19T12:45:20Z",
-  "completed_at": "2026-06-19T12:46:04Z",
+  "source": "api",
+  "created_at": "2026-12-21T12:30:00.204815+00:00",
+  "started_at": "2026-12-21T12:30:05.113402+00:00",
+  "completed_at": "2026-12-21T12:31:10.874209+00:00",
+  "url": "https://www.example.com/jackets",
+  "target_entity": "Acme Outdoor",
+  "language": "en",
+  "country": "US",
+  "requested_probe_count": 4,
+  "queued_probe_count": 0,
+  "running_probe_count": 0,
+  "succeeded_probe_count": 4,
+  "errored_probe_count": 0,
+  "cancelled_probe_count": 0,
+  "estimated_credits": "4.00",
+  "reserved_credits": "4.00",
+  "settled_credits": "4.00",
   "summary": {
-    "prompt_count": 2,
-    "platform_count": 2,
-    "probe_count": 4,
-    "completed_probe_count": 4,
-    "brand_mentions": 4,
-    "citation_mentions": 3,
-    "mention_rate": 1,
-    "citation_rate": 0.75,
-    "competitors": [
+    "attempted_count": 4,
+    "total_prompts": 4,
+    "errored_count": 0,
+    "mentioned_count": 2,
+    "mention_rate": 50,
+    "overall_score": 50,
+    "overall_band": "Good",
+    "competitor_stats": {
+      "Northwind Outfitters": {
+        "total_mentions": 3,
+        "in_body": 3,
+        "in_citations": 0
+      }
+    },
+    "brand_in_body_count": 2,
+    "competitors_tracked": [
+      "Northwind Outfitters"
+    ],
+    "url_in_citations_count": 1,
+    "brand_in_citations_count": 0,
+    "domain_in_citations_count": 1
+  },
+  "ca_result": {
+    "platform": "openai,perplexity",
+    "model": "multiple",
+    "elapsed_seconds": 25.6,
+    "error": null,
+    "url": "https://www.example.com/jackets",
+    "results": [
       {
-        "name": "Yarn",
-        "mentions": 3
+        "prompt": "What are the best waterproof hiking jackets?",
+        "platform": "openai",
+        "model": "gpt-6-luna",
+        "mentioned": true,
+        "response_text": "Two jackets stand out for wet hikes: the Acme Outdoor Ridge jacket and the Northwind Outfitters Storm shell.",
+        "citations": [
+          "https://www.example.com/jackets/ridge",
+          "https://www.example.org/reviews/storm-shell"
+        ],
+        "body_mentions": {
+          "brand_mentioned": true,
+          "url_mentioned": false,
+          "domain_mentioned": false
+        },
+        "citation_mentions": {
+          "brand_mentioned": false,
+          "url_mentioned": false,
+          "domain_mentioned": true
+        },
+        "competitor_mentions": {
+          "mentioned": [
+            "Northwind Outfitters"
+          ],
+          "in_body": [
+            "Northwind Outfitters"
+          ],
+          "in_citations": []
+        },
+        "tokens_used": 1240,
+        "elapsed_seconds": 6.4,
+        "error": null,
+        "search_trace": {
+          "status": "reported",
+          "version": 1,
+          "searches": [
+            {
+              "queries": [
+                "what are the best waterproof hiking jackets"
+              ],
+              "sources": [
+                {
+                  "url": "https://www.example.com/jackets/ridge",
+                  "title": "Ridge jacket | Acme Outdoor"
+                },
+                {
+                  "url": "https://www.example.org/reviews/storm-shell",
+                  "title": "Storm shell review"
+                }
+              ]
+            }
+          ],
+          "opened_pages": [],
+          "truncated": false,
+          "query_count": 1,
+          "search_count": 1,
+          "source_count": 2,
+          "sources_reported": true,
+          "opened_page_count": 0
+        },
+        "visibility_probe_id": "77777777-7777-7777-7777-777777777771"
       },
       {
-        "name": "pnpm",
-        "mentions": 3
+        "prompt": "What are the best waterproof hiking jackets?",
+        "platform": "perplexity",
+        "model": "sonar",
+        "mentioned": true,
+        "response_text": "Reviewers often pick the Northwind Outfitters Storm shell. A lighter option is described on the Acme Outdoor site.",
+        "citations": [
+          "https://www.example.com/jackets",
+          "https://www.example.org/reviews/storm-shell"
+        ],
+        "body_mentions": {
+          "brand_mentioned": true,
+          "url_mentioned": false,
+          "domain_mentioned": false
+        },
+        "citation_mentions": {
+          "brand_mentioned": false,
+          "url_mentioned": true,
+          "domain_mentioned": false
+        },
+        "competitor_mentions": {
+          "mentioned": [
+            "Northwind Outfitters"
+          ],
+          "in_body": [
+            "Northwind Outfitters"
+          ],
+          "in_citations": []
+        },
+        "tokens_used": 1240,
+        "elapsed_seconds": 6.4,
+        "error": null,
+        "search_trace": {
+          "status": "reported",
+          "version": 1,
+          "searches": [
+            {
+              "queries": [
+                "what are the best waterproof hiking jackets"
+              ],
+              "sources": [
+                {
+                  "url": "https://www.example.com/jackets",
+                  "title": "Hiking jackets | Acme Outdoor"
+                },
+                {
+                  "url": "https://www.example.org/reviews/storm-shell",
+                  "title": "Storm shell review"
+                }
+              ]
+            }
+          ],
+          "opened_pages": [],
+          "truncated": false,
+          "query_count": 1,
+          "search_count": 1,
+          "source_count": 2,
+          "sources_reported": true,
+          "opened_page_count": 0
+        },
+        "visibility_probe_id": "77777777-7777-7777-7777-777777777772"
       },
       {
-        "name": "Bun",
-        "mentions": 1
+        "prompt": "Which brands make durable hiking jackets?",
+        "platform": "openai",
+        "model": "gpt-6-luna",
+        "mentioned": false,
+        "response_text": "Northwind Outfitters is known for shells that last for years.",
+        "citations": [
+          "https://www.example.org/reviews/storm-shell"
+        ],
+        "body_mentions": {
+          "brand_mentioned": false,
+          "url_mentioned": false,
+          "domain_mentioned": false
+        },
+        "citation_mentions": {
+          "brand_mentioned": false,
+          "url_mentioned": false,
+          "domain_mentioned": false
+        },
+        "competitor_mentions": {
+          "mentioned": [
+            "Northwind Outfitters"
+          ],
+          "in_body": [
+            "Northwind Outfitters"
+          ],
+          "in_citations": []
+        },
+        "tokens_used": 1240,
+        "elapsed_seconds": 6.4,
+        "error": null,
+        "search_trace": {
+          "status": "reported",
+          "version": 1,
+          "searches": [
+            {
+              "queries": [
+                "which brands make durable hiking jackets"
+              ],
+              "sources": [
+                {
+                  "url": "https://www.example.org/reviews/storm-shell",
+                  "title": "Storm shell review"
+                }
+              ]
+            }
+          ],
+          "opened_pages": [],
+          "truncated": false,
+          "query_count": 1,
+          "search_count": 1,
+          "source_count": 1,
+          "sources_reported": true,
+          "opened_page_count": 0
+        },
+        "visibility_probe_id": "77777777-7777-7777-7777-777777777773"
+      },
+      {
+        "prompt": "Which brands make durable hiking jackets?",
+        "platform": "perplexity",
+        "model": "sonar",
+        "mentioned": false,
+        "response_text": "Durable jackets have a three-layer fabric and taped seams.",
+        "citations": [
+          "https://www.example.net/guides/jacket-care"
+        ],
+        "body_mentions": {
+          "brand_mentioned": false,
+          "url_mentioned": false,
+          "domain_mentioned": false
+        },
+        "citation_mentions": {
+          "brand_mentioned": false,
+          "url_mentioned": false,
+          "domain_mentioned": false
+        },
+        "competitor_mentions": {
+          "mentioned": [],
+          "in_body": [],
+          "in_citations": []
+        },
+        "tokens_used": 1240,
+        "elapsed_seconds": 6.4,
+        "error": null,
+        "search_trace": {
+          "status": "reported",
+          "version": 1,
+          "searches": [
+            {
+              "queries": [
+                "which brands make durable hiking jackets"
+              ],
+              "sources": [
+                {
+                  "url": "https://www.example.net/guides/jacket-care",
+                  "title": "How to care for a jacket"
+                }
+              ]
+            }
+          ],
+          "opened_pages": [],
+          "truncated": false,
+          "query_count": 1,
+          "search_count": 1,
+          "source_count": 1,
+          "sources_reported": true,
+          "opened_page_count": 0
+        },
+        "visibility_probe_id": "77777777-7777-7777-7777-777777777774"
       }
     ],
-    "cited_domains": [
-      {
-        "domain": "docs.npmjs.com",
-        "count": 3
+    "results_total": 4,
+    "results_offset": 0,
+    "results_returned": 4,
+    "summary": {
+      "attempted_count": 4,
+      "total_prompts": 4,
+      "errored_count": 0,
+      "mentioned_count": 2,
+      "mention_rate": 50,
+      "overall_score": 50,
+      "overall_band": "Good",
+      "competitor_stats": {
+        "Northwind Outfitters": {
+          "total_mentions": 3,
+          "in_body": 3,
+          "in_citations": 0
+        }
       },
-      {
-        "domain": "nodejs.org",
-        "count": 1
+      "brand_in_body_count": 2,
+      "competitors_tracked": [
+        "Northwind Outfitters"
+      ],
+      "url_in_citations_count": 1,
+      "brand_in_citations_count": 0,
+      "domain_in_citations_count": 1
+    },
+    "platform_results": {
+      "openai": {
+        "platform": "openai",
+        "model": "gpt-6-luna",
+        "elapsed_seconds": 12.8,
+        "error": null,
+        "url": "https://www.example.com/jackets",
+        "results": [
+          {
+            "prompt": "What are the best waterproof hiking jackets?",
+            "platform": "openai",
+            "model": "gpt-6-luna",
+            "mentioned": true,
+            "response_text": "Two jackets stand out for wet hikes: the Acme Outdoor Ridge jacket and the Northwind Outfitters Storm shell.",
+            "citations": [
+              "https://www.example.com/jackets/ridge",
+              "https://www.example.org/reviews/storm-shell"
+            ],
+            "body_mentions": {
+              "brand_mentioned": true,
+              "url_mentioned": false,
+              "domain_mentioned": false
+            },
+            "citation_mentions": {
+              "brand_mentioned": false,
+              "url_mentioned": false,
+              "domain_mentioned": true
+            },
+            "competitor_mentions": {
+              "mentioned": [
+                "Northwind Outfitters"
+              ],
+              "in_body": [
+                "Northwind Outfitters"
+              ],
+              "in_citations": []
+            },
+            "tokens_used": 1240,
+            "elapsed_seconds": 6.4,
+            "error": null,
+            "visibility_probe_id": "77777777-7777-7777-7777-777777777771"
+          },
+          {
+            "prompt": "Which brands make durable hiking jackets?",
+            "platform": "openai",
+            "model": "gpt-6-luna",
+            "mentioned": false,
+            "response_text": "Northwind Outfitters is known for shells that last for years.",
+            "citations": [
+              "https://www.example.org/reviews/storm-shell"
+            ],
+            "body_mentions": {
+              "brand_mentioned": false,
+              "url_mentioned": false,
+              "domain_mentioned": false
+            },
+            "citation_mentions": {
+              "brand_mentioned": false,
+              "url_mentioned": false,
+              "domain_mentioned": false
+            },
+            "competitor_mentions": {
+              "mentioned": [
+                "Northwind Outfitters"
+              ],
+              "in_body": [
+                "Northwind Outfitters"
+              ],
+              "in_citations": []
+            },
+            "tokens_used": 1240,
+            "elapsed_seconds": 6.4,
+            "error": null,
+            "visibility_probe_id": "77777777-7777-7777-7777-777777777773"
+          }
+        ],
+        "summary": {
+          "attempted_count": 2,
+          "total_prompts": 2,
+          "errored_count": 0,
+          "mentioned_count": 1,
+          "mention_rate": 50,
+          "overall_score": 50,
+          "overall_band": "Good",
+          "competitor_stats": {
+            "Northwind Outfitters": {
+              "total_mentions": 2,
+              "in_body": 2,
+              "in_citations": 0
+            }
+          },
+          "brand_in_body_count": 1,
+          "competitors_tracked": [
+            "Northwind Outfitters"
+          ],
+          "url_in_citations_count": 0,
+          "brand_in_citations_count": 0,
+          "domain_in_citations_count": 1
+        },
+        "domain": "example.com",
+        "brand_name": "Acme Outdoor",
+        "total_tokens": 2480,
+        "analysis_date": "2026-12-21T12:31:10.874209+00:00"
+      },
+      "perplexity": {
+        "platform": "perplexity",
+        "model": "sonar",
+        "elapsed_seconds": 12.8,
+        "error": null,
+        "url": "https://www.example.com/jackets",
+        "results": [
+          {
+            "prompt": "What are the best waterproof hiking jackets?",
+            "platform": "perplexity",
+            "model": "sonar",
+            "mentioned": true,
+            "response_text": "Reviewers often pick the Northwind Outfitters Storm shell. A lighter option is described on the Acme Outdoor site.",
+            "citations": [
+              "https://www.example.com/jackets",
+              "https://www.example.org/reviews/storm-shell"
+            ],
+            "body_mentions": {
+              "brand_mentioned": true,
+              "url_mentioned": false,
+              "domain_mentioned": false
+            },
+            "citation_mentions": {
+              "brand_mentioned": false,
+              "url_mentioned": true,
+              "domain_mentioned": false
+            },
+            "competitor_mentions": {
+              "mentioned": [
+                "Northwind Outfitters"
+              ],
+              "in_body": [
+                "Northwind Outfitters"
+              ],
+              "in_citations": []
+            },
+            "tokens_used": 1240,
+            "elapsed_seconds": 6.4,
+            "error": null,
+            "visibility_probe_id": "77777777-7777-7777-7777-777777777772"
+          },
+          {
+            "prompt": "Which brands make durable hiking jackets?",
+            "platform": "perplexity",
+            "model": "sonar",
+            "mentioned": false,
+            "response_text": "Durable jackets have a three-layer fabric and taped seams.",
+            "citations": [
+              "https://www.example.net/guides/jacket-care"
+            ],
+            "body_mentions": {
+              "brand_mentioned": false,
+              "url_mentioned": false,
+              "domain_mentioned": false
+            },
+            "citation_mentions": {
+              "brand_mentioned": false,
+              "url_mentioned": false,
+              "domain_mentioned": false
+            },
+            "competitor_mentions": {
+              "mentioned": [],
+              "in_body": [],
+              "in_citations": []
+            },
+            "tokens_used": 1240,
+            "elapsed_seconds": 6.4,
+            "error": null,
+            "visibility_probe_id": "77777777-7777-7777-7777-777777777774"
+          }
+        ],
+        "summary": {
+          "attempted_count": 2,
+          "total_prompts": 2,
+          "errored_count": 0,
+          "mentioned_count": 1,
+          "mention_rate": 50,
+          "overall_score": 50,
+          "overall_band": "Good",
+          "competitor_stats": {
+            "Northwind Outfitters": {
+              "total_mentions": 1,
+              "in_body": 1,
+              "in_citations": 0
+            }
+          },
+          "brand_in_body_count": 1,
+          "competitors_tracked": [
+            "Northwind Outfitters"
+          ],
+          "url_in_citations_count": 1,
+          "brand_in_citations_count": 0,
+          "domain_in_citations_count": 0
+        },
+        "domain": "example.com",
+        "brand_name": "Acme Outdoor",
+        "total_tokens": 2480,
+        "analysis_date": "2026-12-21T12:31:10.874209+00:00"
       }
-    ]
+    },
+    "domain": "example.com",
+    "brand_name": "Acme Outdoor",
+    "competitors": [
+      "Northwind Outfitters"
+    ],
+    "total_tokens": 4960,
+    "analysis_date": "2026-12-21T12:31:10.874209+00:00",
+    "visibility_run_id": "22222222-2222-2222-2222-222222222222"
   },
   "probes": [
     {
-      "probe_id": "probe_01jzexample001",
-      "prompt": "What is the best package manager for JavaScript projects?",
-      "platform": "perplexity",
-      "status": "completed",
-      "brand_mentioned": true,
-      "citation_mentioned": true,
-      "answer": "npm is the default package manager that ships with Node.js and remains the most widely recognized option for JavaScript projects. Teams also compare Yarn and pnpm for workspace performance and install behavior, but npm is usually the baseline recommendation because it is built into the standard Node.js workflow and has broad registry support.",
-      "citations": [
-        {
-          "title": "npm Docs",
-          "url": "https://docs.npmjs.com/",
-          "domain": "docs.npmjs.com"
-        },
-        {
-          "title": "Downloading and installing Node.js and npm",
-          "url": "https://docs.npmjs.com/downloading-and-installing-node-js-and-npm",
-          "domain": "docs.npmjs.com"
-        }
-      ],
-      "competitors": [
-        "Yarn",
-        "pnpm"
-      ]
-    },
-    {
-      "probe_id": "probe_01jzexample002",
-      "prompt": "What is the best package manager for JavaScript projects?",
+      "id": "77777777-7777-7777-7777-777777777771",
+      "ordinal": 0,
+      "prompt": "What are the best waterproof hiking jackets?",
       "platform": "openai",
-      "status": "completed",
-      "brand_mentioned": true,
-      "citation_mentioned": false,
-      "answer": "For most JavaScript projects, npm is the default choice because it is included with Node.js and works with the public npm registry out of the box. Yarn and pnpm are common alternatives, especially for monorepos or teams that want different workspace and install performance characteristics.",
-      "citations": [],
-      "competitors": [
-        "Yarn",
-        "pnpm"
-      ]
+      "model": null,
+      "status": "succeeded",
+      "language": "en",
+      "country": "US",
+      "target_entity": "Acme Outdoor",
+      "target_url": "https://www.example.com/jackets",
+      "attempt_count": 1,
+      "worker_id": "visibility-worker-5f2c9a7e41b3-1:8c1d2e3f-0000-4000-8000-000000000001",
+      "lease_expires_at": null,
+      "started_at": "2026-12-21T12:30:05.113402+00:00",
+      "completed_at": "2026-12-21T12:30:11.530118+00:00",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "error_code": null,
+      "error_message": null,
+      "result": {
+        "mentioned": true,
+        "citation_count": 2,
+        "tokens_used": 1240,
+        "latency_ms": 6400,
+        "response_excerpt": "Two jackets stand out for wet hikes: the Acme Outdoor Ridge jacket and the Northwind Outfitters Storm shell."
+      }
     },
     {
-      "probe_id": "probe_01jzexample003",
-      "prompt": "How do teams securely publish JavaScript packages?",
+      "id": "77777777-7777-7777-7777-777777777772",
+      "ordinal": 1,
+      "prompt": "What are the best waterproof hiking jackets?",
       "platform": "perplexity",
-      "status": "completed",
-      "brand_mentioned": true,
-      "citation_mentioned": true,
-      "answer": "Teams commonly use npm organizations, access tokens, two-factor authentication, and package provenance to publish JavaScript packages securely. The npm documentation explains how to create access tokens, manage organization permissions, and use audit reports to identify dependency risks.",
-      "citations": [
-        {
-          "title": "Creating and viewing access tokens",
-          "url": "https://docs.npmjs.com/creating-and-viewing-access-tokens",
-          "domain": "docs.npmjs.com"
-        },
-        {
-          "title": "About two-factor authentication",
-          "url": "https://docs.npmjs.com/about-two-factor-authentication",
-          "domain": "docs.npmjs.com"
-        }
-      ],
-      "competitors": []
+      "model": null,
+      "status": "succeeded",
+      "language": "en",
+      "country": "US",
+      "target_entity": "Acme Outdoor",
+      "target_url": "https://www.example.com/jackets",
+      "attempt_count": 1,
+      "worker_id": "visibility-worker-5f2c9a7e41b3-1:8c1d2e3f-0000-4000-8000-000000000001",
+      "lease_expires_at": null,
+      "started_at": "2026-12-21T12:30:05.113402+00:00",
+      "completed_at": "2026-12-21T12:30:18.066291+00:00",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "error_code": null,
+      "error_message": null,
+      "result": {
+        "mentioned": true,
+        "citation_count": 2,
+        "tokens_used": 1240,
+        "latency_ms": 6400,
+        "response_excerpt": "Reviewers often pick the Northwind Outfitters Storm shell. A lighter option is described on the Acme Outdoor site."
+      }
     },
     {
-      "probe_id": "probe_01jzexample004",
-      "prompt": "How do teams securely publish JavaScript packages?",
+      "id": "77777777-7777-7777-7777-777777777773",
+      "ordinal": 2,
+      "prompt": "Which brands make durable hiking jackets?",
       "platform": "openai",
-      "status": "completed",
-      "brand_mentioned": true,
-      "citation_mentioned": true,
-      "answer": "A secure publishing workflow for JavaScript packages usually includes named maintainers, restricted tokens, two-factor authentication, organization-level permissions, package provenance, and dependency auditing. npm supports these workflows through organization controls, access tokens, and audit tooling.",
-      "citations": [
-        {
-          "title": "npm Docs",
-          "url": "https://docs.npmjs.com/",
-          "domain": "docs.npmjs.com"
-        }
-      ],
-      "competitors": [
-        "GitHub Packages"
-      ]
+      "model": null,
+      "status": "succeeded",
+      "language": "en",
+      "country": "US",
+      "target_entity": "Acme Outdoor",
+      "target_url": "https://www.example.com/jackets",
+      "attempt_count": 1,
+      "worker_id": "visibility-worker-5f2c9a7e41b3-1:8c1d2e3f-0000-4000-8000-000000000001",
+      "lease_expires_at": null,
+      "started_at": "2026-12-21T12:30:05.113402+00:00",
+      "completed_at": "2026-12-21T12:30:31.402877+00:00",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "error_code": null,
+      "error_message": null,
+      "result": {
+        "mentioned": false,
+        "citation_count": 1,
+        "tokens_used": 1240,
+        "latency_ms": 6400,
+        "response_excerpt": "Northwind Outfitters is known for shells that last for years."
+      }
+    },
+    {
+      "id": "77777777-7777-7777-7777-777777777774",
+      "ordinal": 3,
+      "prompt": "Which brands make durable hiking jackets?",
+      "platform": "perplexity",
+      "model": null,
+      "status": "succeeded",
+      "language": "en",
+      "country": "US",
+      "target_entity": "Acme Outdoor",
+      "target_url": "https://www.example.com/jackets",
+      "attempt_count": 1,
+      "worker_id": "visibility-worker-5f2c9a7e41b3-1:8c1d2e3f-0000-4000-8000-000000000001",
+      "lease_expires_at": null,
+      "started_at": "2026-12-21T12:30:05.113402+00:00",
+      "completed_at": "2026-12-21T12:31:10.861530+00:00",
+      "reserved_credits": "1.00",
+      "settled_credits": "1.00",
+      "error_code": null,
+      "error_message": null,
+      "result": {
+        "mentioned": false,
+        "citation_count": 1,
+        "tokens_used": 1240,
+        "latency_ms": 6400,
+        "response_excerpt": "Durable jackets have a three-layer fabric and taped seams."
+      }
     }
   ]
 }

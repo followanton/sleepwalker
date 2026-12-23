@@ -12,8 +12,11 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import time
 from typing import Any, Callable, Dict, Optional, TypeVar
+
+from sleepwalker.redaction import provider_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +148,42 @@ COUNTRY_NAMES: Dict[str, str] = {
 }
 
 
+_LANGUAGE_CODE_RE = re.compile(r"[a-z]{2,3}(-[a-z0-9]{2,8}){0,2}")
+_COUNTRY_CODE_RE = re.compile(r"[A-Z]{2}")
+
+
+def known_language(language: Optional[str]) -> Optional[str]:
+    """The code for a language, such as "nl" or "pt-br", or None for anything else.
+
+    The names above are understood too, because agents often send them.
+    """
+    text = str(language or "").strip().lower().replace("_", "-")
+    if _LANGUAGE_CODE_RE.fullmatch(text):
+        return text
+    return next((code for code, name in LANGUAGE_NAMES.items() if name.lower() == text), None)
+
+
+def known_country(country: Optional[str]) -> Optional[str]:
+    """The two-letter code for a country code or name, or None for anything else."""
+    text = str(country or "").strip().upper()
+    if _COUNTRY_CODE_RE.fullmatch(text):
+        return text
+    return next((code for code, name in COUNTRY_NAMES.items() if name.upper() == text), None)
+
+
+def language_code(language: Optional[str]) -> str:
+    """The code for a language, or "en".
+
+    The language becomes part of paid prompts, so free text never passes.
+    """
+    return known_language(language) or "en"
+
+
+def country_code(country: Optional[str]) -> str:
+    """The two-letter code for a country, or "US"."""
+    return known_country(country) or "US"
+
+
 def build_i18n_system_prompt(
     language: Optional[str] = None,
     country: Optional[str] = None,
@@ -162,8 +201,8 @@ def build_i18n_system_prompt(
         System prompt string instructing the LLM on language and market context,
         or None if both are default (en/US) to avoid unnecessary prompting.
     """
-    lang = (language or "en").lower()
-    ctry = (country or "US").upper()
+    lang = language_code(language)
+    ctry = country_code(country)
 
     # Skip if default English/US: no special context needed
     if lang == "en" and ctry == "US":
@@ -200,8 +239,8 @@ def build_i18n_system_prompt_ci(
         System prompt string with explicit market + language separation,
         or None if both are default (en/US) to avoid unnecessary prompting.
     """
-    lang = (language or "en").lower()
-    ctry = (country or "US").upper()
+    lang = language_code(language)
+    ctry = country_code(country)
 
     # Skip if default English/US: no special context needed
     if lang == "en" and ctry == "US":
@@ -249,7 +288,7 @@ def build_i18n_language_only_prompt(
         System prompt string instructing the LLM to respond in the given language,
         or None if English (default) to avoid unnecessary prompting.
     """
-    lang = (language or "en").lower()
+    lang = language_code(language)
     if lang == "en":
         return None
 
@@ -262,6 +301,9 @@ def build_i18n_language_only_prompt(
 
 
 T = TypeVar("T")
+
+# An answer that could not be read is kept for debugging, up to this length.
+MAX_RAW_RESPONSE_CHARS = 2_000
 
 
 def parse_json_response(raw: str) -> Optional[Dict[str, Any]]:
@@ -389,23 +431,24 @@ def call_llm_with_retry(
             return fn()
         except Exception as exc:
             last_exc = exc
+            error = provider_error_text(exc)
 
             if not _is_retryable(exc):
-                logger.warning("%s call failed (non-retryable): %s", label, exc)
+                logger.warning("%s call failed (non-retryable): %s", label, error)
                 raise
 
             remaining = MAX_RETRIES - attempt
             if remaining <= 0:
                 logger.warning(
                     "%s call failed after %d attempts: %s",
-                    label, attempt + 1, exc,
+                    label, attempt + 1, error,
                 )
                 raise
 
             delay = _BASE_DELAY * (2 ** attempt) + random.uniform(0, 0.5)
             logger.warning(
                 "%s call failed (attempt %d/%d, retrying in %.1fs): %s",
-                label, attempt + 1, 1 + MAX_RETRIES, delay, exc,
+                label, attempt + 1, 1 + MAX_RETRIES, delay, error,
             )
             time.sleep(delay)
 

@@ -1,13 +1,13 @@
 ---
 title: List tests
-description: List saved AI Visibility and Content Intelligence tests for the authenticated account, with test-type and brand filters.
+description: List the saved tests of the account, newest first, with filters and cursor pagination.
 ---
 
-Lists saved AI Visibility and Content Intelligence tests owned by the authenticated user.
+Lists the saved tests of the account, newest first.
 
-Use it in dashboards, agents and integrations that need to find existing saved tests before reading their results.
-
-Only AI Visibility and Content Intelligence tests are included.
+Use it to find a test and its ID before you read, change or run it. The list
+leaves out the prompts and gives their number instead. [Get test](get.md) returns
+them.
 
 ## Endpoint
 
@@ -31,9 +31,10 @@ tests:read
 
 | Parameter | Type | Required | Description |
 |---|---|---:|---|
-| `limit` | integer | No | Number of tests to return. Clamped between 1 and 50. Defaults to 50. |
+| `limit` | integer | No | Number of tests to return. Clamped between 1 and 100. Defaults to 50. |
 | `test_type` | string | No | Filter to `ai_citations` or `content_intelligence`. |
-| `brand_name` | string | No | Exact brand-name filter after normalization. |
+| `brand_name` | string | No | Filter to tests of this brand. The whole name has to match, in any case. |
+| `starting_after` | string | No | ID of the last test of the previous page. Returns the tests after it. |
 
 ## Example request
 
@@ -77,26 +78,42 @@ console.log(data);
 {
   "tests": [
     {
-      "id": "11111111-...",
-      "name": "Homepage",
-      "brand_name": "Acme Outdoor",
+      "id": "11111111-1111-1111-1111-111111111111",
+      "name": "Hiking jackets",
+      "url": "https://www.example.com/jackets",
       "test_type": "ai_citations",
-      "url": "https://www.example.com",
-      "created_at": "2026-06-01T10:00:00Z",
-      "updated_at": "2026-06-04T09:00:00Z"
+      "schedule": "weekly",
+      "status": "completed",
+      "last_run": "2026-12-21T09:05:12.482113+00:00",
+      "brand_name": "Acme Outdoor",
+      "prompt_count": 2,
+      "platforms": ["openai", "perplexity"],
+      "models": {},
+      "competitors": ["Northwind Outfitters"],
+      "tags": [],
+      "language": "en",
+      "country": "US",
+      "alert_threshold": 20,
+      "notify": true,
+      "created_at": "2026-12-21T09:00:00+00:00",
+      "updated_at": "2026-12-21T09:05:12.482113+00:00",
+      "ai_platforms": "openai,perplexity"
     }
   ],
-  "excluded_test_types": ["technical_monitoring"]
+  "has_more": false,
+  "next_starting_after": null
 }
 ```
 
-The test objects can include more fields, depending on the test type. Treat unknown fields as additive.
+[Get test](get.md#response-fields) describes the fields of a test. When
+`has_more` is `true`, send `next_starting_after` as `starting_after` to read the
+next page. See [Pagination](../../reference/pagination.md).
 
 ## Errors
 
 | Status | Meaning |
 |---|---|
-| `400` | Unsupported `test_type`. |
+| `400` | Unsupported `test_type`, or `starting_after` does not match a test of the account. |
 | `401` | Missing or invalid API key. |
 | `403` | API key is missing `tests:read`. |
 | `422` | `limit` has the wrong type. |

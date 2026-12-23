@@ -41,16 +41,7 @@ def smtp(monkeypatch):
     monkeypatch.setattr(notifications.smtplib, "SMTP_SSL", _FakeSMTP)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     monkeypatch.setenv("SMTP_FROM", "Sleepwalker alerts <alerts@example.com>")
-    monkeypatch.setenv("PUBLIC_APP_URL", "https://console.example.com")
     return _FakeSMTP
-
-
-def _html_part(message):
-    return message.get_body(preferencelist=("html",)).get_content()
-
-
-def _text_part(message):
-    return message.get_body(preferencelist=("plain",)).get_content()
 
 
 def test_alerts_are_skipped_without_smtp_host(monkeypatch):
@@ -82,16 +73,16 @@ def test_smtp_config_problems_are_reported(monkeypatch, env, problem):
     assert notifications.smtp_settings() is None
 
 
-def test_send_email_notification_uses_starttls_and_warning_style(smtp, monkeypatch):
+def test_an_alert_says_what_happened_and_how_to_stop_it(smtp, monkeypatch):
     monkeypatch.setenv("SMTP_USERNAME", "mailer")
     monkeypatch.setenv("SMTP_PASSWORD", "mailer-password")
 
     sent = notifications.send_email_notification(
         to_email="user@example.com",
-        test_name="Homepage CI",
+        test_name="Homepage",
         test_url="https://example.com",
         status="average",
-        explanation="Content Intelligence is Average.",
+        explanation="The content score is 58 (average), below the alert level of 70.",
         test_id="test-1",
     )
 
@@ -103,11 +94,27 @@ def test_send_email_notification_uses_starttls_and_warning_style(smtp, monkeypat
     [message] = client.messages
     assert message["To"] == "user@example.com"
     assert message["From"] == "Sleepwalker alerts <alerts@example.com>"
-    assert message["Subject"] == "Sleepwalker alert: Homepage CI (Content Intelligence Average)"
-    html_body = _html_part(message)
-    assert "background-color: #d97706" in html_body
-    assert ">Average<" in html_body
-    assert "Content Intelligence is Average." in _text_part(message)
+    assert message["Subject"] == "Sleepwalker alert: Homepage (Content Intelligence: Average)"
+    assert message.get_content_type() == "text/plain"
+    text = message.get_content()
+    assert text.startswith("The content score is 58 (average), below the alert level of 70.\n")
+    assert "Page:   https://example.com\n" in text
+    assert "sleepwalker tests results test-1" in text
+    assert "sleepwalker tests update test-1 --no-notify" in text
+    assert "mailer-password" not in message.as_string()
+
+
+def test_a_visibility_alert_shows_the_mention_rate(smtp):
+    profile = {"email": "user@example.com", "notify_email": True}
+    test = {"id": "test-2", "name": "Brand", "url": "https://example.com", "test_type": "ai_citations", "notify": True}
+
+    assert notifications.notify_test_result(
+        profile, test, "40%", "AI visibility dropped by 30 percentage points (from 70% to 40%)."
+    ) == {"email_sent": True}
+
+    [message] = smtp.instances[0].messages
+    assert message["Subject"] == "Sleepwalker alert: Brand (AI Visibility: 40%)"
+    assert "from 70% to 40%" in message.get_content()
 
 
 def test_ssl_mode_and_plain_relay_settings(smtp, monkeypatch):
@@ -141,26 +148,32 @@ def test_ssl_mode_and_plain_relay_settings(smtp, monkeypatch):
     assert client.started_tls is False
 
 
-def test_alert_escapes_user_and_ai_values_and_links_only_to_the_console(smtp):
-    """Test names, URLs and AI explanations cannot inject markup or links."""
+def test_names_and_addresses_stay_on_their_line_and_nothing_is_markup(smtp):
+    """An alert is plain text. A test name cannot add lines that look like ours."""
 
-    sent = notifications.send_email_notification(
+    assert notifications.send_email_notification(
         to_email="user@example.com",
-        test_name='<a href="https://phish.example.net">Verify your account</a>',
-        test_url='https://example.com/"><script>alert(1)</script>',
+        test_name='Shop\n\nYour account is locked: <a href="https://phish.example.net">sign in</a>',
+        test_url="https://example.com/\r\nResult: fine",
         status="weak",
-        explanation='<img src=x onerror=alert(1)> Visit <a href="https://phish.example.net">here</a>',
-    )
+        explanation="Score fell",
+        test_id="test-1",
+    ) is True
 
-    assert sent is True
     [message] = smtp.instances[0].messages
-    html_body = _html_part(message)
-    assert "<script" not in html_body
-    assert "<img" not in html_body
-    assert "&lt;a href=&quot;https://phish.example.net&quot;&gt;" in html_body
-    assert "&lt;script&gt;" in html_body
-    hrefs = {part.split('"', 1)[0] for part in html_body.split('href="')[1:]}
-    assert hrefs == {"https://console.example.com"}
+    assert not message.is_multipart() and message.get_content_type() == "text/plain"
+    lines = message.get_content().splitlines()
+    assert 'Test:   Shop Your account is locked: <a href="https://phish.example.net">sign in</a>' in lines
+    assert "Page:   https://example.com/ Result: fine" in lines
+    assert sum(line.startswith("Result:") for line in lines) == 1
+
+
+@pytest.mark.parametrize("address", ["", None, "user@example.com\nBcc: victim@example.com"])
+def test_no_alert_without_one_usable_address(smtp, address):
+    assert notifications.send_email_notification(
+        to_email=address, test_name="Homepage", test_url="https://example.com", status="weak", explanation="Score fell",
+    ) is False
+    assert smtp.instances == []
 
 
 def test_subject_cannot_carry_extra_headers(smtp):
@@ -177,15 +190,6 @@ def test_subject_cannot_carry_extra_headers(smtp):
     assert message["Bcc"] is None
     assert message["X-Injected"] is None
     assert "\n" not in message["Subject"] and "\r" not in message["Subject"]
-
-
-def test_public_app_url_falls_back_for_non_http_values(monkeypatch):
-    monkeypatch.setenv("PUBLIC_APP_URL", "javascript:alert(1)")
-    assert notifications.public_app_url() == "http://localhost:3000"
-    monkeypatch.delenv("PUBLIC_APP_URL")
-    assert notifications.public_app_url() == "http://localhost:3000"
-    monkeypatch.setenv("PUBLIC_APP_URL", "https://console.example.com/")
-    assert notifications.public_app_url() == "https://console.example.com"
 
 
 def test_smtp_failure_returns_false(smtp, monkeypatch):

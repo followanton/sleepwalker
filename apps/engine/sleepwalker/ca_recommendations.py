@@ -17,6 +17,9 @@ from typing import Any, Dict, List, Optional
 
 from sleepwalker.ca_labels import sanitize_short_label
 from sleepwalker.ca_utils import call_llm_with_retry, parse_json_response, build_i18n_language_only_prompt
+from sleepwalker.env_settings import env_int, env_text
+from sleepwalker.provider_clients import openai_client
+from sleepwalker.redaction import provider_error_text
 
 logger = logging.getLogger(__name__)
 
@@ -27,11 +30,11 @@ MAX_TOKENS = 1000
 def _get_model() -> str:
     # Shares OPENAI_SCORING_MODEL with ca_scoring. gpt-5.4-mini is a
     # reasoning model and requires `max_completion_tokens` (not `max_tokens`).
-    return os.getenv("OPENAI_SCORING_MODEL", "gpt-5.4-mini")
+    return env_text("OPENAI_SCORING_MODEL", "gpt-5.4-mini")
 
 
 def _get_timeout() -> int:
-    return int(os.getenv("OPENAI_SCORING_TIMEOUT_SECONDS", "45"))
+    return env_int("OPENAI_SCORING_TIMEOUT_SECONDS", 45)
 
 
 _SYSTEM_PROMPT = """\
@@ -171,12 +174,11 @@ def synthesize_recommendation_items(
 Synthesize exactly 3 recommendations."""
 
     try:
-        from openai import OpenAI
+        client = openai_client(api_key, _get_timeout())
     except ImportError:
         logger.warning("openai not installed, returning original recommendations")
         return _fallback_recommendation_items(scores)
 
-    client = OpenAI(api_key=api_key, timeout=_get_timeout())
     model = _get_model()
 
     logger.info("Synthesizing recommendations (url=%s, model=%s)", url, model)
@@ -196,7 +198,7 @@ Synthesize exactly 3 recommendations."""
             label="Recommendation synthesis",
         )
     except Exception as exc:
-        logger.exception("Recommendation synthesis failed: %s", exc)
+        logger.error("Recommendation synthesis failed: %s", provider_error_text(exc))
         return _fallback_recommendation_items(scores)
 
     elapsed = round(time.monotonic() - t0, 2)

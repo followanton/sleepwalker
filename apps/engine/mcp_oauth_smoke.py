@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Smoke-test a running Sleepwalker MCP server's OAuth readiness without credentials.
+"""Smoke-test the OAuth side of a running Sleepwalker MCP server.
 
 Usage:
     MCP_OAUTH_SMOKE_BASE_URL=http://localhost:8002 python mcp_oauth_smoke.py
 
-This checks public metadata, CORS preflight, the unauthenticated /mcp challenge,
-and (when MCP_OAUTH_SMOKE_REDIRECT_URI is set to one of the server's
-MCP_OAUTH_REDIRECT_URIS) the authorize-page shape. It does not perform a user
-login or exchange an authorization code.
+Without credentials this checks public metadata, CORS preflight and the
+unauthenticated /mcp challenge, and (when MCP_OAUTH_SMOKE_REDIRECT_URI is set to
+one of the server's MCP_OAUTH_REDIRECT_URIS) the approval page.
+
+With MCP_OAUTH_SMOKE_TOKEN set to an MCP token of that server too, it goes on the
+way an app does: it approves itself with the token, exchanges the code and lists
+the tools with the token it was given. Set MCP_OAUTH_SMOKE_CLIENT_SECRET as well,
+unless the server has MCP_OAUTH_ALLOW_PUBLIC_CLIENT=true. This leaves one more
+token on the server; the last line says how to find and revoke it. Tokens are
+never printed, and no redirect is followed.
 
 By default it expects the server defaults: action tools visible at the MCP root
 and OAuth advertising the action scopes needed to call them. For a server with
@@ -17,14 +23,17 @@ MCP_OAUTH_SMOKE_EXPECT_WRITE_SCOPES=false.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
+import secrets
 import sys
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 READ_ONLY_EXPECTED_TOOLS = {
@@ -37,6 +46,9 @@ READ_ONLY_EXPECTED_TOOLS = {
     "get_sleepwalker_consistent_recommendations",
 }
 WRITE_TOOL_NAMES = {
+    "create_sleepwalker_test",
+    "update_sleepwalker_test",
+    "delete_sleepwalker_test",
     "cancel_sleepwalker_visibility_run",
     "create_sleepwalker_visibility_run",
     "list_sleepwalker_visibility_runs",
@@ -64,8 +76,8 @@ EXPECT_WRITE_SCOPES = (os.environ.get("MCP_OAUTH_SMOKE_EXPECT_WRITE_SCOPES") or 
 }
 EXPECTED_TOOLS = set(READ_ONLY_EXPECTED_TOOLS)
 EXPECTED_SCOPES = {"tests:read", "runs:read"}
-LEGACY_WRITE_SCOPES = {"runs:write"}
 ACTION_SCOPES = {
+    "tests:write",
     "pages:content:serialize",
     "visibility:prompts:suggest",
     "visibility:runs:create",
@@ -73,12 +85,11 @@ ACTION_SCOPES = {
     "content_intelligence:content:score",
     "content_intelligence:runs:create",
 }
-WRITE_SCOPES = ACTION_SCOPES | LEGACY_WRITE_SCOPES
 if EXPECT_WRITE_TOOLS:
     EXPECTED_TOOLS.update(WRITE_TOOL_NAMES)
 if EXPECT_WRITE_SCOPES:
     EXPECTED_SCOPES.update(ACTION_SCOPES)
-DEFAULT_CODE_CHALLENGE = "KxmIAJqEorYQO156PWswKSFRQ_A47d7s8U9AZzD77kU"
+MCP_TOKEN_PREFIX = "sw_mcp_live_"
 
 
 @dataclass(frozen=True)
@@ -88,6 +99,16 @@ class HttpResult:
     body: bytes
 
 
+class _NoRedirects(HTTPRedirectHandler):
+    """The approval answers with a redirect to the app: read it, never follow it."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+_opener = build_opener(_NoRedirects())
+
+
 def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
 
@@ -95,12 +116,17 @@ def _env(name: str, default: str = "") -> str:
 def _request(url: str, *, method: str = "GET", headers: dict[str, str] | None = None, data: bytes | None = None) -> HttpResult:
     request = Request(url, data=data, headers=headers or {}, method=method)
     try:
-        with urlopen(request, timeout=20) as response:
+        with _opener.open(request, timeout=20) as response:
             return HttpResult(response.status, dict(response.headers.items()), response.read())
     except HTTPError as exc:
         return HttpResult(exc.code, dict(exc.headers.items()), exc.read())
     except URLError as exc:
         raise RuntimeError(f"request failed: {url}: {exc}") from exc
+
+
+def _post_form(url: str, fields: dict[str, str]) -> HttpResult:
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    return _request(url, method="POST", headers=headers, data=urlencode(fields).encode("ascii"))
 
 
 def _json(result: HttpResult, label: str) -> dict[str, Any]:
@@ -135,21 +161,66 @@ def _assert_exact_scopes(actual: set[str], label: str) -> None:
     )
 
 
-def _authorize_url(base_url: str, resource_url: str, redirect_uri: str, client_id: str) -> str:
-    requested_scopes = " ".join(sorted(EXPECTED_SCOPES))
-    query = urlencode(
-        {
-            "response_type": "code",
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
-            "resource": resource_url,
-            "scope": requested_scopes,
-            "state": "oauth-smoke",
-            "code_challenge": DEFAULT_CODE_CHALLENGE,
-            "code_challenge_method": "S256",
-        }
+def _authorize_params(resource_url: str, redirect_uri: str, client_id: str, verifier: str) -> dict[str, str]:
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii")
+    return {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "resource": resource_url,
+        "scope": " ".join(sorted(EXPECTED_SCOPES)),
+        "state": "oauth-smoke",
+        "code_challenge": challenge.rstrip("="),
+        "code_challenge_method": "S256",
+    }
+
+
+def _connect_as_an_app(base_url: str, params: dict[str, str], verifier: str, token: str) -> str:
+    """Approve this script with token and use the token it gets. Returns how the new token starts."""
+
+    authorize_url = f"{base_url}/oauth/authorize"
+    unknown = MCP_TOKEN_PREFIX + secrets.token_urlsafe(32)
+    _assert(_post_form(authorize_url, {**params, "mcp_token": unknown}).status == 401, "an unknown token was not refused")
+    approved = _post_form(authorize_url, {**params, "mcp_token": token})
+    _assert(approved.status == 302, f"the approval page refused the token (HTTP {approved.status})")
+    answer = parse_qs(urlsplit(_header(approved, "location")).query)
+    _assert(answer.get("state") == [params["state"]] and bool(answer.get("code")), "approval did not return a code")
+
+    exchange = {
+        "grant_type": "authorization_code",
+        "code": answer["code"][0],
+        "redirect_uri": params["redirect_uri"],
+        "resource": params["resource"],
+        "client_id": params["client_id"],
+        "code_verifier": verifier,
+    }
+    client_secret = _env("MCP_OAUTH_SMOKE_CLIENT_SECRET")
+    if client_secret:
+        exchange["client_secret"] = client_secret
+    result = _post_form(f"{base_url}/oauth/token", exchange)
+    _assert(result.status == 200, f"the code exchange failed (HTTP {result.status})")
+    issued = str(_json(result, "token response").get("access_token") or "")
+    _assert(issued.startswith(MCP_TOKEN_PREFIX) and issued != token, "the exchange did not return a new token")
+    _assert(_post_form(f"{base_url}/oauth/token", exchange).status == 400, "a code could be used twice")
+    renewed = _post_form(authorize_url, {**params, "mcp_token": issued})
+    _assert(renewed.status == 403, "an app could approve itself again with its own token")
+
+    listed = _request(
+        params["resource"],
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {issued}",
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        },
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode("ascii"),
     )
-    return f"{base_url}/oauth/authorize?{query}"
+    body = listed.body.decode("utf-8", errors="replace")
+    _assert(
+        listed.status == 200 and all(f'"{name}"' in body for name in EXPECTED_TOOLS),
+        f"the new token cannot list the tools (HTTP {listed.status})",
+    )
+    return issued[: len(MCP_TOKEN_PREFIX) + 8]
 
 
 def main() -> int:
@@ -166,7 +237,6 @@ def main() -> int:
     root = _json(_request(f"{base_url}/"), "root")
     tools = set(root.get("tools") or [])
     _assert(tools == EXPECTED_TOOLS, f"unexpected tool surface: missing={sorted(EXPECTED_TOOLS - tools)} extra={sorted(tools - EXPECTED_TOOLS)}")
-    _assert(root.get("excluded_test_types") == ["technical_monitoring"], "technical_monitoring exclusion is missing")
 
     auth_metadata = _json(_request(f"{base_url}/.well-known/oauth-authorization-server"), "authorization metadata")
     auth_scopes = set(auth_metadata.get("scopes_supported") or [])
@@ -176,11 +246,8 @@ def main() -> int:
     _assert("authorization_code" in set(auth_metadata.get("grant_types_supported") or []), "authorization_code grant missing")
     _assert("S256" in set(auth_metadata.get("code_challenge_methods_supported") or []), "S256 PKCE support missing")
     _assert_exact_scopes(auth_scopes, "authorization metadata")
-    if EXPECT_WRITE_SCOPES:
-        unexpected_legacy_scopes = auth_scopes & LEGACY_WRITE_SCOPES
-        _assert(not unexpected_legacy_scopes, f"legacy write scopes should not be advertised in OAuth metadata: {sorted(unexpected_legacy_scopes)}")
     if not EXPECT_WRITE_SCOPES:
-        unexpected_write_scopes = auth_scopes & WRITE_SCOPES
+        unexpected_write_scopes = auth_scopes & ACTION_SCOPES
         _assert(not unexpected_write_scopes, f"write scopes should not be advertised in OAuth metadata: {sorted(unexpected_write_scopes)}")
     if expect_cimd:
         _assert(auth_metadata.get("client_id_metadata_document_supported") is True, "CIMD support is not advertised")
@@ -192,14 +259,8 @@ def main() -> int:
     _assert(resource_metadata.get("authorization_servers") == [base_url], "authorization server mismatch")
     _assert(resource_metadata.get("resource_name") == "Sleepwalker", "resource_name should be Sleepwalker")
     _assert_exact_scopes(resource_scopes, "protected resource metadata")
-    if EXPECT_WRITE_SCOPES:
-        unexpected_resource_legacy_scopes = resource_scopes & LEGACY_WRITE_SCOPES
-        _assert(
-            not unexpected_resource_legacy_scopes,
-            f"legacy write scopes should not be advertised in protected resource metadata: {sorted(unexpected_resource_legacy_scopes)}",
-        )
     if not EXPECT_WRITE_SCOPES:
-        unexpected_resource_write_scopes = resource_scopes & WRITE_SCOPES
+        unexpected_resource_write_scopes = resource_scopes & ACTION_SCOPES
         _assert(
             not unexpected_resource_write_scopes,
             f"write scopes should not be advertised in protected resource metadata: {sorted(unexpected_resource_write_scopes)}",
@@ -236,22 +297,35 @@ def main() -> int:
         print(f"PASS: OAuth metadata, CORS and challenge are ready at {base_url}")
         return 0
 
-    authorize = _request(_authorize_url(base_url, resource_url, redirect_uri, client_id))
+    verifier = secrets.token_urlsafe(48)
+    params = _authorize_params(resource_url, redirect_uri, client_id, verifier)
+    authorize = _request(f"{base_url}/oauth/authorize?{urlencode(params)}")
     authorize_html = authorize.body.decode("utf-8", errors="replace")
-    _assert(authorize.status == 200, "authorize page did not return 200")
-    _assert("<title>Connect Sleepwalker</title>" in authorize_html, "authorize page title missing")
-    _assert("frame-ancestors 'none'" in _header(authorize, "content-security-policy"), "authorize page can be framed")
+    _assert(authorize.status == 200, "approval page did not return 200")
+    _assert("<title>Connect Sleepwalker</title>" in authorize_html, "approval page title missing")
+    _assert("frame-ancestors 'none'" in _header(authorize, "content-security-policy"), "approval page can be framed")
+    _assert('name="mcp_token"' in authorize_html, "the approval page does not ask for an MCP token")
     if EXPECT_WRITE_SCOPES:
-        _assert("requesting access to your Sleepwalker workspace" in authorize_html, "action authorization copy missing")
+        _assert("requesting access to this Sleepwalker server" in authorize_html, "action authorization copy missing")
         _assert("Run page analysis, prompt suggestions, AI Visibility, and Content Intelligence actions." in authorize_html, "action scope explanation missing")
-        _assert("Use your credit balance when actions run." in authorize_html, "credit usage explanation missing")
+        _assert("Create, change and delete saved tests, also ones that run on a schedule." in authorize_html, "saved test scope explanation missing")
+        _assert("Use credits and your AI provider keys when actions run." in authorize_html, "credit usage explanation missing")
         _assert("This connection cannot create runs" not in authorize_html, "read-only limitation is shown for action scopes")
     else:
-        _assert("requesting read-only access to your Sleepwalker workspace" in authorize_html, "read-only authorization copy missing")
-        _assert("This connection cannot create runs, spend credits, or change account settings." in authorize_html, "read-only limitation copy missing")
-    _assert("Paste a Sleepwalker MCP token" not in authorize_html, "legacy token-paste UI is visible")
+        _assert("requesting read-only access to this Sleepwalker server" in authorize_html, "read-only authorization copy missing")
+        _assert("This connection cannot create runs, spend credits, or change saved tests." in authorize_html, "read-only limitation copy missing")
 
-    print(f"PASS: OAuth metadata, CORS, challenge, and authorize page are ready at {base_url}")
+    token = _env("MCP_OAUTH_SMOKE_TOKEN")
+    if not token:
+        print("SKIP: approval and code exchange (set MCP_OAUTH_SMOKE_TOKEN to an MCP token to include them)")
+        print(f"PASS: OAuth metadata, CORS, challenge, and approval page are ready at {base_url}")
+        return 0
+
+    starts_with = _connect_as_an_app(base_url, params, verifier, token)
+    print(f"PASS: OAuth metadata, CORS, challenge, approval, and code exchange work at {base_url}")
+    print(f"This check left a token on the server that starts with {starts_with}. Find its id and revoke it:")
+    print("  python manage.py tokens list")
+    print("  python manage.py tokens revoke <id>")
     return 0
 
 

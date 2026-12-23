@@ -1,23 +1,13 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { createSavedTest } from './helpers.mjs';
+import { createSavedTest, createUser, reserveOneOff } from './helpers.mjs';
 
-export async function testCreditRecovery(client, pg, user, other) {
-  const grant = randomUUID();
+export async function testCreditRecovery(client, pg) {
+  const user = await createUser(client), other = await createUser(client), grant = randomUUID();
   await client.query(`INSERT INTO credit_grants(id,user_id,source,credit_units,remaining_credit_units)
-    VALUES ($1,$2,'system',100,100)`, [grant, user]);
+    VALUES ($1,$2,'admin',100,100)`, [grant, user]);
   const balance = async () => Number((await client.query('SELECT remaining_credit_units FROM credit_grants WHERE id=$1', [grant])).rows[0].remaining_credit_units);
-  const reserve = async (amount = 9) => {
-    const id = randomUUID();
-    const action = { id, user_id: user, allowed: true, estimated_credits: amount,
-      action_name: 'test.synthetic', actor_type: 'api_key', actor_id: 'synthetic', source: 'api',
-      resource_type: 'one_off_action', resource_id: id };
-    const usage = { id: randomUUID(), user_id: user, action_decision_id: id,
-      resource_type: 'one_off_action', resource_id: id, event_type: 'reservation', status: 'reserved',
-      credit_units: amount, action_name: action.action_name, source: 'api', actor_type: 'api_key' };
-    await client.query('SELECT reserve_one_off_action_credits($1,$2)', [action, usage]);
-    return id;
-  };
+  const reserve = (amount = 9) => reserveOneOff(client, user, amount);
   const record = (id, amount) => client.query(`SELECT record_credit_settlement('one_off_action',$1,$2,$3)`,
     [id, amount > 0 ? 'completed' : 'released', amount]);
   const apply = (connection, id) => connection.query(`SELECT apply_credit_settlement('one_off_action',$1) AS result`, [id]);
@@ -74,25 +64,5 @@ export async function testCreditRecovery(client, pg, user, other) {
   assert.equal((await client.query('SELECT count(*) FROM credit_settlement_jobs WHERE resource_id=$1', [action])).rows[0].count, '1');
   await client.query('SELECT reconcile_credit_settlements(20)');
   assert.equal((await client.query(`SELECT ca_result #>> '{mcp,billing,status}' AS status FROM runs WHERE id=$1`, [run])).rows[0].status, 'settled');
-
-  for (const role of ['anon', 'authenticated']) {
-    await client.query(`SET ROLE ${role}`);
-    for (const statement of [
-      `SELECT * FROM credit_settlement_jobs`,
-      `SELECT record_credit_settlement('one_off_action','${id}','released',0)`,
-      `SELECT apply_credit_settlement('one_off_action','${id}')`,
-      `SELECT reconcile_credit_settlements(20)`,
-      `SELECT complete_owned_content_run('runs','${run}','new-claim','{}')`,
-      `SELECT expire_exhausted_visibility_probes(20,3,NULL)`,
-    ]) await assert.rejects(client.query(statement), /permission denied/);
-    await client.query('RESET ROLE');
-  }
-  const security = (await client.query(`SELECT bool_and(NOT p.prosecdef) AS invoker_only,
-      bool_and(has_function_privilege('service_role',p.oid,'EXECUTE')) AS service_access
-    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    WHERE n.nspname='public' AND p.proname IN ('get_usage_credit_summary','record_credit_settlement',
-      'apply_credit_settlement','reconcile_credit_settlements','complete_owned_content_run','expire_exhausted_visibility_probes')`)).rows[0];
-  assert.deepEqual(security, { invoker_only: true, service_access: true });
-  assert.equal((await client.query(`SELECT relrowsecurity FROM pg_class WHERE oid='public.credit_settlement_jobs'::regclass`)).rows[0].relrowsecurity, true);
   console.log('PASS: settlement concurrency, immutable outcomes, rollback/retry, atomic completion, stale-worker and cross-account rejection');
 }

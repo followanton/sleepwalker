@@ -1,7 +1,11 @@
 """Request limits, audit hygiene and self-hosting behavior of the engine API."""
 
+import json
 import logging
 import os
+import re
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,9 +16,11 @@ from fastapi.testclient import TestClient
 
 import api_security
 import engine_service
+from api_security import SUPPORTED_API_SCOPES, generate_api_key, hash_api_key
 from tests.test_engine_service import (
-    _FakeSupabaseClient,
+    _FakeDatabase,
     _VisibilityFakeClient,
+    _as_user,
     _normalize_public_test_url,
 )
 
@@ -31,7 +37,7 @@ def _api_key_db(raw_key, **key_overrides):
         "id": KEY_ID,
         "user_id": USER_ID,
         "name": "Automation",
-        "key_hash": engine_service.hash_api_key(raw_key),
+        "key_hash": hash_api_key(raw_key),
         "scopes": ["tests:read", "runs:read"],
         "status": "active",
         "revoked_at": None,
@@ -47,27 +53,22 @@ def _api_key_db(raw_key, **key_overrides):
         "status": "active",
         "created_at": "2026-06-07T10:00:00+00:00",
     }
-    return _FakeSupabaseClient([test_row], profiles=[PROFILE], api_keys=[key_row])
+    return _FakeDatabase([test_row], profiles=[PROFILE], api_keys=[key_row])
 
 
 def _signed_in(monkeypatch):
-    monkeypatch.setattr(engine_service, "SUPABASE_URL", "https://auth.example.test")
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": USER_ID, "email": "user@example.com", "role": "authenticated"},
-    )
-    return {"Authorization": "Bearer signed-in-user"}
+    _as_user(monkeypatch, USER_ID)
+    return {"Authorization": "Bearer any-key"}
 
 
 # --- H2: audit rows ---------------------------------------------------------
 
 
 def test_unknown_api_keys_leave_no_audit_rows(monkeypatch):
-    db = _api_key_db(engine_service.generate_api_key())
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: db)
+    db = _api_key_db(generate_api_key())
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
     client = TestClient(engine_service.app)
-    unknown = {"Authorization": f"Bearer {engine_service.generate_api_key()}"}
+    unknown = {"Authorization": f"Bearer {generate_api_key()}"}
 
     for path in ["/v1/tests", f"/v1/tests/{TEST_ID}", "/v1/tests/" + "x" * 3000, "/v1/usage"]:
         assert client.get(path, headers=unknown).status_code == 401
@@ -81,9 +82,9 @@ def test_unknown_api_keys_leave_no_audit_rows(monkeypatch):
     ({"scopes": ["runs:read"]}, 403),
 ])
 def test_known_but_unusable_keys_are_audited_with_the_route_template(monkeypatch, overrides, status):
-    raw_key = engine_service.generate_api_key()
+    raw_key = generate_api_key()
     db = _api_key_db(raw_key, **overrides)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
 
     response = TestClient(engine_service.app).get(
         f"/v1/tests/{TEST_ID}", headers={"Authorization": f"Bearer {raw_key}"}
@@ -95,10 +96,62 @@ def test_known_but_unusable_keys_are_audited_with_the_route_template(monkeypatch
     assert row["endpoint"] == "/v1/tests/{test_id}"
 
 
+def test_a_key_that_keeps_being_refused_writes_one_audit_row_a_minute(monkeypatch):
+    raw_key = generate_api_key()
+    db = _api_key_db(raw_key, scopes=["tests:read"])
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
+    monkeypatch.setattr(api_security, "_rejection_audited_at", {})
+    client = TestClient(engine_service.app)
+    headers = {"Authorization": f"Bearer {raw_key}"}
+
+    def refused(times):
+        for _ in range(times):
+            assert client.delete(f"/v1/tests/{TEST_ID}", headers=headers).status_code == 403
+        return len([row for row in db.api_audit_events if not row["success"]])
+
+    assert refused(5) == 1
+    # Another reason is worth another row.
+    db.api_keys[0].update(status="revoked", revoked_at="2026-01-01T00:00:00+00:00")
+    assert refused(5) == 2
+    for key in api_security._rejection_audited_at:
+        api_security._rejection_audited_at[key] -= 61
+    assert refused(5) == 3
+
+
+def test_a_suspended_account_can_use_no_route_with_its_key(monkeypatch):
+    raw_key = generate_api_key()
+    db = _api_key_db(raw_key, scopes=list(SUPPORTED_API_SCOPES))
+    db.profiles[USER_ID]["suspended_at"] = "2026-01-01T00:00:00+00:00"
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
+    # The shape of the request must not hide the answer.
+    monkeypatch.setattr(engine_service, "API_KEY_RATE_LIMIT_PER_HOUR", 0)
+    client = TestClient(engine_service.app)
+    routes = [
+        (method, re.sub(r"\{[a-z_]+\}", TEST_ID, route.path))
+        for route in engine_service.app.routes
+        if route.path.startswith("/v1/") and "/internal/" not in route.path and route.path != "/v1/scheduler/tick"
+        for method in route.methods
+    ]
+    assert len(routes) >= 20
+
+    def body(path):
+        if "/tests" in path:
+            return {"name": "x", "url": "https://example.com", "test_type": "content_intelligence"}
+        return {"url": "https://example.com", "target_entity": "Example", "brand_name": "Example"}
+
+    for method, path in routes:
+        params = {"url": "https://example.com"} if method == "GET" else None
+        answer = client.request(
+            method, path, params=params, json=None if method in ("GET", "DELETE") else body(path),
+            headers={"Authorization": f"Bearer {raw_key}"},
+        )
+        assert (answer.status_code, answer.json()["detail"]) == (403, "Account suspended"), (method, path)
+
+
 def test_audit_rows_store_route_templates_not_raw_paths(monkeypatch):
-    raw_key = engine_service.generate_api_key()
+    raw_key = generate_api_key()
     db = _api_key_db(raw_key)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
 
     response = TestClient(engine_service.app).get(
         f"/v1/tests/{TEST_ID}", headers={"Authorization": f"Bearer {raw_key}"}
@@ -178,15 +231,16 @@ def test_security_events_ignore_forwarded_for_and_cap_sizes():
     ("get", "/v1/visibility/runs/not-a-uuid"),
     ("post", "/v1/visibility/runs/not-a-uuid/cancel"),
     ("get", "/v1/content-intelligence/runs/not-a-uuid"),
-    ("post", "/v1/api/keys/not-a-uuid/revoke"),
-    ("post", "/v1/mcp/tokens/not-a-uuid/revoke"),
+    ("patch", "/v1/tests/not-a-uuid"),
+    ("delete", "/v1/tests/not-a-uuid"),
     ("get", "/v1/tests/" + "a" * 500),
 ])
 def test_public_routes_refuse_non_uuid_ids_before_storage(monkeypatch, method, path):
     headers = _signed_in(monkeypatch)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: pytest.fail("storage must not be reached"))
+    monkeypatch.setattr(engine_service, "get_database", lambda: pytest.fail("storage must not be reached"))
 
-    response = getattr(TestClient(engine_service.app), method)(path, headers=headers)
+    body = {"json": {"name": "New name"}} if method == "patch" else {}
+    response = getattr(TestClient(engine_service.app), method)(path, headers=headers, **body)
 
     assert response.status_code == 404
 
@@ -200,7 +254,7 @@ def test_public_routes_refuse_non_uuid_ids_before_storage(monkeypatch, method, p
     "/v1/internal/mcp/runs/not-a-uuid/prompt-response",
 ])
 def test_internal_mcp_routes_refuse_non_uuid_ids_before_storage(monkeypatch, path):
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: pytest.fail("storage must not be reached"))
+    monkeypatch.setattr(engine_service, "get_database", lambda: pytest.fail("storage must not be reached"))
 
     response = TestClient(engine_service.app).post(path, json={"user_id": USER_ID}, headers=INTERNAL)
 
@@ -211,7 +265,7 @@ def test_internal_mcp_routes_refuse_non_uuid_ids_before_storage(monkeypatch, pat
 
 
 def test_oversized_request_bodies_get_413(monkeypatch):
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: pytest.fail("no work for an oversized body"))
+    monkeypatch.setattr(engine_service, "get_database", lambda: pytest.fail("no work for an oversized body"))
     client = TestClient(engine_service.app)
     limit = engine_service.MAX_REQUEST_BODY_BYTES
     headers = {**INTERNAL, "content-type": "application/json"}
@@ -232,7 +286,7 @@ def test_oversized_request_bodies_get_413(monkeypatch):
     assert streamed.status_code == 413
 
 
-def test_413_responses_keep_cors_headers_for_the_console():
+def test_413_responses_need_no_cors_settings():
     response = TestClient(engine_service.app).post(
         "/v1/visibility/runs",
         content=b"x" * (engine_service.MAX_REQUEST_BODY_BYTES + 1),
@@ -240,12 +294,12 @@ def test_413_responses_keep_cors_headers_for_the_console():
     )
 
     assert response.status_code == 413
-    assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_bodies_under_the_limit_still_work(monkeypatch):
-    db = _FakeSupabaseClient([], profiles=[PROFILE])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: db)
+    db = _FakeDatabase([], profiles=[PROFILE])
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
 
     response = TestClient(engine_service.app).post(
         "/v1/internal/mcp/tests/list", json={"user_id": USER_ID}, headers=INTERNAL
@@ -256,7 +310,7 @@ def test_bodies_under_the_limit_still_work(monkeypatch):
 
 def test_oversized_fields_are_rejected_before_storage(monkeypatch):
     headers = _signed_in(monkeypatch)
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: pytest.fail("storage must not be reached"))
+    monkeypatch.setattr(engine_service, "get_database", lambda: pytest.fail("storage must not be reached"))
     client = TestClient(engine_service.app)
 
     response = client.post("/v1/visibility/runs", headers=headers, json={
@@ -277,31 +331,85 @@ def test_oversized_fields_are_rejected_before_storage(monkeypatch):
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("path", ["/v1/visibility/runs", "/v1/content-intelligence/runs"])
+def test_run_lists_only_filter_by_a_status_that_exists(monkeypatch, path):
+    headers = _signed_in(monkeypatch)
+    monkeypatch.setattr(engine_service, "get_database", Mock(side_effect=AssertionError("storage was asked")))
+    client = TestClient(engine_service.app, raise_server_exceptions=False)
+    internal = path.replace("/v1/", "/v1/internal/mcp/") + "/list"
+
+    for wrong in ("done", "queued\x00", "Queued "):
+        assert client.get(path, params={"status": wrong}, headers=headers).status_code == 422
+        assert client.post(internal, json={"user_id": USER_ID, "status": wrong}, headers=INTERNAL).status_code == 422
+    # These pass the check and reach the storage.
+    for good in ("", "partially_completed"):
+        assert client.get(path, params={"status": good}, headers=headers).status_code == 500
+        assert client.post(internal, json={"user_id": USER_ID, "status": good}, headers=INTERNAL).status_code == 500
+
+
+@pytest.mark.parametrize("path", ["/v1/visibility/runs", "/v1/content-intelligence/runs"])
+def test_idempotency_keys_are_plain_text(monkeypatch, path):
+    headers = _signed_in(monkeypatch)
+    monkeypatch.setattr(engine_service, "get_database", Mock(side_effect=AssertionError("storage was asked")))
+    client = TestClient(engine_service.app)
+    body = {"url": "https://example.com", "target_entity": "Example", "prompts": ["best tents?"], "platforms": ["openai"]}
+
+    for wrong in ("a\x00b", "a\nb", "k" * 161):
+        refused = client.post(path, json={**body, "idempotency_key": wrong}, headers=headers)
+        assert refused.status_code == 422
+        assert refused.json()["detail"][0]["loc"] == ["body", "idempotency_key"]
+        internal = client.post(
+            path.replace("/v1/", "/v1/internal/mcp/"),
+            json={"user_id": USER_ID, **body, "idempotency_key": wrong}, headers=INTERNAL,
+        )
+        assert internal.status_code == 422
+
+
 # --- CORS ------------------------------------------------------------------
 
 
-def test_cors_allows_only_configured_console_origins():
+def test_no_web_page_may_call_the_api_by_default():
     client = TestClient(engine_service.app)
     preflight = {"access-control-request-method": "GET", "access-control-request-headers": "authorization"}
 
-    for origin in ["http://localhost:3000", "http://127.0.0.1:3000"]:
-        allowed = client.options("/v1/tests", headers={"origin": origin, **preflight})
-        assert allowed.status_code == 200
-        assert allowed.headers["access-control-allow-origin"] == origin
+    for origin in ["http://localhost:3000", "http://127.0.0.1:3000", "https://pages.example.com"]:
+        answer = client.options("/v1/tests", headers={"origin": origin, **preflight})
+        assert answer.status_code == 405
+        assert "access-control-allow-origin" not in answer.headers
 
-    for origin in ["https://console.example.com", "http://localhost:5173"]:
-        blocked = client.options("/v1/tests", headers={"origin": origin, **preflight})
-        assert "access-control-allow-origin" not in blocked.headers
+
+def test_only_configured_web_pages_may_call_the_api():
+    script = """
+import json
+from fastapi.testclient import TestClient
+import engine_service
+client = TestClient(engine_service.app)
+preflight = {"access-control-request-method": "GET", "access-control-request-headers": "authorization"}
+print(json.dumps([
+    client.options("/v1/tests", headers={"origin": origin, **preflight}).headers.get("access-control-allow-origin")
+    for origin in ("https://pages.example.com", "http://localhost:3000")
+]))
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ENGINE_DIR,
+        env={
+            "PATH": os.defpath,
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "PYTHON_DOTENV_DISABLED": "1",
+            "DATABASE_URL": "postgresql://sleepwalker@127.0.0.1:1/none",
+            "ENGINE_CORS_ORIGINS": "https://pages.example.com",
+        },
+        capture_output=True, text=True, timeout=60, check=True,
+    )
+    assert json.loads(done.stdout.splitlines()[-1]) == ["https://pages.example.com", None]
 
 
 def test_cors_origins_come_from_the_environment(monkeypatch):
-    monkeypatch.setenv("ENGINE_CORS_ORIGINS", " https://console.example.com , http://localhost:3000 ,")
-    assert engine_service._env_list("ENGINE_CORS_ORIGINS", "http://default.test") == [
-        "https://console.example.com",
-        "http://localhost:3000",
-    ]
-    monkeypatch.setenv("ENGINE_CORS_ORIGINS", "")
-    assert engine_service._env_list("ENGINE_CORS_ORIGINS", "http://default.test") == ["http://default.test"]
+    monkeypatch.setenv("ENGINE_CORS_ORIGINS", " https://pages.example.com , http://localhost:3000 ,")
+    assert engine_service._env_list("ENGINE_CORS_ORIGINS") == ["https://pages.example.com", "http://localhost:3000"]
+    monkeypatch.setenv("ENGINE_CORS_ORIGINS", " ")
+    assert engine_service._env_list("ENGINE_CORS_ORIGINS") == []
 
 
 # --- Provider keys and the model catalog -------------------------------------
@@ -382,9 +490,9 @@ def test_visibility_runs_reject_platforms_without_a_key(monkeypatch):
 def test_saved_visibility_test_run_rejects_platforms_without_a_key(monkeypatch):
     monkeypatch.setattr(engine_service, "_configured_visibility_platforms", lambda: frozenset({"perplexity"}))
     monkeypatch.setattr(engine_service, "_normalize_url", _normalize_public_test_url)
-    monkeypatch.setattr(engine_service, "_require_supabase_user_auth", lambda request: {"user_id": USER_ID})
+    _as_user(monkeypatch, USER_ID)
     monkeypatch.setattr(engine_service, "_reserve_managed_run_credits", lambda *a, **kw: pytest.fail("no credits reserved"))
-    db = _FakeSupabaseClient([{
+    db = _FakeDatabase([{
         "id": TEST_ID,
         "user_id": USER_ID,
         "url": "https://example.com",
@@ -393,7 +501,7 @@ def test_saved_visibility_test_run_rejects_platforms_without_a_key(monkeypatch):
         "prompts": ["best tents"],
         "ai_platforms": "perplexity,openai",
     }], profiles=[PROFILE])
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: db)
+    monkeypatch.setattr(engine_service, "get_database", lambda: db)
 
     response = TestClient(engine_service.app).post(f"/v1/tests/{TEST_ID}/run")
 
@@ -442,7 +550,7 @@ def test_scheduler_tick_prunes_audit_events(monkeypatch):
         calls.append(name)
         return SimpleNamespace(execute=lambda: SimpleNamespace(data=None if name == "claim_due_scheduled_test" else 0))
 
-    monkeypatch.setattr(engine_service, "_get_supabase_client", lambda: SimpleNamespace(rpc=rpc))
+    monkeypatch.setattr(engine_service, "get_database", lambda: SimpleNamespace(rpc=rpc))
     monkeypatch.setattr(engine_service, "_cleanup_old_run_dirs", lambda: None)
     monkeypatch.setattr(engine_service, "_last_audit_prune_at", None)
 
@@ -451,7 +559,13 @@ def test_scheduler_tick_prunes_audit_events(monkeypatch):
     )
 
     assert response.status_code == 200
-    assert calls == ["reconcile_credit_settlements", "claim_due_scheduled_test", "prune_audit_events"]
+    assert calls == [
+        "close_interrupted_scheduled_tests",
+        "release_interrupted_actions",
+        "reconcile_credit_settlements",
+        "claim_due_scheduled_test",
+        "prune_audit_events",
+    ]
 
 
 # --- Files, logs and hosted defaults -------------------------------------------
@@ -468,6 +582,12 @@ def test_run_dir_defaults_to_the_temp_dir_and_sanitizes_segments(monkeypatch, tm
     assert run_dir.parent.name == "example.com"
     assert run_dir.parent.parent.name == "default"
     assert ".." not in run_dir.name and "/" not in run_dir.name
+    # A second run in the same second gets a directory of its own, and the cleanup knows both.
+    other = Path(engine_service._build_run_dir("https://example.com:8443/page", "../../etc/passwd"))
+    assert other != run_dir and other.parent == run_dir.parent
+    for path in (run_dir, other):
+        assert path.is_dir() and path.stat().st_mode & 0o077 == 0
+        assert engine_service.datetime.strptime(path.name[:15], "%Y%m%d_%H%M%S")
 
 
 def test_logging_goes_to_stdout_unless_a_log_file_is_set(monkeypatch, tmp_path):
@@ -489,27 +609,20 @@ def test_logging_goes_to_stdout_unless_a_log_file_is_set(monkeypatch, tmp_path):
     assert logging.getLogger("httpcore").level == logging.WARNING
 
 
-def test_auth_and_suspension_logs_name_user_ids_not_emails(monkeypatch, caplog):
-    _signed_in(monkeypatch)
-    monkeypatch.setattr(
-        engine_service,
-        "_validate_supabase_jwt",
-        lambda token: {"sub": USER_ID, "email": "person@example.com", "role": "authenticated"},
-    )
-    suspended = _FakeSupabaseClient([], profiles=[{
+def test_suspension_logs_name_account_ids_not_emails(caplog):
+    suspended = _FakeDatabase([], profiles=[{
         "id": USER_ID,
         "email": "person@example.com",
         "suspended_at": "2026-05-19T16:00:00+00:00",
         "suspended_reason": "abuse",
     }])
 
-    with caplog.at_level(logging.INFO):
-        engine_service._require_supabase_user_auth(SimpleNamespace(headers={"authorization": "Bearer t"}))
-        with pytest.raises(engine_service.HTTPException):
-            engine_service._enforce_profile_not_suspended(suspended, USER_ID)
+    with caplog.at_level(logging.INFO), pytest.raises(engine_service.HTTPException):
+        engine_service._enforce_profile_not_suspended(suspended, USER_ID)
 
     assert USER_ID in caplog.text
     assert "person@example.com" not in caplog.text
+
 
 
 def test_engine_files_hold_no_hosted_service_defaults():
