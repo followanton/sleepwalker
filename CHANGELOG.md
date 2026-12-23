@@ -242,8 +242,9 @@ export into an existing folder.
 
 #### Changed
 - Error messages say what to do: how to make and store an API key, how to add
-  credits, why a run was refused, and when the engine does not answer. With
-  `--json`, `error` holds this text and `payload.detail` the code of the engine.
+  credits, why a run was refused, when the engine does not answer, and when it is
+  too old for a command. With `--json`, `error` holds this text and
+  `payload.detail` the code of the engine.
 - `activity list` also prints the run ID and the page. `ci score` prints the
   scores for depth and freshness, which were missing.
 - `okf export` writes files with new names, `page-<name>.md` and

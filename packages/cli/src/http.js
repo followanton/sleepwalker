@@ -18,12 +18,23 @@ export class SleepwalkerApiError extends Error {
   }
 }
 
+// What the engine answers when it does not have a route or, up to version 0.1.0,
+// keeps it for its web console. When it only does not find a test or a run, it
+// names that, for example "Test not found".
+const NO_SUCH_COMMAND = new Set(["Not Found", "Method Not Allowed", "Invalid or expired token"]);
+
 // The engine explains an error in `detail`: as a text, as a list of the fields
 // that have a wrong value, or as an object. Some objects have no message, only
 // codes such as insufficient_credits.
-function errorMessage(payload, status) {
+function errorMessage(payload, status, baseUrl) {
   const detail = payload && payload.detail ? payload.detail : payload;
   const fallback = `Sleepwalker API returned HTTP ${status}`;
+  // The engine always answers with JSON, so anything else is another server.
+  const isOtherServer = (status === 404 || status === 405) && (payload === null || payload.raw !== undefined);
+  if (NO_SUCH_COMMAND.has(detail) || isOtherServer) {
+    return `The server at ${baseUrl} does not know this command. Either its Sleepwalker is too old, because the `
+      + "commands for saved tests need version 0.2.0, or this is not the address of the engine.";
+  }
   if (detail === "API key is missing required scope") {
     return `This API key is not allowed to do this. Make a new key on the server, without --read-only: ${CREATE_KEY_COMMAND}`;
   }
@@ -132,7 +143,7 @@ export function createApiClient({ env = process.env, fetchImpl = globalThis.fetc
     }
 
     if (!response.ok) {
-      throw new SleepwalkerApiError(errorMessage(payload, response.status), { status: response.status, payload });
+      throw new SleepwalkerApiError(errorMessage(payload, response.status, baseUrl), { status: response.status, payload });
     }
 
     return payload;

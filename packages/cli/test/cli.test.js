@@ -1273,6 +1273,29 @@ test("prints the reason the engine gives for an error", async () => {
   }
 });
 
+test("says so when the server does not know a command", async () => {
+  const message = "The server at http://localhost:8000 does not know this command. Either its Sleepwalker is too old, "
+    + "because the commands for saved tests need version 0.2.0, or this is not the address of the engine.";
+  const answers = [
+    // Version 0.1.0 has no route for these, or keeps it for its web console.
+    [["tests", "results", "test_123"], 404, JSON.stringify({ detail: "Not Found" })],
+    [["tests", "delete", "test_123", "--yes"], 405, JSON.stringify({ detail: "Method Not Allowed" })],
+    [["tests", "run", "test_123"], 401, JSON.stringify({ detail: "Invalid or expired token" })],
+    // Another server, such as the MCP server, or a proxy that blocks the path.
+    [["credits"], 404, "Not Found"],
+    [["credits"], 405, "<html>Not allowed</html>"],
+    [["credits"], 404, ""],
+  ];
+  for (const [argv, status, text] of answers) {
+    const { io } = memoryIo({ env: { SLEEPWALKER_API_KEY: "sw_api_live_test" } });
+    io.fetch = async () => new Response(text, { status });
+    await assert.rejects(() => runCli(argv, io), { message, status });
+  }
+  const { io } = memoryIo({ env: { SLEEPWALKER_API_KEY: "sw_api_live_test" } });
+  io.fetch = async () => new Response("<html>Bad gateway</html>", { status: 502 });
+  await assert.rejects(() => runCli(["credits"], io), { message: "Sleepwalker API returned HTTP 502" });
+});
+
 // --- saved tests ---
 
 const SAVED_TEST = {
