@@ -131,7 +131,9 @@ then wait longer.
 ## Addresses of hosted databases
 
 Copy the address from your provider and put your password into it. These are
-examples. Any PostgreSQL provider works.
+examples. Any provider with PostgreSQL 14 or newer should work. Sleepwalker is
+tested with PostgreSQL 14, 17 and 18, with PgBouncer and with the pooler that
+Supabase uses, but not yet in a hosted project at one of these providers.
 
 **Supabase.** In your project, select **Connect** and copy the address of the
 transaction pooler:
@@ -146,7 +148,7 @@ has an IPv4 address. Docker containers often cannot reach IPv6 addresses. Keep
 the schema `sleepwalker` out of the exposed schemas in the settings of
 Supabase's Data API. It is not one of them unless you add it.
 
-**Neon.** Both addresses work, the direct one and the one with `-pooler` in the
+**Neon.** Use either address, the direct one or the one with `-pooler` in the
 host name:
 
 ```text

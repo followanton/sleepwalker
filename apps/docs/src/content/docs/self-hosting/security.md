@@ -179,6 +179,11 @@ An MCP client can connect in two ways:
 | Bearer token | Clients on your own computer, such as Claude Code, Claude Desktop and Cursor, and your own programs | An MCP token. |
 | OAuth | Hosted connectors, such as Claude on the web or ChatGPT | The MCP server on a public HTTPS address, and the client's callback URL in `MCP_OAUTH_REDIRECT_URIS`. |
 
+The sign-in of version 0.2.0 was tested with the official MCP client library
+behind an HTTPS proxy, but not yet with the Claude and ChatGPT websites. If a
+connector does not work, please [open an
+issue](https://github.com/followanton/sleepwalker/issues/new/choose).
+
 OAuth is off until you set `MCP_OAUTH_REDIRECT_URIS`. To turn it on:
 
 1. Serve the MCP server over [HTTPS](#https), with the settings from there.

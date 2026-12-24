@@ -185,7 +185,8 @@ run is in progress.
 
 ## Get alerts by email
 
-Sleepwalker can send you an email when a scheduled run gives a worse result:
+Sleepwalker can send you an email when a scheduled run finds that a mention rate
+fell or a score is too low:
 
 1. Add your mail server to `deploy/compose/.env`, at least `SMTP_HOST` and
    `SMTP_FROM`. [Configuration](../self-hosting/configuration.md#email-alerts)

@@ -46,6 +46,8 @@ CLI and API clients -------------> engine API (8000) ---> AI providers, target p
   Desktop includes both. `docker compose version` and `docker buildx version`
   print yours.
 - Git, bash and openssl. The setup script needs macOS, Linux or WSL on Windows.
+  The quickstart is tested on Linux, with Intel and ARM processors, but not yet
+  with Docker Desktop on a Mac or in WSL.
 - An OpenAI API key and a Perplexity API key. Together they cover Content
   Intelligence and AI Visibility on ChatGPT and Perplexity. Sleepwalker starts
   with a single key too, but then some actions are missing. Keys for Grok (xAI)

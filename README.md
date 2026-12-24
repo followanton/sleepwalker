@@ -21,6 +21,10 @@ to change. It combines two workflows:
 - **Content Intelligence**: serialize public pages, discover what people ask
   about a topic, score content depth and freshness, and get recommendations.
 
+AI Visibility asks the AI models through the official API of each company, with
+web search turned on. The ChatGPT, Perplexity, Grok and Gemini apps can answer
+the same question differently.
+
 You run Sleepwalker yourself, with your own AI provider keys, and use it from an
 MCP client, over HTTP or on the command line. It has no web interface. There
 are two ways to run it:
@@ -48,12 +52,13 @@ where to ask questions and report bugs.
   Gemini, with a model choice per run and a queue that a worker processes in
   the background.
 - Mention types (in the answer, in citations, exact URL, domain only), cited
-  sources, competitors, and the web searches a platform ran before it answered.
+  sources, competitors, and the web searches the platform reported. For Gemini,
+  recording the searches is off by default.
 - Content Intelligence: page serialization, trend discovery, content scoring
   and recommendations that recur across runs.
 - Saved tests that run daily or weekly. Create, change and delete them from an
   MCP client, the API or the CLI. Optional email alerts tell you when a mention
-  rate or a content score drops.
+  rate falls or a content score is below your limit.
 - An MCP server with 22 tools, bearer tokens and optional OAuth for hosted
   connectors.
 - A local mode that runs the MCP server on your computer, with 15 of the tools
@@ -135,8 +140,9 @@ jackets." For Claude Desktop, Cursor, the settings and the limits, see
 This quickstart runs everything on your own computer. You need Docker with
 Docker Compose 2.20.2 or newer and the Buildx plugin (Docker Desktop has both),
 Git, openssl, and API keys for OpenAI and Perplexity. The setup step is a bash
-script, so you need macOS, Linux or WSL. Run every command from the root of the
-repository.
+script, so you need macOS, Linux or WSL. This setup is tested on Linux, with
+Intel and ARM processors, but not yet with Docker Desktop on a Mac or in WSL. Run
+every command from the root of the repository.
 
 Get the code and create the settings file. The script writes
 `deploy/compose/.env` with a new database password and new shared secrets, and
@@ -247,8 +253,9 @@ key is set.
 | [Credits](apps/docs/src/content/docs/self-hosting/credits.md) | Credits as a spending limit, prices and top-ups |
 | [First steps](apps/docs/src/content/docs/quickstart.md) | A first AI Visibility check, content score and API call |
 
-The docs site lives in `apps/docs`. To read it locally, run `npm ci` and
-`npm run dev` in that folder, then open http://localhost:4321.
+The docs site lives in `apps/docs`. To read it locally, you need Node.js 22.23.4
+or newer, below 25. Run `npm ci` and `npm run dev` in that folder, then open
+http://localhost:4321.
 
 ## Use it
 
@@ -289,12 +296,13 @@ curl -s "http://localhost:8000/v1/visibility/runs/<run_id>?include_results=true"
   -H "Authorization: Bearer $SLEEPWALKER_API_KEY"
 ```
 
-**CLI.** The CLI uses the same API key and talks to `http://localhost:8000` by
-default:
+**CLI.** The CLI needs Node.js 20 or newer and talks to `http://localhost:8000`
+by default. `login` asks for the API key from the setup command and checks the
+connection:
 
 ```bash
 npm install -g @sleepwalkerai/cli
-sleepwalker doctor
+sleepwalker login
 sleepwalker visibility run https://www.example.com \
   --brand "Acme Outdoor" \
   --prompt "What are the best waterproof hiking jackets?" \

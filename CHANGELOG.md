@@ -5,7 +5,7 @@ server, docs and database schema) and the CLI have separate versions.
 
 ## Self-hosted app
 
-### 0.2.0 (not released yet)
+### 0.2.0 (2026-12-24)
 
 Sleepwalker is now an MCP server, an HTTP API and a CLI, without a web console, on
 any PostgreSQL database.
@@ -215,7 +215,7 @@ The first release of Sleepwalker as a self-hosted app.
 
 Changes to `@sleepwalkerai/cli` and the earlier developer docs, by date.
 
-### 0.6.0 (not released yet)
+### 0.6.0 (2026-12-24)
 
 For Sleepwalker 0.2.0, which has no web console.
 

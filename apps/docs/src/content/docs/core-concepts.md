@@ -47,8 +47,9 @@ with its page. The market is a language and a country, such as `en` and `US`.
 
 A platform is an AI assistant that Sleepwalker can ask: ChatGPT (`openai`),
 Perplexity (`perplexity`), Grok (`grok`) or Gemini (`gemini`). Your engine offers
-the platforms whose provider key you set. Each platform has a default model, and
-you can choose another one. See
+the platforms whose provider key you set. It asks through the API of the
+provider, so the app of the same name can answer differently. Each platform has a
+default model, and you can choose another one. See
 [List visibility models](api/visibility/list-models.md).
 
 ## Mention rate

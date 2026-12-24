@@ -6,6 +6,10 @@ description: How Sleepwalker measures whether AI platforms name your brand and c
 AI Visibility asks AI platforms the questions your customers ask. It then
 checks whether the answers name your brand or cite your page.
 
+It asks through the official API of each company, with web search turned on. The
+ChatGPT, Perplexity, Grok and Gemini apps can answer the same question
+differently.
+
 ## Probes
 
 The unit of work is a probe: one prompt sent to one platform, for one target

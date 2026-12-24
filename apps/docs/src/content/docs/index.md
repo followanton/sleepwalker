@@ -46,7 +46,7 @@ results: a run that an agent starts shows up in the API and the CLI too.
 |---|---|
 | [AI Visibility](workflows/ai-visibility.md) | Sends prompts to AI platforms and records mentions, citations, competitors and full answers. |
 | [Content Intelligence](workflows/content-intelligence.md) | Scores a page against what people ask about its topic and recommends changes. |
-| [Saved tests](workflows/saved-tests.md) | Repeats a check every day or week and sends an email when a number drops. |
+| [Saved tests](workflows/saved-tests.md) | Repeats a check every day or week. It can email you when a mention rate falls or a score is too low. |
 | [Page serialization](workflows/serialization.md) | Turns a public page into clean, structured text. |
 
 Reading results is free. Work that reads a page or asks an AI provider uses
